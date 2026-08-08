@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .config import load_config
+from .config import load_config, refresh_config_hashes
 from .exceptions import EAFDDatasetError
 from .pipeline import (
     create_preview,
@@ -16,7 +16,6 @@ from .pipeline import (
     inspect_inputs,
     validate_run,
 )
-from .utils import stable_hash
 
 
 def _path(value: str) -> Path:
@@ -51,6 +50,10 @@ def _parser() -> argparse.ArgumentParser:
     generate_parser.add_argument("--exclude-fold", type=int)
     generate_parser.add_argument("--resume", action="store_true")
     generate_parser.add_argument("--overwrite", action="store_true")
+    generate_parser.add_argument(
+        "--workers", type=int, help="CPU worker processes; default comes from execution.workers"
+    )
+    generate_parser.add_argument("--max-in-flight", type=int)
 
     validate_parser = subparsers.add_parser("validate", help="Validate manifests, folds, and hashes")
     validate_parser.add_argument("output", type=_path)
@@ -63,6 +66,8 @@ def _parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--exclude-fold", type=int)
     run_parser.add_argument("--allow-unmatched", action="store_true")
     run_parser.add_argument("--overwrite", action="store_true")
+    run_parser.add_argument("--workers", type=int)
+    run_parser.add_argument("--max-in-flight", type=int)
 
     preview_parser = subparsers.add_parser("preview", help="Create a static QC contact sheet")
     preview_parser.add_argument("output", type=_path)
@@ -75,9 +80,7 @@ def _config(args: argparse.Namespace) -> dict[str, Any]:
     config = load_config(args.config)
     if args.seed is not None:
         config["run"]["seed"] = args.seed
-        config["_config_sha256"] = stable_hash(
-            {key: value for key, value in config.items() if not key.startswith("_")}
-        )
+        refresh_config_hashes(config)
     return config
 
 
@@ -116,6 +119,8 @@ def main(argv: list[str] | None = None) -> int:
                     exclude_fold=args.exclude_fold,
                     resume=args.resume,
                     overwrite=args.overwrite,
+                    workers=args.workers,
+                    max_in_flight=args.max_in_flight,
                 )
             )
         elif args.command == "validate":
@@ -140,7 +145,9 @@ def main(argv: list[str] | None = None) -> int:
                 variants=args.variants,
                 exclude_fold=args.exclude_fold,
                 resume=False,
-                overwrite=True,
+                overwrite=args.overwrite,
+                workers=args.workers,
+                max_in_flight=args.max_in_flight,
             )
             validation = validate_run(args.output)
             _print({"generation": generation, "validation": validation})

@@ -372,6 +372,7 @@ def build_source_index(
             "metadata_candidate_count": len(alternatives),
             "metadata_ref": metadata_ref,
             "metadata_qc_flags": metadata_qc,
+            "source_damage_annotation_status": "unknown",
             "brightness": brightness,
             "supplementary_measurements": supplementary or None,
             **target_fields,

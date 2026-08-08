@@ -11,6 +11,7 @@
     "specimen_no",
     "view_type",
     "view_role",
+    "capture_id",
     "specimen_group_id",
     "split_group_id",
     "fold_id",
@@ -25,6 +26,7 @@
     "specimen_no": {"type": ["integer", "null"]},
     "view_type": {"enum": ["X", "Y", "Y-L", null]},
     "view_role": {"enum": ["source", "auxiliary", "derivative_or_duplicate", "ambiguous_duplicate_key", "excluded"]},
+    "capture_id": {"type": "string", "pattern": "^capture_[0-9a-f]+$"},
     "exposure_temperature_c": {"type": ["number", "null"]},
     "elapsed_day": {"type": ["number", "null"]},
     "specimen_group_id": {"type": "string"},
@@ -33,6 +35,7 @@
     "metadata_match_status": {"type": "string"},
     "brightness": {"type": ["object", "null"]},
     "exposure_target": {"type": ["integer", "number", "string", "null"]},
+    "source_damage_annotation_status": {"enum": ["unknown", "verified_absent", "annotated"]},
     "eligible_for_synthesis": {"type": "boolean"},
     "exclusion_reasons": {"type": "array", "items": {"type": "string"}}
   },

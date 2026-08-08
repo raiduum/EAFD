@@ -4,33 +4,59 @@ This directory is the complete boundary of the current project stage. It turns
 laboratory images and measurement tables into traceable source manifests and
 field-like synthetic images. It does **not** train or evaluate a model.
 
-## What the first engine synthesizes
+## What v2 synthesizes
 
-The engine does not invent or repaint source surface morphology—paste-film
-discontinuity, scaling, granulation, microcracks, and irregular surface loss.
-It randomizes how the visible source pixels are observed:
+The v2 engine combines two independently seeded axes:
+
+- a parametric morphology asset axis for paste discontinuity, delamination,
+  granulation, cracks, and irregular surface loss;
+- an observation axis for perspective, crop, light, environment, camera, and
+  compression.
+
+Each morphology asset is reused for three different observation scenarios by
+default. Changing worker count cannot change either axis, and changing an
+observation parameter cannot resample a damage asset. The default 24 variants
+cover all five damage types, explicit hard negatives, and observation-only
+examples.
+
+Observation randomization includes:
 
 - perspective, rotation, crop, and phone distance;
 - automatic concrete-surface ROI patches that usually remove the laboratory
   specimen boundary and white background;
 - spatially non-uniform light, shadow, exposure, gamma, white balance, and
   vignetting;
-- restrained wetness, dust, and partial foreground occlusion;
+- wetness, contamination/dust, rough finish, and partial foreground occlusion;
 - defocus, motion blur, resolution loss, sensor noise, chromatic shift,
   sharpening, and JPEG compression.
 
-It deliberately does not paint new cracks, scaling, or aggregates. Creating new
-damage morphology requires reviewed masks/annotations and belongs to a later
-Dataset substage. A crop can still omit a localized damaged region; until damage
-masks exist, `generic_observability` describes only general surface visibility,
-and `damage_evidence_status` remains `unknown_without_damage_mask`. This prevents
-a visually plausible generator or generic image-QC score from silently becoming
-the damage-label source.
+Every output has lossless semantic-bit masks for injected damage and hard
+negatives plus valid-surface and occlusion masks. The manifest records type,
+generator-control intensity, realized image-space area, visibility, recipe,
+parameter values, seed chain, transform trace, constraint decisions, and hashes.
+Semantic masks use nearest-neighbour geometry; a separate three-pixel QC support
+margin accounts only for image-interpolation fringes. Paste discontinuity,
+granulation, and crack area targets directly derive line width or particle count
+within the configured morphology bounds.
 
-Every view receives the same label-independent scenario bank. For example,
-`scenario_0042` has the same scalar camera/light parameters for control and
-freeze-exposed sources. Source-specific spatial fields use deterministic child
-seeds so that noise textures are not pixel-identical.
+The five generators are engineering priors, not field-validated physics. Their
+intensity is a normalized generator control, not damage depth, millimetres, or a
+verified field severity grade. Only conservative single-damage recipes are
+enabled; multi-damage recipes require explicit expert approval before activation.
+
+The original source surface is not annotated as clean. Consequently,
+`injected_damage_semantic_bits.png` is exact ground truth only for pixels injected
+by this generator. Pixels outside the injected masks remain unknown unless the
+source manifest explicitly says `source_damage_annotation_status:
+verified_absent`. The reserved `annotated` status remains injected-pixel-only
+until a future pipeline imports and transforms the source annotation mask. An
+exposure-condition `control` label is never silently converted into a no-damage
+label.
+
+Every view receives the same label-independent scenario banks. Camera, damage,
+and hard-negative sampling never read temperature or the exposure target.
+Source-specific spatial fields use deterministic child seeds so textures are not
+pixel-identical while distributions remain balanced across exposure classes.
 
 ## Expected input layout
 
@@ -111,6 +137,7 @@ eafd-dataset -c configs/default.yaml index /path/to/raw \
 eafd-dataset -c configs/full_synthesis.yaml generate \
   --manifest data/runs/run-001/manifests/source.jsonl \
   --source-root /path/to/raw \
+  --workers 16 \
   -o data/runs/run-001
 
 # Static visual QA and manifest/hash validation
@@ -118,11 +145,30 @@ eafd-dataset preview data/runs/run-001 -o data/runs/run-001/qc/preview.png
 eafd-dataset validate data/runs/run-001
 ```
 
-Use `--variants 2` for a smoke test before a large run. Existing outputs are not
-overwritten unless `--overwrite` is explicit. `--resume` reuses only outputs that
-are byte-identical to the deterministic scenario; a stale or altered file is
-rejected to protect lineage integrity. `--resume` and `--overwrite` cannot be used
-together.
+Use `--variants 3` for a smoke test before a large run. Existing outputs are not
+overwritten unless `--overwrite` is explicit. `--resume` validates source-level
+checkpoint shards and reuses completed sources without regeneration. A changed
+image or mask, source/config fingerprint mismatch, or altered deterministic byte
+is rejected. Each shard has an atomic SHA-256 commit sidecar, and resumed records
+are rechecked against source annotations, scenario IDs, schemas, and expected
+paths. `--resume` and `--overwrite` cannot be used together.
+
+### CPU parallel execution
+
+The production default targets the provided 16-core/32-thread, 96 GB machine:
+
+- 16 source-major worker processes;
+- one BLAS/OpenMP thread per worker;
+- at most 32 source tasks in flight;
+- one source decode and hash check per worker task, followed by all variants;
+- parent-only, source-sorted canonical manifest publication.
+
+The RTX 3090 is not used by this PIL/NumPy/JPEG generation stage. Moving these
+small, branch-heavy transforms to CUDA would add transfer and implementation
+complexity without a demonstrated gain. The GPU remains available for later
+training. `workers=1` and `workers=16` produce byte-identical images, masks, and
+synthetic manifests; execution settings are hashed separately from the generation
+recipe.
 
 ## Full synthesis and cross-fit
 
@@ -138,6 +184,7 @@ eafd-dataset -c configs/crossfit.yaml generate \
   --manifest data/runs/run-001/manifests/source.jsonl \
   --source-root /path/to/raw \
   --exclude-fold k \
+  --workers 16 \
   -o data/runs/fold-k
 ```
 
@@ -156,6 +203,18 @@ data/runs/<run>/
 │   ├── synthetic.jsonl
 │   └── synthetic.csv
 ├── images/<source_uid>/<opaque_synthetic_uid>.jpg
+├── masks/<source_uid>/<opaque_synthetic_uid>/
+│   ├── injected_damage_semantic_bits.png
+│   ├── hard_negative_semantic_bits.png
+│   ├── valid_surface.png
+│   ├── occlusion.png
+│   ├── damage_render_change.png
+│   ├── procedural_hard_negative_render_change.png
+│   └── procedural_hard_negative_support.png
+├── .generation/
+│   ├── plan.json
+│   ├── shards/<source-ordinal>-<source_uid>.jsonl
+│   └── shards/<source-ordinal>-<source_uid>.jsonl.sha256
 ├── mapping/
 │   ├── ambiguous.csv
 │   ├── unmatched.csv
@@ -169,13 +228,43 @@ data/runs/<run>/
 JSONL is canonical; CSV is a review copy. Brightness and temperature are retained
 as provenance/experimental metadata and never control randomization intensity.
 `exposure_target` is only the controlled exposure-condition target, not an
-independently confirmed damage label. `generic_observability` (`gradable` or
-`ungradable`) is likewise not a damage-specific visibility judgment.
+independently confirmed damage label.
+
+Damage bits are fixed in this order: paste discontinuity, delamination,
+granulation, crack, surface loss. Hard-negative bits are wetness, contamination,
+and rough finish. Bit packing preserves overlaps that a single class-index mask
+would lose. Every mask path, SHA-256, dimensions, bit mapping, and per-type pixel
+count is repeated in the synthetic manifest and checked by `validate`.
+The three render-change/support masks are compact, lossless staged-QC evidence;
+they let validation recompute effect recall and leakage without storing three
+full reference images per sample.
+`hard_negative_scenario_id` composes the procedural hard-negative and observation
+scenario IDs; `procedural_hard_negative_scenario_id` and
+`observation_confounder_types` retain the two origins explicitly.
+
+QC separates `base geometry → hard negative substrate → damage composite →
+observation/camera → decoded output`. This prevents a newly injected crack edge
+from being misclassified as image degradation. It checks surface containment,
+requested-versus-realized area, damage visibility after occlusion, pair overlap,
+render-effect recall/leakage, clipping, dynamic range, edge preservation, hashes,
+fold isolation, and exposure-class scenario balance. A failed sample is retained
+as `review`; it is never silently converted into a clean sample.
+
+Runtime validation executes the bundled JSON Schema contracts and then performs
+cross-record checks that schemas alone cannot express, including source-to-
+synthetic annotation equality, training-eligibility derivation, actual image
+decode and dimensions, and canonical semantic-bit positions.
 
 Synthetic records are streamed to individually atomic JSONL/CSV outputs instead
-of being held as one in-memory list. Validation also streams record bodies,
-retains uniqueness indexes for IDs and paths, and caps detailed issue examples at
-1,000 while keeping complete issue counts.
+of being held as one in-memory list. Workers publish only atomic images, masks,
+and completed source shards; the parent publishes canonical manifests only after
+ordered reduction. Validation streams record bodies, retains uniqueness indexes,
+and caps detailed issue examples at 1,000 while keeping complete issue counts.
+
+What this stage validates is engineering reproducibility and mask/render
+consistency. It does not establish that a procedural asset is physically or
+field-distribution equivalent to real early freeze damage; that requires later
+expert review and downstream real-data evaluation.
 
 ## Test
 
