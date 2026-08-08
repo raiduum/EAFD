@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://eafd.local/schemas/config.schema.json",
+  "title": "EAFD Dataset configuration",
+  "type": "object",
+  "required": ["schema_version", "run", "input", "metadata", "identity", "synthesis", "quality"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "run": {"type": "object"},
+    "input": {"type": "object"},
+    "metadata": {"type": "object"},
+    "identity": {"type": "object"},
+    "labels": {"type": "object"},
+    "synthesis": {"type": "object"},
+    "quality": {"type": "object"}
+  },
+  "additionalProperties": false
+}

@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "eafd-dataset"
+version = "0.1.0"
+description = "Reproducible Dataset-stage domain randomization for EAFD"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "numpy>=1.26",
+  "openpyxl>=3.1",
+  "Pillow>=10.0",
+  "PyYAML>=6.0",
+]
+
+[project.scripts]
+eafd-dataset = "eafd_dataset.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+eafd_dataset = ["resources/*.yaml", "resources/schemas/*.json"]

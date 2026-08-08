@@ -1,0 +1,114 @@
+schema_version: "1.0"
+
+run:
+  seed: 260808
+  protocol: full_synthesis
+  overwrite: false
+
+input:
+  recursive: true
+  image_extensions: [".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp"]
+  filename_regex: '^(?P<specimen_no>\d+)\s*(?P<view>Y-L|X|Y)$'
+  apply_exif_orientation: true
+  preferred_extensions: [".tif", ".tiff", ".jpg", ".jpeg", ".png", ".webp"]
+  duplicate_policy: "quarantine"
+  auxiliary_views: ["Y-L"]
+
+metadata:
+  sheet: "명도"
+  supplementary_sheet: "흡수율 및 초음파 전달속도"
+  brightness_unit: "L_star"
+  supplementary_mass_unit: "kg"
+  strict: true
+  semantic_fallback: true
+  # Explicit corrections are applied only when enabled. The known source typo
+  # is documented here but intentionally not silently activated.
+  overrides: {}
+  # Example:
+  # overrides:
+  #   "명도!W321": "A-(-10)-16"
+
+identity:
+  group_across_elapsed: true
+  folds: 5
+  fold_seed: 260808
+
+labels:
+  # These are exposure-condition labels, not independent damage confirmation.
+  temperature_to_class:
+    "20": "control"
+    "0": "freeze_exposed"
+    "-5": "freeze_exposed"
+    "-10": "freeze_exposed"
+    "-20": "freeze_exposed"
+  class_to_target:
+    control: 0
+    freeze_exposed: 1
+  label_basis: "controlled_exposure_condition"
+
+synthesis:
+  variants_per_source: 24
+  scenario_bank: true
+  include_views: ["X", "Y"]
+  min_long_side: 1024
+  max_long_side: 2048
+  output_format: "jpg"
+  jpeg_quality_range: [45, 98]
+  composition:
+    x_surface_patch_probability: 0.75
+    y_surface_patch_probability: 0.55
+    patch_scale_range: [0.38, 0.62]
+    minimum_roi_coverage: 0.98
+  profiles:
+    mild:
+      weight: 0.15
+      severity_range: [0.08, 0.30]
+    field:
+      weight: 0.70
+      severity_range: [0.25, 0.72]
+    stress:
+      weight: 0.15
+      severity_range: [0.65, 1.00]
+  probabilities:
+    perspective: 0.70
+    spatial_illumination: 0.95
+    shadow: 0.65
+    vignette: 0.55
+    wetness: 0.35
+    dust: 0.30
+    defocus: 0.40
+    motion_blur: 0.25
+    downsample: 0.55
+    sensor_noise: 0.75
+    chromatic_shift: 0.25
+    sharpening: 0.35
+    occlusion: 0.20
+  limits:
+    x_rotation_deg: 180.0
+    y_rotation_deg: 12.0
+    perspective_fraction: 0.12
+    minimum_crop_area: 0.70
+    exposure_ev: 2.0
+    gamma_min: 0.60
+    gamma_max: 1.60
+    illumination_gain_min: 0.40
+    illumination_gain_max: 1.70
+    shadow_opacity: 0.65
+    vignette_corner_gain: 0.45
+    blur_radius_at_1024: 3.5
+    motion_length_at_1024: 25
+    minimum_downsample_scale: 0.20
+    noise_sigma_255: 12.0
+    chromatic_shift_at_1024: 2.5
+    wet_area_fraction: 0.65
+    dust_area_fraction: 0.35
+    occlusion_area_fraction: 0.20
+
+quality:
+  minimum_visible_surface_ratio: 0.65
+  minimum_edge_correlation: 0.20
+  minimum_dynamic_range: 18.0
+  maximum_dark_clipping_ratio: 0.25
+  maximum_bright_clipping_ratio: 0.25
+  gradable_edge_correlation: 0.35
+  gradable_minimum_visible_ratio: 0.70

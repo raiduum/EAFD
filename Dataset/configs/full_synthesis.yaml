@@ -1,0 +1,5 @@
+run:
+  protocol: full_synthesis
+
+synthesis:
+  variants_per_source: 100

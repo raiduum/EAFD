@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://eafd.local/schemas/synthetic_manifest.schema.json",
+  "title": "EAFD synthetic image record",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "synthetic_uid",
+    "source_uid",
+    "scenario_id",
+    "output_path",
+    "output_sha256",
+    "surface_signal_policy",
+    "transform_trace",
+    "generic_observability",
+    "observability_basis",
+    "damage_evidence_status",
+    "qc_status"
+  ],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "synthetic_uid": {"type": "string", "pattern": "^synthetic_[0-9a-f]+$"},
+    "source_uid": {"type": "string"},
+    "scenario_id": {"type": "string"},
+    "scenario_profile": {"enum": ["mild", "field", "stress"]},
+    "output_path": {"type": "string"},
+    "output_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "surface_signal_policy": {"const": "source_morphology_not_synthesized"},
+    "transform_trace": {"type": "array", "items": {"type": "object"}},
+    "visible_surface_ratio": {"type": "number", "minimum": 0, "maximum": 1},
+    "exposure_target": {"type": ["integer", "number", "string", "null"]},
+    "generic_observability": {"enum": ["gradable", "ungradable"]},
+    "observability_basis": {"const": "generic_surface_visibility_without_damage_mask"},
+    "damage_evidence_status": {"const": "unknown_without_damage_mask"},
+    "qc_status": {"enum": ["pass", "review"]},
+    "usable_for_observation_training": {"type": "boolean"}
+  },
+  "additionalProperties": true
+}
