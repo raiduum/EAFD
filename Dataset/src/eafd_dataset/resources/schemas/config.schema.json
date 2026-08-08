@@ -1,18 +1,192 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://eafd.local/schemas/config.schema.json",
-  "title": "EAFD Dataset configuration",
+  "title": "EAFD Dataset v2 configuration",
   "type": "object",
-  "required": ["schema_version", "run", "input", "metadata", "identity", "synthesis", "quality"],
+  "required": [
+    "schema_version", "run", "input", "metadata", "identity", "synthesis",
+    "damage", "hard_negatives", "constraints", "masks", "quality", "execution"
+  ],
   "properties": {
-    "schema_version": {"const": "1.0"},
-    "run": {"type": "object"},
+    "schema_version": {"const": "2.0"},
+    "run": {
+      "type": "object",
+      "required": ["seed", "protocol"],
+      "properties": {
+        "seed": {"type": "integer"},
+        "protocol": {"type": "string"},
+        "overwrite": {"type": "boolean"}
+      },
+      "additionalProperties": true
+    },
     "input": {"type": "object"},
     "metadata": {"type": "object"},
     "identity": {"type": "object"},
     "labels": {"type": "object"},
-    "synthesis": {"type": "object"},
-    "quality": {"type": "object"}
+    "synthesis": {
+      "type": "object",
+      "required": ["variants_per_source", "scenario_bank", "include_views", "min_long_side", "max_long_side", "output_format", "jpeg_quality_range", "profiles", "probabilities", "limits"],
+      "properties": {
+        "variants_per_source": {"type": "integer", "minimum": 1},
+        "scenario_bank": {"const": true},
+        "include_views": {"type": "array", "items": {"enum": ["X", "Y"]}, "minItems": 1},
+        "min_long_side": {"type": "integer", "minimum": 1},
+        "max_long_side": {"type": "integer", "minimum": 1},
+        "output_format": {"enum": ["jpg", "jpeg", "png"]},
+        "jpeg_quality_range": {
+          "type": "array", "minItems": 2, "maxItems": 2,
+          "items": {"type": "integer", "minimum": 1, "maximum": 100}
+        },
+        "profiles": {
+          "type": "object", "minProperties": 1,
+          "additionalProperties": {
+            "type": "object", "required": ["weight", "severity_range"],
+            "properties": {
+              "weight": {"type": "number", "minimum": 0, "maximum": 1},
+              "severity_range": {
+                "type": "array", "minItems": 2, "maxItems": 2,
+                "items": {"type": "number", "minimum": 0, "maximum": 1}
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "probabilities": {"type": "object"},
+        "limits": {"type": "object"}
+      },
+      "additionalProperties": true
+    },
+    "damage": {
+      "type": "object",
+      "required": ["enabled", "observations_per_asset", "role_weights", "severity_profiles", "recipes", "types"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "observations_per_asset": {"type": "integer", "minimum": 1},
+        "role_weights": {
+          "type": "object",
+          "required": ["injected_damage", "injected_hard_negative", "observation_only"],
+          "properties": {
+            "injected_damage": {"type": "number", "minimum": 0, "maximum": 1},
+            "injected_hard_negative": {"type": "number", "minimum": 0, "maximum": 1},
+            "observation_only": {"type": "number", "minimum": 0, "maximum": 1}
+          },
+          "additionalProperties": false
+        },
+        "severity_profiles": {
+          "type": "object", "minProperties": 1,
+          "additionalProperties": {
+            "type": "object", "required": ["weight", "severity_range"],
+            "properties": {
+              "weight": {"type": "number", "minimum": 0, "maximum": 1},
+              "severity_range": {
+                "type": "array", "minItems": 2, "maxItems": 2,
+                "items": {"type": "number", "minimum": 0, "maximum": 1}
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "recipes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "types", "review_status", "enabled"],
+            "properties": {
+              "id": {"type": "string", "minLength": 1},
+              "types": {
+                "type": "array", "minItems": 1, "uniqueItems": true,
+                "items": {"enum": ["paste_discontinuity", "delamination", "granulation", "crack", "surface_loss"]}
+              },
+              "review_status": {"enum": ["engineering_prior", "expert_approved", "unreviewed"]},
+              "enabled": {"type": "boolean"}
+            },
+            "additionalProperties": false
+          }
+        },
+        "types": {
+          "type": "object",
+          "required": ["paste_discontinuity", "delamination", "granulation", "crack", "surface_loss"],
+          "additionalProperties": {"type": "object"}
+        }
+      },
+      "additionalProperties": false
+    },
+    "hard_negatives": {
+      "type": "object",
+      "required": ["enabled", "recipes", "types"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "recipes": {"type": "array", "minItems": 1},
+        "types": {
+          "type": "object",
+          "required": ["rough_finish", "contamination"],
+          "additionalProperties": {"type": "object"}
+        }
+      },
+      "additionalProperties": false
+    },
+    "constraints": {
+      "type": "object",
+      "required": [
+        "max_attempts", "minimum_surface_containment_ratio", "max_union_area_fraction",
+        "max_pairwise_overlap_ratio", "minimum_damage_visible_fraction",
+        "minimum_realized_damage_area_fraction",
+        "maximum_requested_area_relative_error", "minimum_effect_recall",
+        "maximum_effect_leakage", "effect_support_dilation_pixels"
+      ],
+      "properties": {
+        "max_attempts": {"type": "integer", "minimum": 1},
+        "minimum_surface_containment_ratio": {"type": "number", "minimum": 0, "maximum": 1},
+        "max_union_area_fraction": {"type": "number", "minimum": 0, "maximum": 1},
+        "max_pairwise_overlap_ratio": {"type": "number", "minimum": 0, "maximum": 1},
+        "minimum_realized_damage_area_fraction": {"type": "number", "minimum": 0, "maximum": 1},
+        "maximum_requested_area_relative_error": {"type": "number", "minimum": 0},
+        "minimum_damage_visible_fraction": {"type": "number", "minimum": 0, "maximum": 1},
+        "minimum_effect_recall": {"type": "number", "minimum": 0, "maximum": 1},
+        "maximum_effect_leakage": {"type": "number", "minimum": 0, "maximum": 1},
+        "effect_support_dilation_pixels": {"type": "integer", "minimum": 0}
+      },
+      "additionalProperties": true
+    },
+    "masks": {
+      "type": "object",
+      "required": ["save", "format", "coordinate_space", "damage_bit_order", "hard_negative_bit_order"],
+      "properties": {
+        "save": {"const": true},
+        "format": {"const": "semantic_bits_png"},
+        "coordinate_space": {"const": "final_output_pixels"},
+        "damage_bit_order": {"type": "array", "minItems": 5, "maxItems": 5, "uniqueItems": true},
+        "hard_negative_bit_order": {"type": "array", "minItems": 3, "maxItems": 3, "uniqueItems": true}
+      },
+      "additionalProperties": false
+    },
+    "quality": {
+      "type": "object",
+      "required": ["minimum_visible_surface_ratio", "minimum_edge_correlation", "minimum_dynamic_range", "maximum_dark_clipping_ratio", "maximum_bright_clipping_ratio", "gradable_edge_correlation", "gradable_minimum_visible_ratio"],
+      "properties": {
+        "minimum_visible_surface_ratio": {"type": "number", "minimum": 0, "maximum": 1},
+        "minimum_edge_correlation": {"type": "number", "minimum": -1, "maximum": 1},
+        "minimum_dynamic_range": {"type": "number", "minimum": 0},
+        "maximum_dark_clipping_ratio": {"type": "number", "minimum": 0, "maximum": 1},
+        "maximum_bright_clipping_ratio": {"type": "number", "minimum": 0, "maximum": 1},
+        "gradable_edge_correlation": {"type": "number", "minimum": -1, "maximum": 1},
+        "gradable_minimum_visible_ratio": {"type": "number", "minimum": 0, "maximum": 1}
+      },
+      "additionalProperties": false
+    },
+    "execution": {
+      "type": "object",
+      "required": ["backend", "workers", "max_in_flight", "start_method", "blas_threads_per_worker", "max_tasks_per_child"],
+      "properties": {
+        "backend": {"const": "cpu"},
+        "workers": {"type": "integer", "minimum": 1},
+        "max_in_flight": {"type": "integer", "minimum": 1},
+        "start_method": {"enum": ["spawn", "forkserver", "fork"]},
+        "blas_threads_per_worker": {"type": "integer", "minimum": 1},
+        "max_tasks_per_child": {"type": "integer", "minimum": 1}
+      },
+      "additionalProperties": false
+    }
   },
   "additionalProperties": false
 }

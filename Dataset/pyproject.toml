@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "eafd-dataset"
-version = "0.1.0"
-description = "Reproducible Dataset-stage domain randomization for EAFD"
+version = "0.2.0"
+description = "Reproducible damage and observation domain randomization for EAFD"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -13,6 +13,7 @@ dependencies = [
   "openpyxl>=3.1",
   "Pillow>=10.0",
   "PyYAML>=6.0",
+  "threadpoolctl>=3.1",
 ]
 
 [project.scripts]

@@ -2,25 +2,43 @@ from __future__ import annotations
 
 import io
 import math
+import copy
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
+from .config import DAMAGE_TYPES
+from .morphology import MorphologyResult, apply_morphology
 from .utils import stable_hash, stable_id
 
 
 RESAMPLING = Image.Resampling
+OBSERVATION_GENERATOR_VERSION = "observation_randomization_v2"
 
 
 @dataclass
 class RandomizedImage:
     image: Image.Image
+    base_geometry_reference: Image.Image
+    hard_negative_reference: Image.Image
     geometry_reference: Image.Image
     scenario: dict[str, Any]
+    morphology_scenario: dict[str, Any] | None
     transform_trace: list[dict[str, Any]]
     visible_surface_ratio: float
+    valid_surface_mask: np.ndarray
+    damage_masks: dict[str, np.ndarray]
+    hard_negative_masks: dict[str, np.ndarray]
+    procedural_hard_negative_masks: dict[str, np.ndarray]
+    observation_confounder_masks: dict[str, np.ndarray]
+    occlusion_mask: np.ndarray
+    damage_instances: list[dict[str, Any]]
+    hard_negative_instances: list[dict[str, Any]]
+    constraint_trace: list[dict[str, Any]]
+    constraint_status: str
+    generation_attempt_count: int
 
 
 def _seed_int(*parts: Any) -> int:
@@ -73,8 +91,26 @@ def build_scenario(
 ) -> dict[str, Any]:
     """Build a label-independent scenario reused for every source in a view."""
     master_seed = int(config["run"]["seed"])
-    config_hash = config.get("_config_sha256", "unversioned_config")
-    generator = _rng(master_seed, config_hash, "scenario", view_type, scenario_index)
+    observation_hash = config.get(
+        "_observation_config_sha256",
+        config.get("_config_sha256", "unversioned_config"),
+    )
+    substrate_hash = config.get("_substrate_config_sha256", "unversioned_substrate")
+    generator = _rng(
+        master_seed,
+        observation_hash,
+        OBSERVATION_GENERATOR_VERSION,
+        "observation-scenario",
+        view_type,
+        scenario_index,
+    )
+    substrate_generator = _rng(
+        master_seed,
+        substrate_hash,
+        "legacy-substrate-scenario",
+        view_type,
+        scenario_index,
+    )
     synthesis = config["synthesis"]
     profile_name, profile = _stratified_profile(scenario_index, synthesis["profiles"])
     severity_low, severity_high = map(float, profile["severity_range"])
@@ -127,20 +163,45 @@ def build_scenario(
 
     jpeg_quality = int(round(quality_max - (quality_max - quality_min) * severity * generator.random()))
     jpeg_quality = max(quality_min, min(quality_max, jpeg_quality))
+    observation_scenario_id = stable_id(
+        "observation",
+        OBSERVATION_GENERATOR_VERSION,
+        master_seed,
+        observation_hash,
+        view_type,
+        scenario_index,
+    )
+    observation_seed = _seed_int(
+        master_seed,
+        observation_hash,
+        OBSERVATION_GENERATOR_VERSION,
+        "observation-scenario",
+        view_type,
+        scenario_index,
+    )
     scenario = {
-        "scenario_id": stable_id(
-            "scenario", master_seed, config_hash, view_type, scenario_index
+        "scenario_id": observation_scenario_id,
+        "observation_scenario_id": observation_scenario_id,
+        "observation_config_sha256": observation_hash,
+        "observation_generator_version": OBSERVATION_GENERATOR_VERSION,
+        "scenario_seed": observation_seed,
+        "observation_seed": observation_seed,
+        "legacy_scenario_id": stable_id(
+            "scenario",
+            observation_scenario_id,
+            substrate_hash,
+            view_type,
+            scenario_index,
         ),
         "scenario_index": scenario_index,
-        "scenario_seed": _seed_int(
-            master_seed, config_hash, "scenario", view_type, scenario_index
-        ),
         "view_policy": str(view_type).upper(),
         "profile": profile_name,
         "severity": round(severity, 6),
         "geometry": {
-            "surface_patch": bool(generator.random() < patch_probability),
-            "surface_patch_scale": round(float(generator.uniform(patch_low, patch_high)), 6),
+            "surface_patch": bool(substrate_generator.random() < patch_probability),
+            "surface_patch_scale": round(
+                float(substrate_generator.uniform(patch_low, patch_high)), 6
+            ),
             "minimum_roi_coverage": float(composition.get("minimum_roi_coverage", 0.92)),
             "rotation_deg": round(rotation, 6),
             "horizontal_flip": bool(generator.random() < 0.5),
@@ -253,14 +314,18 @@ def _border_color(image: Image.Image) -> tuple[int, int, int]:
     return tuple(int(value) for value in np.median(border, axis=0))
 
 
-def _rotate(image: Image.Image, angle: float) -> Image.Image:
+def _rotate(
+    image: Image.Image,
+    angle: float,
+    fillcolor: tuple[int, int, int] | None = None,
+) -> Image.Image:
     if abs(angle) < 1e-9:
         return image
     return image.rotate(
         angle,
         resample=RESAMPLING.BICUBIC,
         expand=False,
-        fillcolor=_border_color(image),
+        fillcolor=_border_color(image) if fillcolor is None else fillcolor,
     )
 
 
@@ -291,7 +356,11 @@ def _perspective_coefficients(
     return coefficients.tolist()
 
 
-def _perspective(image: Image.Image, offsets: list[list[float]]) -> Image.Image:
+def _perspective(
+    image: Image.Image,
+    offsets: list[list[float]],
+    fillcolor: tuple[int, int, int] | None = None,
+) -> Image.Image:
     if not any(abs(value) > 1e-12 for pair in offsets for value in pair):
         return image
     width, height = image.size
@@ -306,7 +375,7 @@ def _perspective(image: Image.Image, offsets: list[list[float]]) -> Image.Image:
         Image.Transform.PERSPECTIVE,
         coefficients,
         resample=RESAMPLING.BICUBIC,
-        fillcolor=_border_color(image),
+        fillcolor=_border_color(image) if fillcolor is None else fillcolor,
     )
 
 
@@ -350,14 +419,22 @@ def _surface_mask(image: Image.Image) -> tuple[np.ndarray, tuple[int, int, int, 
     return mask, bbox
 
 
+def estimate_surface_mask(
+    image: Image.Image,
+) -> tuple[np.ndarray, tuple[int, int, int, int] | None]:
+    """Public cache boundary for source-major workers."""
+    return _surface_mask(image)
+
+
 def _surface_patch(
     image: Image.Image,
     geometry: dict[str, Any],
     generator: np.random.Generator,
+    cached_surface: tuple[np.ndarray, tuple[int, int, int, int] | None] | None = None,
 ) -> tuple[Image.Image, dict[str, Any]]:
     if not geometry.get("surface_patch"):
         return image, {"name": "surface_roi_patch", "applied": False}
-    mask, bbox = _surface_mask(image)
+    mask, bbox = cached_surface if cached_surface is not None else _surface_mask(image)
     width, height = image.size
     if bbox is None:
         bbox = (0, 0, width, height)
@@ -422,9 +499,12 @@ def _geometry(
     image: Image.Image,
     scenario: dict[str, Any],
     generator: np.random.Generator,
+    cached_surface: tuple[np.ndarray, tuple[int, int, int, int] | None] | None = None,
 ) -> tuple[Image.Image, dict[str, Any]]:
     geometry = scenario["geometry"]
-    result, patch_trace = _surface_patch(image, geometry, generator)
+    result, patch_trace = _surface_patch(
+        image, geometry, generator, cached_surface=cached_surface
+    )
     if patch_trace["applied"]:
         result = _texture_rotate(result, float(geometry["rotation_deg"]))
     else:
@@ -436,6 +516,121 @@ def _geometry(
     if geometry["vertical_flip"]:
         result = ImageOps.flip(result)
     return result, patch_trace
+
+
+def _rotate_mask(image: Image.Image, angle: float, texture_patch: bool) -> Image.Image:
+    if abs(angle) < 1e-9:
+        return image
+    if texture_patch:
+        array = np.asarray(image.convert("L"))
+        height, width = array.shape
+        pad_y = max(4, height // 2)
+        pad_x = max(4, width // 2)
+        padded = np.pad(array, ((pad_y, pad_y), (pad_x, pad_x)), mode="reflect")
+        rotated = Image.fromarray(padded, mode="L").rotate(
+            angle, resample=RESAMPLING.NEAREST, expand=False, fillcolor=0
+        )
+        left = (rotated.width - width) // 2
+        top = (rotated.height - height) // 2
+        return rotated.crop((left, top, left + width, top + height))
+    return image.rotate(
+        angle,
+        resample=RESAMPLING.NEAREST,
+        expand=False,
+        fillcolor=0,
+    )
+
+
+def _perspective_mask(image: Image.Image, offsets: list[list[float]]) -> Image.Image:
+    if not any(abs(value) > 1e-12 for pair in offsets for value in pair):
+        return image
+    width, height = image.size
+    source = [
+        (0.0, 0.0),
+        (width - 1.0, 0.0),
+        (width - 1.0, height - 1.0),
+        (0.0, height - 1.0),
+    ]
+    destination = [
+        (
+            source[index][0] + offsets[index][0] * width,
+            source[index][1] + offsets[index][1] * height,
+        )
+        for index in range(4)
+    ]
+    coefficients = _perspective_coefficients(destination, source)
+    return image.transform(
+        image.size,
+        Image.Transform.PERSPECTIVE,
+        coefficients,
+        resample=RESAMPLING.NEAREST,
+        fillcolor=0,
+    )
+
+
+def _crop_and_restore_mask(image: Image.Image, geometry: dict[str, Any]) -> Image.Image:
+    area = float(geometry["crop_area_fraction"])
+    if area >= 0.999999:
+        return image
+    width, height = image.size
+    aspect_factor = math.exp(float(geometry["crop_aspect_log"]))
+    crop_width = min(width, max(2, round(width * math.sqrt(area * aspect_factor))))
+    crop_height = min(height, max(2, round(height * math.sqrt(area / aspect_factor))))
+    center_x = float(geometry["crop_center"][0]) * width
+    center_y = float(geometry["crop_center"][1]) * height
+    left = int(round(np.clip(center_x - crop_width / 2, 0, width - crop_width)))
+    top = int(round(np.clip(center_y - crop_height / 2, 0, height - crop_height)))
+    return image.crop((left, top, left + crop_width, top + crop_height)).resize(
+        (width, height), RESAMPLING.NEAREST
+    )
+
+
+def _post_patch_geometry(
+    image: Image.Image,
+    geometry: dict[str, Any],
+    *,
+    texture_patch: bool,
+    is_mask: bool = False,
+    fillcolor: tuple[int, int, int] | None = None,
+) -> Image.Image:
+    if is_mask:
+        result = _rotate_mask(image.convert("L"), float(geometry["rotation_deg"]), texture_patch)
+        result = _perspective_mask(result, geometry["perspective_offsets"])
+        result = _crop_and_restore_mask(result, geometry)
+    else:
+        result = (
+            _texture_rotate(image, float(geometry["rotation_deg"]))
+            if texture_patch
+            else _rotate(
+                image,
+                float(geometry["rotation_deg"]),
+                fillcolor=fillcolor,
+            )
+        )
+        result = _perspective(
+            result,
+            geometry["perspective_offsets"],
+            fillcolor=fillcolor,
+        )
+        result = _crop_and_restore(result, geometry)
+    if geometry["horizontal_flip"]:
+        result = ImageOps.mirror(result)
+    if geometry["vertical_flip"]:
+        result = ImageOps.flip(result)
+    return result
+
+
+def _transform_mask(
+    mask: np.ndarray,
+    geometry: dict[str, Any],
+    *,
+    texture_patch: bool,
+) -> np.ndarray:
+    image = Image.fromarray(np.uint8(np.asarray(mask) > 0) * 255, mode="L")
+    transformed = _post_patch_geometry(
+        image, geometry, texture_patch=texture_patch, is_mask=True
+    )
+    return (np.asarray(transformed, dtype=np.uint8) > 0).astype(np.uint8)
 
 
 def _low_frequency_field(
@@ -471,7 +666,7 @@ def _apply_wetness(
     array: np.ndarray,
     area_fraction: float,
     generator: np.random.Generator,
-) -> tuple[np.ndarray, float]:
+) -> tuple[np.ndarray, np.ndarray]:
     height, width = array.shape[:2]
     mask = _coverage_mask(height, width, area_fraction, generator, softness=0.12)
     gray = np.sum(array * np.asarray([0.2126, 0.7152, 0.0722]), axis=2, keepdims=True)
@@ -481,14 +676,14 @@ def _apply_wetness(
     specular = np.clip((specular_field - 0.82) * 5.5, 0.0, 1.0)[..., None]
     wet = np.clip(darkened + specular * 0.28, 0.0, 1.0)
     result = array * (1.0 - mask[..., None]) + wet * mask[..., None]
-    return result, float(np.mean(mask))
+    return result, mask
 
 
 def _apply_dust(
     array: np.ndarray,
     area_fraction: float,
     generator: np.random.Generator,
-) -> tuple[np.ndarray, float]:
+) -> tuple[np.ndarray, np.ndarray]:
     height, width = array.shape[:2]
     mask = _coverage_mask(height, width, area_fraction, generator, softness=0.20)
     dust_color = np.asarray(
@@ -498,7 +693,7 @@ def _apply_dust(
     opacity = float(generator.uniform(0.08, 0.34))
     alpha = mask[..., None] * opacity
     result = array * (1.0 - alpha) + dust_color * alpha
-    return result, float(np.mean(alpha))
+    return result, alpha[..., 0]
 
 
 def _ellipse_mask(
@@ -560,23 +755,42 @@ def _photometric_environment(
     image: Image.Image,
     scenario: dict[str, Any],
     generator: np.random.Generator,
-) -> tuple[Image.Image, float, list[dict[str, Any]]]:
+) -> tuple[Image.Image, float, list[dict[str, Any]], dict[str, np.ndarray]]:
     array = np.asarray(image, dtype=np.float32) / 255.0
     height, width = array.shape[:2]
     trace: list[dict[str, Any]] = []
     environment = scenario["environment"]
+    environment_masks = {
+        "wetness": np.zeros((height, width), dtype=np.uint8),
+        "contamination": np.zeros((height, width), dtype=np.uint8),
+        "occlusion": np.zeros((height, width), dtype=np.uint8),
+    }
 
     if environment["wetness"]:
-        array, coverage = _apply_wetness(array, float(environment["wet_area_fraction"]), generator)
-        trace.append({"name": "wetness", "applied": True, "coverage": round(coverage, 6)})
+        array, wet_mask = _apply_wetness(
+            array, float(environment["wet_area_fraction"]), generator
+        )
+        environment_masks["wetness"] = (wet_mask > 0.05).astype(np.uint8)
+        trace.append(
+            {
+                "name": "wetness",
+                "applied": True,
+                "coverage": round(float(np.mean(wet_mask)), 6),
+            }
+        )
     else:
         trace.append({"name": "wetness", "applied": False})
     if environment["dust"]:
-        array, opacity_coverage = _apply_dust(
+        array, dust_alpha = _apply_dust(
             array, float(environment["dust_area_fraction"]), generator
         )
+        environment_masks["contamination"] = (dust_alpha > 0.01).astype(np.uint8)
         trace.append(
-            {"name": "dust", "applied": True, "opacity_coverage": round(opacity_coverage, 6)}
+            {
+                "name": "dust",
+                "applied": True,
+                "opacity_coverage": round(float(np.mean(dust_alpha)), 6),
+            }
         )
     else:
         trace.append({"name": "dust", "applied": False})
@@ -592,6 +806,7 @@ def _photometric_environment(
         alpha = mask[..., None] * opacity
         array = array * (1.0 - alpha) + color * alpha
         realized = float(np.mean(mask > 0.5))
+        environment_masks["occlusion"] = (mask > 0.5).astype(np.uint8)
         visible_surface = max(0.0, 1.0 - realized)
         trace.append(
             {"name": "foreground_occlusion", "applied": True, "area_fraction": round(realized, 6), "opacity": round(opacity, 6)}
@@ -654,7 +869,7 @@ def _photometric_environment(
         trace.append({"name": "vignette", "applied": False})
 
     output = Image.fromarray(np.uint8(np.clip(array, 0.0, 1.0) * 255.0), mode="RGB")
-    return output, visible_surface, trace
+    return output, visible_surface, trace, environment_masks
 
 
 def _motion_blur(image: Image.Image, length: int, angle_deg: float) -> Image.Image:
@@ -749,27 +964,223 @@ def randomize_image(
     source: Image.Image,
     source_uid: str,
     scenario: dict[str, Any],
+    morphology_scenario: dict[str, Any] | None = None,
+    config: dict[str, Any] | None = None,
+    source_surface: tuple[np.ndarray, tuple[int, int, int, int] | None] | None = None,
 ) -> RandomizedImage:
     sample_seed = _seed_int(scenario["scenario_seed"], source_uid, "spatial")
     generator = np.random.default_rng(sample_seed)
-    geometry_image, patch_trace = _geometry(source, scenario, generator)
-    transformed, visible_after_occlusion, environment_trace = _photometric_environment(
-        geometry_image, scenario, generator
+    geometry = scenario["geometry"]
+
+    morphology_result: MorphologyResult | None = None
+    if morphology_scenario is not None:
+        if config is None:
+            raise ValueError("config is required when morphology_scenario is provided")
+        substrate_seed = _seed_int(
+            morphology_scenario["substrate"]["substrate_seed"],
+            source_uid,
+            "substrate-spatial",
+        )
+        substrate_generator = np.random.default_rng(substrate_seed)
+        substrate_image, patch_trace = _surface_patch(
+            source,
+            morphology_scenario["substrate"],
+            substrate_generator,
+            cached_surface=source_surface,
+        )
+        substrate_surface, _ = _surface_mask(substrate_image)
+        injection_surface = substrate_surface.copy()
+        if patch_trace.get("applied"):
+            # Keep procedural assets away from reflected patch borders so a
+            # camera rotation cannot mirror a damage instance into the frame.
+            margin = max(2, round(min(substrate_image.size) * 0.04))
+            injection_surface[:margin] = 0
+            injection_surface[-margin:] = 0
+            injection_surface[:, :margin] = 0
+            injection_surface[:, -margin:] = 0
+        morphology_result = apply_morphology(
+            substrate_image,
+            injection_surface,
+            source_uid,
+            morphology_scenario,
+            config,
+        )
+        texture_patch = bool(patch_trace.get("applied"))
+        # All staged references must use the same extrapolated background.
+        # A data-dependent fill computed independently after damage injection
+        # would create a false global "damage effect" in perspective padding.
+        geometry_fillcolor = _border_color(substrate_image)
+        base_geometry = _post_patch_geometry(
+            substrate_image,
+            geometry,
+            texture_patch=texture_patch,
+            fillcolor=geometry_fillcolor,
+        )
+        hard_negative_geometry = _post_patch_geometry(
+            morphology_result.hard_negative_reference,
+            geometry,
+            texture_patch=texture_patch,
+            fillcolor=geometry_fillcolor,
+        )
+        geometry_image = _post_patch_geometry(
+            morphology_result.image,
+            geometry,
+            texture_patch=texture_patch,
+            fillcolor=geometry_fillcolor,
+        )
+        valid_surface_mask = _transform_mask(
+            substrate_surface, geometry, texture_patch=texture_patch
+        )
+        damage_masks = {
+            name: _transform_mask(mask, geometry, texture_patch=texture_patch)
+            for name, mask in morphology_result.damage_masks.items()
+        }
+        procedural_hard_masks = {
+            name: _transform_mask(mask, geometry, texture_patch=texture_patch)
+            for name, mask in morphology_result.hard_negative_masks.items()
+        }
+        # The surface estimator is heuristic, while injected morphology support
+        # is known exactly.  Resampling two nested masks independently can leave
+        # a one-pixel ringing fringe outside the estimated surface; preserve the
+        # known injected support instead of silently dropping those labels.
+        known_morphology_support = np.zeros_like(valid_surface_mask, dtype=bool)
+        for mask in [*damage_masks.values(), *procedural_hard_masks.values()]:
+            known_morphology_support |= np.asarray(mask) > 0
+        valid_surface_mask = np.logical_or(
+            valid_surface_mask > 0,
+            known_morphology_support,
+        ).astype(np.uint8)
+    else:
+        geometry_image, patch_trace = _geometry(
+            source, scenario, generator, cached_surface=source_surface
+        )
+        base_geometry = geometry_image.copy()
+        hard_negative_geometry = geometry_image.copy()
+        valid_surface_mask, _ = _surface_mask(geometry_image)
+        valid_surface_mask = (valid_surface_mask >= 0.5).astype(np.uint8)
+        damage_masks = {
+            name: np.zeros((geometry_image.height, geometry_image.width), dtype=np.uint8)
+            for name in DAMAGE_TYPES
+        }
+        procedural_hard_masks = {
+            "rough_finish": np.zeros_like(valid_surface_mask, dtype=np.uint8),
+            "contamination": np.zeros_like(valid_surface_mask, dtype=np.uint8),
+        }
+
+    transformed, visible_after_occlusion, environment_trace, environment_masks = (
+        _photometric_environment(geometry_image, scenario, generator)
     )
     transformed, camera_trace = _camera_pipeline(transformed, scenario, generator)
     crop_visible = float(scenario["geometry"]["crop_area_fraction"])
     roi_coverage = float(patch_trace.get("roi_coverage", 1.0))
     visible = max(0.0, min(1.0, roi_coverage * crop_visible * visible_after_occlusion))
+    hard_negative_masks = {
+        "wetness": environment_masks["wetness"],
+        "contamination": np.logical_or(
+            procedural_hard_masks["contamination"] > 0,
+            environment_masks["contamination"] > 0,
+        ).astype(np.uint8),
+        "rough_finish": procedural_hard_masks["rough_finish"],
+    }
+    occlusion_mask = environment_masks["occlusion"]
+    damage_instances = (
+        copy.deepcopy(morphology_result.damage_instances)
+        if morphology_result is not None
+        else []
+    )
+    for instance in damage_instances:
+        damage_type = instance["damage_type"]
+        mask = damage_masks[damage_type] > 0
+        visible_mask = np.logical_and(mask, occlusion_mask == 0)
+        instance["realized_metrics"]["output_area_fraction"] = round(
+            float(mask.mean()), 6
+        )
+        instance["realized_metrics"]["visibility_fraction"] = round(
+            float(visible_mask.sum() / max(1, mask.sum())), 6
+        )
+    hard_negative_instances = (
+        copy.deepcopy(morphology_result.hard_negative_instances)
+        if morphology_result is not None
+        else []
+    )
+    for instance in hard_negative_instances:
+        hard_type = instance["type"]
+        mask = procedural_hard_masks[hard_type] > 0
+        instance["realized_metrics"]["output_area_fraction"] = round(
+            float(mask.mean()), 6
+        )
+        instance["realized_metrics"]["visibility_fraction"] = round(
+            float(np.logical_and(mask, occlusion_mask == 0).sum() / max(1, mask.sum())),
+            6,
+        )
+    traced_geometry = dict(scenario["geometry"])
+    if morphology_scenario is not None:
+        for unused_substrate_key in (
+            "surface_patch",
+            "surface_patch_scale",
+            "minimum_roi_coverage",
+        ):
+            traced_geometry.pop(unused_substrate_key, None)
     geometry_trace = [
         patch_trace,
-        {"name": "geometry", "applied": True, **scenario["geometry"]},
+        {"name": "geometry", "applied": True, **traced_geometry},
     ]
+    if morphology_scenario is not None and morphology_result is not None:
+        morphology_trace = [
+            {
+                "name": "morphology_compositor",
+                "applied": morphology_scenario["sample_role"]
+                != "observation_only",
+                "sample_role": morphology_scenario["sample_role"],
+                "morphology_scenario_id": morphology_scenario[
+                    "morphology_scenario_id"
+                ],
+                "damage_recipe_id": morphology_scenario["damage_recipe_id"],
+                "hard_negative_recipe_id": morphology_scenario[
+                    "hard_negative_recipe_id"
+                ],
+                "constraint_status": morphology_result.constraint_status,
+                "generation_attempt_count": morphology_result.generation_attempt_count,
+            }
+        ]
+    else:
+        morphology_trace = [
+            {"name": "morphology_compositor", "applied": False}
+        ]
     return RandomizedImage(
         image=transformed,
+        base_geometry_reference=base_geometry,
+        hard_negative_reference=hard_negative_geometry,
         geometry_reference=geometry_image,
         scenario={**scenario, "sample_seed": sample_seed},
-        transform_trace=[*geometry_trace, *environment_trace, *camera_trace],
+        morphology_scenario=morphology_scenario,
+        transform_trace=[
+            *geometry_trace,
+            *morphology_trace,
+            *environment_trace,
+            *camera_trace,
+        ],
         visible_surface_ratio=visible,
+        valid_surface_mask=valid_surface_mask,
+        damage_masks=damage_masks,
+        hard_negative_masks=hard_negative_masks,
+        procedural_hard_negative_masks=procedural_hard_masks,
+        observation_confounder_masks={
+            "wetness": environment_masks["wetness"],
+            "contamination": environment_masks["contamination"],
+        },
+        occlusion_mask=occlusion_mask,
+        damage_instances=damage_instances,
+        hard_negative_instances=hard_negative_instances,
+        constraint_trace=(
+            morphology_result.constraint_trace if morphology_result is not None else []
+        ),
+        constraint_status=(
+            morphology_result.constraint_status if morphology_result is not None else "pass"
+        ),
+        generation_attempt_count=(
+            morphology_result.generation_attempt_count if morphology_result is not None else 1
+        ),
     )
 
 

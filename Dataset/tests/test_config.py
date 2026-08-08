@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from importlib.resources import files
+import copy
 import unittest
 from pathlib import Path
 
@@ -38,6 +39,51 @@ class ConfigTests(unittest.TestCase):
 
         with self.assertRaises(ConfigurationError):
             validate_config(config)
+
+    def test_multi_damage_recipe_requires_expert_approval(self):
+        config = load_config(Path(__file__).parents[1] / "configs" / "default.yaml")
+        candidate = copy.deepcopy(config)
+        candidate["damage"]["recipes"].append(
+            {
+                "id": "unreviewed_combo",
+                "types": ["crack", "surface_loss"],
+                "review_status": "engineering_prior",
+                "enabled": True,
+            }
+        )
+        with self.assertRaises(ConfigurationError):
+            validate_config(candidate)
+
+    def test_bundled_schema_is_enforced_by_runtime_validation(self):
+        config = load_config(Path(__file__).parents[1] / "configs" / "default.yaml")
+        config["schema_version"] = "WRONG"
+        with self.assertRaises(ConfigurationError):
+            validate_config(config)
+
+    def test_generation_and_quality_runtime_types_are_preflighted(self):
+        config = load_config(Path(__file__).parents[1] / "configs" / "default.yaml")
+        mutations = (
+            lambda value: value["synthesis"].__setitem__("output_format", "tiff"),
+            lambda value: value["synthesis"].__setitem__("min_long_side", -5),
+            lambda value: value["synthesis"].__setitem__(
+                "jpeg_quality_range", [500, 1000]
+            ),
+            lambda value: value["synthesis"]["profiles"].__setitem__(
+                "mild", None
+            ),
+            lambda value: value["damage"]["severity_profiles"].__setitem__(
+                "subtle", None
+            ),
+            lambda value: value["quality"].__setitem__(
+                "minimum_edge_correlation", {}
+            ),
+        )
+        for mutate in mutations:
+            candidate = copy.deepcopy(config)
+            mutate(candidate)
+            with self.subTest(candidate=candidate):
+                with self.assertRaises(ConfigurationError):
+                    validate_config(candidate)
 
 
 if __name__ == "__main__":
