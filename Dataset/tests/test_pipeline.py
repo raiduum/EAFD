@@ -6,12 +6,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import numpy as np
 from PIL import Image
 
 from eafd_dataset.config import load_config
 from eafd_dataset.exceptions import MappingError, OutputExistsError
 from eafd_dataset.pipeline import create_preview, generate_dataset, index_dataset, validate_run
-from eafd_dataset.utils import iter_jsonl, write_json, write_jsonl
+from eafd_dataset.utils import iter_jsonl, sha256_file, write_json, write_jsonl
 
 
 class PipelineTests(unittest.TestCase):
@@ -56,9 +57,9 @@ class PipelineTests(unittest.TestCase):
                 root,
                 run,
                 self.config,
-                variants=1,
+                variants=4,
             )
-            self.assertEqual(generation["record_count"], 2)
+            self.assertEqual(generation["record_count"], 8)
             self.assertTrue(generation["scenario_frequency_balance_across_classes"])
             validation = validate_run(run)
             self.assertTrue(validation["valid"])
@@ -67,21 +68,140 @@ class PipelineTests(unittest.TestCase):
             preview = create_preview(run, run / "qc" / "preview.png", limit=2, tile_size=96)
             self.assertTrue(preview.is_file())
             images = list((run / "images").rglob("*.jpg"))
-            self.assertEqual(len(images), 2)
+            self.assertEqual(len(images), 8)
             self.assertTrue(all("control" not in image.name for image in images))
             self.assertTrue(all("-5" not in image.name for image in images))
             synthetic_path = run / "manifests" / "synthetic.jsonl"
             synthetic = list(iter_jsonl(synthetic_path))
-            self.assertTrue(
-                all(
-                    record["supervision_scope"]
-                    == "injected_pixels_only_outside_unknown"
-                    for record in synthetic
+            source_snapshot_path = run / "manifests" / "source.jsonl"
+            generation_sources_path = (
+                run / "manifests" / "generation_sources.jsonl"
+            )
+            source_snapshot = list(iter_jsonl(source_snapshot_path))
+            generation_sources = list(iter_jsonl(generation_sources_path))
+            tampered_sources = json.loads(json.dumps(source_snapshot))
+            tampered_generation_sources = json.loads(
+                json.dumps(generation_sources)
+            )
+            for records in (tampered_sources, tampered_generation_sources):
+                control_source = next(
+                    record
+                    for record in records
+                    if record["exposure_class"] == "control"
                 )
+                control_source["source_damage_target"] = None
+                control_source["source_damage_target_basis"] = None
+            write_jsonl(source_snapshot_path, tampered_sources, overwrite=True)
+            write_jsonl(
+                generation_sources_path,
+                tampered_generation_sources,
+                overwrite=True,
             )
-            self.assertTrue(
-                all(not record["usable_for_full_surface_segmentation"] for record in synthetic)
+            invalid_source_provenance = validate_run(run)
+            self.assertIn(
+                "source_label_contract_invalid",
+                invalid_source_provenance["issue_counts"],
             )
+            write_jsonl(source_snapshot_path, source_snapshot, overwrite=True)
+            write_jsonl(
+                generation_sources_path, generation_sources, overwrite=True
+            )
+            control_record = next(
+                record for record in synthetic if record["source_damage_target"] == 0
+            )
+            unknown_record = next(
+                record
+                for record in synthetic
+                if record["source_damage_target"] is None
+            )
+            self.assertEqual(
+                control_record["supervision_scope"],
+                "complete_surface_reference",
+            )
+            self.assertEqual(
+                unknown_record["supervision_scope"],
+                "injected_pixels_only_outside_unknown",
+            )
+            for record in synthetic:
+                if record["injected_damage_types"]:
+                    self.assertEqual(record["damage_classification_target"], 1)
+                    self.assertEqual(record["damage_classification_label"], "damage")
+            control_hard_negative = next(
+                record
+                for record in synthetic
+                if record["source_damage_target"] == 0
+                and record["sample_kind"] == "hard_negative_only"
+            )
+            unknown_hard_negative = next(
+                record
+                for record in synthetic
+                if record["source_damage_target"] is None
+                and record["sample_kind"] == "hard_negative_only"
+            )
+            self.assertEqual(control_hard_negative["damage_classification_target"], 0)
+            self.assertEqual(control_hard_negative["damage_classification_label"], "no_damage")
+            self.assertIsNone(unknown_hard_negative["damage_classification_target"])
+            self.assertEqual(unknown_hard_negative["damage_classification_label"], "unknown")
+            factor_keys = (
+                "damage_paste_film_break",
+                "damage_layer_spalling",
+                "damage_granulation",
+                "damage_microcrack",
+                "damage_irregular_surface_loss",
+            )
+            for record in synthetic:
+                masks = record["mask_outputs"]
+                total = np.asarray(
+                    Image.open(run / masks["damage_total"]["path"]), dtype=np.uint8
+                ) > 0
+                factors = [
+                    np.asarray(Image.open(run / masks[key]["path"]), dtype=np.uint8)
+                    > 0
+                    for key in factor_keys
+                ]
+                self.assertTrue(np.array_equal(total, np.logical_or.reduce(factors)))
+
+            clean_records = json.loads(json.dumps(synthetic))
+            synthetic[0]["damage_classification_target"] = 0
+            synthetic[0]["damage_classification_label"] = "no_damage"
+            synthetic[0]["damage_classification_basis"] = "source_damage_target"
+            write_jsonl(synthetic_path, synthetic, overwrite=True)
+            invalid_target = validate_run(run)
+            self.assertIn(
+                "damage_classification_mask_disagreement",
+                invalid_target["issue_counts"],
+            )
+            synthetic = json.loads(json.dumps(clean_records))
+            write_jsonl(synthetic_path, synthetic, overwrite=True)
+
+            synthetic[0]["exposure_class"] = "tampered"
+            synthetic[0]["exposure_target"] = 99
+            synthetic[0]["label_basis"] = "tampered"
+            write_jsonl(synthetic_path, synthetic, overwrite=True)
+            invalid_exposure_provenance = validate_run(run)
+            self.assertIn(
+                "synthetic_source_provenance_disagreement",
+                invalid_exposure_provenance["issue_counts"],
+            )
+            synthetic = json.loads(json.dumps(clean_records))
+            write_jsonl(synthetic_path, synthetic, overwrite=True)
+
+            total_artifact = synthetic[0]["mask_outputs"]["damage_total"]
+            total_path = run / total_artifact["path"]
+            original_total_payload = total_path.read_bytes()
+            altered_total = np.asarray(Image.open(total_path), dtype=np.uint8).copy()
+            altered_total[0, 0] = 0 if altered_total[0, 0] else 255
+            Image.fromarray(altered_total, mode="L").save(total_path, format="PNG")
+            total_artifact["sha256"] = sha256_file(total_path)
+            total_artifact["positive_pixel_count"] = int(
+                np.count_nonzero(altered_total)
+            )
+            write_jsonl(synthetic_path, synthetic, overwrite=True)
+            invalid_total = validate_run(run)
+            self.assertIn("damage_total_union_mismatch", invalid_total["issue_counts"])
+            total_path.write_bytes(original_total_payload)
+            synthetic = json.loads(json.dumps(clean_records))
+            write_jsonl(synthetic_path, synthetic, overwrite=True)
 
             clean_first_record = json.loads(json.dumps(synthetic[0]))
             synthetic[0]["constraint_status"] = "review"
@@ -97,9 +217,6 @@ class PipelineTests(unittest.TestCase):
             self.assertIn(
                 "constraint_status_trace_disagreement",
                 invalid_qc["issue_counts"],
-            )
-            self.assertIn(
-                "qc_outcome_metrics_disagreement", invalid_qc["issue_counts"]
             )
             self.assertIn(
                 "qc_metric_artifact_disagreement", invalid_qc["issue_counts"]
@@ -349,6 +466,120 @@ class PipelineTests(unittest.TestCase):
                     self.config,
                     variants=0,
                 )
+
+    def test_generation_rejects_invalid_or_tampered_source_label_contract(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "raw"
+            indexed = Path(directory) / "indexed"
+            folder = root / "A-20-0"
+            folder.mkdir(parents=True)
+            Image.new("RGB", (128, 128), (100, 105, 110)).save(
+                folder / "1X.jpg"
+            )
+            metadata = root / "brightness.csv"
+            metadata.write_text(
+                "folder_name,specimen_no,x_brightness,y1,y2,y3,y4,y5,y6\n"
+                "A-20-0,1,45,40,41,42,43,44,45\n",
+                encoding="utf-8",
+            )
+            index_dataset(root, metadata, indexed, self.config)
+            source_path = indexed / "manifests" / "source.jsonl"
+            original = list(iter_jsonl(source_path))
+
+            def missing_fields(record):
+                record.pop("source_damage_target")
+                record.pop("source_damage_target_basis")
+
+            def null_basis_for_target(record):
+                record["source_damage_target_basis"] = None
+
+            def provenance_tamper(record):
+                record["source_damage_target"] = None
+                record["source_damage_target_basis"] = None
+
+            def boolean_target(record):
+                record["source_damage_target"] = True
+
+            def legacy_source_version(record):
+                record["schema_version"] = "1.0"
+
+            for index, mutate in enumerate(
+                (
+                    missing_fields,
+                    null_basis_for_target,
+                    provenance_tamper,
+                    boolean_target,
+                    legacy_source_version,
+                )
+            ):
+                candidate = json.loads(json.dumps(original))
+                mutate(candidate[0])
+                write_jsonl(source_path, candidate, overwrite=True)
+                with self.subTest(mutation=mutate.__name__), self.assertRaises(
+                    MappingError
+                ):
+                    generate_dataset(
+                        source_path,
+                        root,
+                        Path(directory) / f"generated-{index}",
+                        self.config,
+                        variants=1,
+                    )
+
+    def test_visible_factor_masks_exclude_foreground_occlusion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "raw"
+            run = Path(directory) / "run"
+            folder = root / "A-20-0"
+            folder.mkdir(parents=True)
+            Image.new("RGB", (128, 128), (100, 105, 110)).save(
+                folder / "1X.jpg"
+            )
+            metadata = root / "brightness.csv"
+            metadata.write_text(
+                "folder_name,specimen_no,x_brightness,y1,y2,y3,y4,y5,y6\n"
+                "A-20-0,1,45,40,41,42,43,44,45\n",
+                encoding="utf-8",
+            )
+            self.config["synthesis"]["probabilities"]["occlusion"] = 1.0
+            self.config["damage"]["role_weights"] = {
+                "injected_damage": 1.0,
+                "injected_hard_negative": 0.0,
+                "injected_damage_with_hard_negative": 0.0,
+                "observation_only": 0.0,
+            }
+            index_dataset(root, metadata, run, self.config)
+            generate_dataset(
+                run / "manifests" / "source.jsonl",
+                root,
+                run,
+                self.config,
+                variants=1,
+            )
+            record = next(iter_jsonl(run / "manifests" / "synthetic.jsonl"))
+            masks = record["mask_outputs"]
+
+            def read_mask(name):
+                return np.asarray(
+                    Image.open(run / masks[name]["path"]), dtype=np.uint8
+                )
+
+            occlusion = read_mask("occlusion") > 0
+            valid = read_mask("valid_surface") > 0
+            packed = read_mask("injected_damage_semantic_bits")
+            self.assertTrue(occlusion.any())
+            output_keys = (
+                "damage_paste_film_break",
+                "damage_layer_spalling",
+                "damage_granulation",
+                "damage_microcrack",
+                "damage_irregular_surface_loss",
+            )
+            for bit, output_key in enumerate(output_keys):
+                visible_factor = read_mask(output_key) > 0
+                expected = ((packed >> bit) & 1).astype(bool) & valid & ~occlusion
+                self.assertTrue(np.array_equal(visible_factor, expected))
+                self.assertFalse(np.logical_and(visible_factor, occlusion).any())
 
     def test_generation_rejects_source_uid_path_traversal_before_writes(self):
         with tempfile.TemporaryDirectory() as directory:

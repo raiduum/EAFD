@@ -1,14 +1,14 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://eafd.local/schemas/config.schema.json",
-  "title": "EAFD Dataset v2 configuration",
+  "title": "EAFD Dataset v3 configuration",
   "type": "object",
   "required": [
-    "schema_version", "run", "input", "metadata", "identity", "synthesis",
+    "schema_version", "run", "input", "metadata", "identity", "labels", "synthesis",
     "damage", "hard_negatives", "constraints", "masks", "quality", "execution"
   ],
   "properties": {
-    "schema_version": {"const": "2.0"},
+    "schema_version": {"const": "3.0"},
     "run": {
       "type": "object",
       "required": ["seed", "protocol"],
@@ -19,17 +19,56 @@
       },
       "additionalProperties": true
     },
-    "input": {"type": "object"},
+    "input": {
+      "type": "object",
+      "required": ["primary_surface_view", "auxiliary_views", "duplicate_policy"],
+      "properties": {
+        "primary_surface_view": {"const": "X"},
+        "auxiliary_views": {
+          "type": "array", "minItems": 2, "maxItems": 2, "uniqueItems": true,
+          "items": {"enum": ["Y", "Y-L"]}
+        },
+        "duplicate_policy": {"const": "quarantine"}
+      },
+      "additionalProperties": true
+    },
     "metadata": {"type": "object"},
     "identity": {"type": "object"},
-    "labels": {"type": "object"},
+    "labels": {
+      "type": "object",
+      "required": [
+        "temperature_to_class", "class_to_target", "label_basis",
+        "source_damage_target_by_exposure_class",
+        "source_damage_target_basis_by_exposure_class"
+      ],
+      "properties": {
+        "temperature_to_class": {
+          "type": "object", "minProperties": 1,
+          "additionalProperties": {"type": "string", "minLength": 1}
+        },
+        "class_to_target": {
+          "type": "object", "minProperties": 1,
+          "additionalProperties": {"type": "integer", "enum": [0, 1]}
+        },
+        "label_basis": {"type": "string", "minLength": 1},
+        "source_damage_target_by_exposure_class": {
+          "type": "object", "minProperties": 1,
+          "additionalProperties": {"type": ["integer", "null"], "enum": [0, null]}
+        },
+        "source_damage_target_basis_by_exposure_class": {
+          "type": "object", "minProperties": 1,
+          "additionalProperties": {"type": ["string", "null"]}
+        }
+      },
+      "additionalProperties": false
+    },
     "synthesis": {
       "type": "object",
       "required": ["variants_per_source", "scenario_bank", "include_views", "min_long_side", "max_long_side", "output_format", "jpeg_quality_range", "profiles", "probabilities", "limits"],
       "properties": {
         "variants_per_source": {"type": "integer", "minimum": 1},
         "scenario_bank": {"const": true},
-        "include_views": {"type": "array", "items": {"enum": ["X", "Y"]}, "minItems": 1},
+        "include_views": {"type": "array", "items": {"const": "X"}, "minItems": 1, "maxItems": 1},
         "min_long_side": {"type": "integer", "minimum": 1},
         "max_long_side": {"type": "integer", "minimum": 1},
         "output_format": {"enum": ["jpg", "jpeg", "png"]},
@@ -64,10 +103,11 @@
         "observations_per_asset": {"type": "integer", "minimum": 1},
         "role_weights": {
           "type": "object",
-          "required": ["injected_damage", "injected_hard_negative", "observation_only"],
+          "required": ["injected_damage", "injected_hard_negative", "injected_damage_with_hard_negative", "observation_only"],
           "properties": {
             "injected_damage": {"type": "number", "minimum": 0, "maximum": 1},
             "injected_hard_negative": {"type": "number", "minimum": 0, "maximum": 1},
+            "injected_damage_with_hard_negative": {"type": "number", "minimum": 0, "maximum": 1},
             "observation_only": {"type": "number", "minimum": 0, "maximum": 1}
           },
           "additionalProperties": false
@@ -150,10 +190,12 @@
     },
     "masks": {
       "type": "object",
-      "required": ["save", "format", "coordinate_space", "damage_bit_order", "hard_negative_bit_order"],
+      "required": ["save", "format", "save_factor_masks", "visible_training_masks", "coordinate_space", "damage_bit_order", "hard_negative_bit_order"],
       "properties": {
         "save": {"const": true},
-        "format": {"const": "semantic_bits_png"},
+        "format": {"const": "semantic_bits_and_binary_png"},
+        "save_factor_masks": {"const": true},
+        "visible_training_masks": {"const": true},
         "coordinate_space": {"const": "final_output_pixels"},
         "damage_bit_order": {"type": "array", "minItems": 5, "maxItems": 5, "uniqueItems": true},
         "hard_negative_bit_order": {"type": "array", "minItems": 3, "maxItems": 3, "uniqueItems": true}

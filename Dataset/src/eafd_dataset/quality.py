@@ -67,9 +67,15 @@ def derive_quality_outcome(
         reasons.append("excessive_bright_clipping")
     if metrics["mask_image_dimension_match"] is not True:
         reasons.append("mask_image_dimension_mismatch")
-    if sample_role == "injected_damage" and damage_pixels == 0:
+    if sample_role in {
+        "injected_damage",
+        "injected_damage_with_hard_negative",
+    } and damage_pixels == 0:
         reasons.append("expected_injected_damage_mask_is_empty")
-    if sample_role == "injected_hard_negative" and hard_pixels == 0:
+    if sample_role in {
+        "injected_hard_negative",
+        "injected_damage_with_hard_negative",
+    } and hard_pixels == 0:
         reasons.append("expected_hard_negative_mask_is_empty")
     if damage_pixels:
         if float(metrics["damage_surface_containment_ratio"]) < float(
@@ -400,6 +406,7 @@ class DistributionAuditAccumulator:
     def __init__(self) -> None:
         self.record_count = 0
         self.class_counts: Counter[str] = Counter()
+        self.damage_classification_counts: Counter[str] = Counter()
         self.scenario_sets: dict[str, Counter[str]] = defaultdict(Counter)
         self.profiles: dict[str, Counter[str]] = defaultdict(Counter)
         self.qc_status_counts: Counter[str] = Counter()
@@ -412,6 +419,10 @@ class DistributionAuditAccumulator:
         self.record_count += 1
         label = str(row.get("exposure_class"))
         self.class_counts[label] += 1
+        damage_target = row.get("damage_classification_target")
+        self.damage_classification_counts[
+            "unknown" if damage_target is None else str(int(damage_target))
+        ] += 1
         self.scenario_sets[label][
             str(row.get("observation_scenario_id", row.get("scenario_id")))
         ] += 1
@@ -476,6 +487,9 @@ class DistributionAuditAccumulator:
         return {
             "record_count": self.record_count,
             "class_counts": dict(self.class_counts),
+            "damage_classification_target_counts": dict(
+                self.damage_classification_counts
+            ),
             "scenario_counts_by_class": {
                 label: dict(counter) for label, counter in scenario_sets.items()
             },

@@ -92,6 +92,8 @@ class MorphologyTests(unittest.TestCase):
     def test_default_batch_covers_every_damage_and_explicit_hard_negative_type(self):
         damage_seen = set()
         hard_seen = set()
+        roles_seen = set()
+        multi_damage_seen = False
         repeat = int(self.config["damage"]["observations_per_asset"])
         for variant_index in range(int(self.config["synthesis"]["variants_per_source"])):
             scenario = build_morphology_scenario(
@@ -99,8 +101,42 @@ class MorphologyTests(unittest.TestCase):
             )
             damage_seen.update(scenario["damage_types"])
             hard_seen.update(scenario["hard_negative_types"])
+            roles_seen.add(scenario["sample_role"])
+            multi_damage_seen = multi_damage_seen or len(scenario["damage_types"]) > 1
         self.assertEqual(damage_seen, set(DAMAGE_TYPES))
         self.assertEqual(hard_seen, {"rough_finish", "contamination"})
+        self.assertIn("injected_damage_with_hard_negative", roles_seen)
+        self.assertTrue(multi_damage_seen)
+
+    def test_multi_damage_recipe_preserves_independent_overlapping_factor_masks(self):
+        scenario = None
+        result = None
+        active = None
+        for index in range(80):
+            candidate = build_morphology_scenario(index, "X", self.config)
+            if len(candidate["damage_types"]) <= 1:
+                continue
+            rendered = apply_morphology(
+                self.image, self.surface, "source_combo", candidate, self.config
+            )
+            candidate_masks = [
+                rendered.damage_masks[name] > 0
+                for name in candidate["damage_types"]
+            ]
+            if np.logical_and.reduce(candidate_masks).any():
+                scenario = candidate
+                result = rendered
+                active = candidate_masks
+                break
+        self.assertIsNotNone(scenario)
+        self.assertIsNotNone(result)
+        self.assertIsNotNone(active)
+        assert scenario is not None and result is not None and active is not None
+        self.assertTrue(all(mask.any() for mask in active))
+        self.assertTrue(np.logical_and.reduce(active).any())
+        self.assertEqual(len(result.damage_instances), len(active))
+        packed = sum(mask.astype(np.uint8) << bit for bit, mask in enumerate(active))
+        self.assertTrue(np.any(packed == (1 << len(active)) - 1))
 
     def test_damage_observation_and_execution_hashes_are_independent(self):
         base_damage = build_morphology_scenario(0, "X", self.config)

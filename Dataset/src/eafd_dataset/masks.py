@@ -9,6 +9,44 @@ from PIL import Image
 from .utils import sha256_bytes
 
 
+DAMAGE_FACTOR_OUTPUT_KEYS = {
+    "paste_discontinuity": "damage_paste_film_break",
+    "delamination": "damage_layer_spalling",
+    "granulation": "damage_granulation",
+    "crack": "damage_microcrack",
+    "surface_loss": "damage_irregular_surface_loss",
+}
+HARD_NEGATIVE_FACTOR_OUTPUT_KEYS = {
+    "wetness": "hard_negative_wetness",
+    "contamination": "hard_negative_contamination",
+    "rough_finish": "hard_negative_rough_finish",
+}
+
+
+def union_binary_masks(
+    masks: Mapping[str, np.ndarray],
+    order: Sequence[str],
+) -> np.ndarray:
+    shape: tuple[int, int] | None = None
+    union: np.ndarray | None = None
+    for name in order:
+        if name not in masks:
+            raise ValueError(f"Missing binary mask: {name}")
+        values = np.asarray(masks[name])
+        if values.ndim != 2:
+            raise ValueError(f"Mask {name} must be two-dimensional")
+        if shape is None:
+            shape = values.shape
+            union = np.zeros(shape, dtype=np.uint8)
+        elif values.shape != shape:
+            raise ValueError("All binary masks must share one shape")
+        assert union is not None
+        union |= (values > 0).astype(np.uint8)
+    if union is None:
+        raise ValueError("order cannot be empty")
+    return union
+
+
 def pack_semantic_bits(
     masks: Mapping[str, np.ndarray],
     bit_order: Sequence[str],

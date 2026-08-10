@@ -13,6 +13,14 @@ from .utils import stable_hash, stable_id
 
 GENERATOR_VERSION = "parametric_morphology_v2"
 RESAMPLING = Image.Resampling
+DAMAGE_SAMPLE_ROLES = {
+    "injected_damage",
+    "injected_damage_with_hard_negative",
+}
+HARD_NEGATIVE_SAMPLE_ROLES = {
+    "injected_hard_negative",
+    "injected_damage_with_hard_negative",
+}
 
 
 @dataclass
@@ -54,6 +62,20 @@ def _stratified_choice(index: int, weights: Mapping[str, float]) -> str:
 
 def _choice_ordinal(index: int, weights: Mapping[str, float], choice: str) -> int:
     return sum(_stratified_choice(item, weights) == choice for item in range(index + 1)) - 1
+
+
+def _role_set_ordinal(
+    index: int,
+    weights: Mapping[str, float],
+    choices: set[str],
+) -> int:
+    return (
+        sum(
+            _stratified_choice(item, weights) in choices
+            for item in range(index + 1)
+        )
+        - 1
+    )
 
 
 def _range_sample(
@@ -123,9 +145,9 @@ def build_morphology_scenario(
     severity_profile: str | None = None
     severity = 0.0
     damage_parameters: dict[str, dict[str, Any]] = {}
-    if role == "injected_damage":
+    if role in DAMAGE_SAMPLE_ROLES:
         recipes = [item for item in damage_config["recipes"] if item.get("enabled")]
-        ordinal = _choice_ordinal(asset_index, role_weights, role)
+        ordinal = _role_set_ordinal(asset_index, role_weights, DAMAGE_SAMPLE_ROLES)
         damage_recipe = recipes[ordinal % len(recipes)]
         profiles = damage_config["severity_profiles"]
         profile_weights = {
@@ -150,9 +172,13 @@ def build_morphology_scenario(
 
     hard_recipe: dict[str, Any] | None = None
     hard_parameters: dict[str, dict[str, Any]] = {}
-    if role == "injected_hard_negative" and hard_config.get("enabled", False):
+    if role in HARD_NEGATIVE_SAMPLE_ROLES and hard_config.get("enabled", False):
         recipes = [item for item in hard_config["recipes"] if item.get("enabled")]
-        ordinal = _choice_ordinal(asset_index, role_weights, role)
+        ordinal = _role_set_ordinal(
+            asset_index,
+            role_weights,
+            HARD_NEGATIVE_SAMPLE_ROLES,
+        )
         hard_recipe = recipes[ordinal % len(recipes)]
         for hard_type in hard_recipe["types"]:
             parameters = hard_config["types"][hard_type]
@@ -167,13 +193,7 @@ def build_morphology_scenario(
             }
 
     composition = config["synthesis"].get("composition", {})
-    is_x = str(view_type).upper() == "X"
-    patch_probability = float(
-        composition.get(
-            "x_surface_patch_probability" if is_x else "y_surface_patch_probability",
-            0.0,
-        )
-    )
+    patch_probability = float(composition.get("surface_patch_probability", 0.0))
     patch_low, patch_high = map(
         float, composition.get("patch_scale_range", [0.5, 0.8])
     )
@@ -751,8 +771,8 @@ def _constraint_evaluation(
         target = float(values["requested_area_fraction_surface"])
         area_errors.append(abs(realized - target) / max(target, 1e-8))
     maximum_area_error = max(area_errors, default=0.0)
-    expected_damage = scenario["sample_role"] == "injected_damage"
-    expected_hard = scenario["sample_role"] == "injected_hard_negative"
+    expected_damage = scenario["sample_role"] in DAMAGE_SAMPLE_ROLES
+    expected_hard = scenario["sample_role"] in HARD_NEGATIVE_SAMPLE_ROLES
     hard_nonzero = any(np.any(mask) for mask in hard_masks.values())
     rules = [
         {

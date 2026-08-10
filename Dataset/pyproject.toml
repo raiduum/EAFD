@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "eafd-dataset"
-version = "0.2.0"
-description = "Reproducible damage and observation domain randomization for EAFD"
+version = "0.3.0"
+description = "Exposed-surface damage classification domain randomization for EAFD"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

@@ -1,4 +1,4 @@
-schema_version: "2.0"
+schema_version: "3.0"
 
 run:
   seed: 260808
@@ -12,7 +12,10 @@ input:
   apply_exif_orientation: true
   preferred_extensions: [".tif", ".tiff", ".jpg", ".jpeg", ".png", ".webp"]
   duplicate_policy: "quarantine"
-  auxiliary_views: ["Y-L"]
+  # X is the single field-observable exposed surface. Y and Y-L remain indexed
+  # for provenance, but they are never synthesis substrates.
+  primary_surface_view: "X"
+  auxiliary_views: ["Y", "Y-L"]
 
 metadata:
   sheet: "명도"
@@ -45,18 +48,26 @@ labels:
     control: 0
     freeze_exposed: 1
   label_basis: "controlled_exposure_condition"
+  # This mapping is intentionally separate from exposure_target. A non-freezing
+  # control is usable as a class-0 reference; freeze exposure alone is not
+  # silently promoted to confirmed image damage.
+  source_damage_target_by_exposure_class:
+    control: 0
+    freeze_exposed: null
+  source_damage_target_basis_by_exposure_class:
+    control: "controlled_nonfreezing_reference"
+    freeze_exposed: null
 
 synthesis:
-  variants_per_source: 24
+  variants_per_source: 36
   scenario_bank: true
-  include_views: ["X", "Y"]
+  include_views: ["X"]
   min_long_side: 1024
   max_long_side: 2048
   output_format: "jpg"
   jpeg_quality_range: [45, 98]
   composition:
-    x_surface_patch_probability: 0.75
-    y_surface_patch_probability: 0.55
+    surface_patch_probability: 0.75
     patch_scale_range: [0.38, 0.62]
     minimum_roi_coverage: 0.98
   profiles:
@@ -110,8 +121,9 @@ damage:
   enabled: true
   observations_per_asset: 3
   role_weights:
-    injected_damage: 0.65
-    injected_hard_negative: 0.25
+    injected_damage: 0.55
+    injected_hard_negative: 0.20
+    injected_damage_with_hard_negative: 0.15
     observation_only: 0.10
   severity_profiles:
     subtle:
@@ -123,8 +135,9 @@ damage:
     pronounced:
       weight: 0.20
       severity_range: [0.65, 0.92]
-  # Only conservative single-damage engineering recipes are enabled until
-  # multi-damage combinations receive domain-expert review.
+  # Single factors isolate visual evidence; composite engineering-prior recipes
+  # teach independent multi-label masks and realistic co-occurrence. They are
+  # generator priors, not claims about physical severity or depth.
   recipes:
     - id: paste_discontinuity_only
       types: [paste_discontinuity]
@@ -144,6 +157,14 @@ damage:
       enabled: true
     - id: surface_loss_only
       types: [surface_loss]
+      review_status: engineering_prior
+      enabled: true
+    - id: film_break_with_microcrack
+      types: [paste_discontinuity, crack]
+      review_status: engineering_prior
+      enabled: true
+    - id: layer_spalling_with_surface_loss
+      types: [delamination, surface_loss]
       review_status: engineering_prior
       enabled: true
   types:
@@ -201,7 +222,7 @@ constraints:
   max_attempts: 8
   minimum_surface_containment_ratio: 0.995
   max_union_area_fraction: 0.30
-  max_pairwise_overlap_ratio: 0.10
+  max_pairwise_overlap_ratio: 0.35
   minimum_realized_damage_area_fraction: 0.0001
   maximum_requested_area_relative_error: 0.85
   minimum_damage_visible_fraction: 0.50
@@ -213,7 +234,11 @@ constraints:
 
 masks:
   save: true
-  format: semantic_bits_png
+  # Packed masks remain canonical for overlap-preserving QC. Binary projections
+  # are emitted for direct classification/auxiliary-segmentation training.
+  format: semantic_bits_and_binary_png
+  save_factor_masks: true
+  visible_training_masks: true
   coordinate_space: final_output_pixels
   damage_bit_order:
     [paste_discontinuity, delamination, granulation, crack, surface_loss]

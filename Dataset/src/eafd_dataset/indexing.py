@@ -184,36 +184,26 @@ class MetadataMatcher:
 
 
 def _preferred_roles(candidates: list[ImageCandidate], config: dict[str, Any]) -> dict[str, str]:
-    rank = {
-        extension.casefold(): index
-        for index, extension in enumerate(config["input"].get("preferred_extensions", []))
-    }
     auxiliary = {normalize_text(value).upper() for value in config["input"].get("auxiliary_views", [])}
+    primary_surface_view = normalize_text(
+        config["input"]["primary_surface_view"]
+    ).upper()
     grouped: dict[tuple[str, int | None, str | None], list[ImageCandidate]] = defaultdict(list)
     for candidate in candidates:
         parent = normalized_key(candidate.parent_candidates[0] if candidate.parent_candidates else "")
         grouped[(parent, candidate.specimen_no, candidate.view)].append(candidate)
     roles: dict[str, str] = {}
-    duplicate_policy = str(config["input"].get("duplicate_policy", "quarantine"))
     for group in grouped.values():
-        if group[0].view in auxiliary:
+        if group[0].view != primary_surface_view:
+            role = "auxiliary" if group[0].view in auxiliary else "excluded"
             for item in group:
-                roles[item.relative_path] = "auxiliary"
+                roles[item.relative_path] = role
             continue
-        ordered = sorted(
-            group,
-            key=lambda item: (
-                rank.get(item.extension, len(rank) + 1),
-                -(item.width or 0) * (item.height or 0),
-                item.relative_path,
-            ),
-        )
-        if len(ordered) > 1 and duplicate_policy != "prefer_extension":
-            for item in ordered:
+        if len(group) > 1:
+            for item in group:
                 roles[item.relative_path] = "ambiguous_duplicate_key"
         else:
-            for index, item in enumerate(ordered):
-                roles[item.relative_path] = "source" if index == 0 else "derivative_or_duplicate"
+            roles[group[0].relative_path] = "source"
     return roles
 
 
@@ -230,10 +220,22 @@ def _target_fields(record: BrightnessRecord | None, config: dict[str, Any]) -> d
         temperature_key = str(int(temperature)) if float(temperature).is_integer() else str(temperature)
     exposure_class = config["labels"].get("temperature_to_class", {}).get(temperature_key)
     target = config["labels"].get("class_to_target", {}).get(exposure_class)
+    source_damage_target = config["labels"].get(
+        "source_damage_target_by_exposure_class", {}
+    ).get(exposure_class)
+    source_damage_target_basis = config["labels"].get(
+        "source_damage_target_basis_by_exposure_class", {}
+    ).get(exposure_class)
     return {
         "exposure_class": exposure_class,
         "exposure_target": target,
         "label_basis": config["labels"].get("label_basis") if target is not None else None,
+        "source_damage_target": source_damage_target,
+        "source_damage_target_basis": (
+            source_damage_target_basis
+            if source_damage_target is not None
+            else None
+        ),
     }
 
 
@@ -251,6 +253,8 @@ def build_source_index(
         "ambiguous": [],
         "excluded": [],
         "invalid": [],
+        "missing_primary_surface": [],
+        "duplicate_primary_surface": [],
     }
     used_metadata_rows: set[tuple[str, int]] = set()
 
@@ -345,7 +349,7 @@ def build_source_index(
 
         target_fields = _target_fields(match, config)
         record = {
-            "schema_version": "1.0",
+            "schema_version": "2.0",
             "source_uid": source_uid,
             "capture_id": capture_id,
             "source_asset_sha256": candidate.asset_sha256,
@@ -403,8 +407,52 @@ def build_source_index(
             reports["excluded"].append(report_item)
 
     metadata_unmatched = []
+    primary_surface_view = normalize_text(
+        config["input"]["primary_surface_view"]
+    ).upper()
+    primary_by_metadata: dict[tuple[str, int], list[dict[str, Any]]] = defaultdict(list)
+    for record in records:
+        metadata_ref = record.get("metadata_ref")
+        if (
+            record.get("view_type") == primary_surface_view
+            and isinstance(metadata_ref, dict)
+            and metadata_ref.get("block") is not None
+            and metadata_ref.get("row") is not None
+        ):
+            primary_by_metadata[
+                (str(metadata_ref["block"]), int(metadata_ref["row"]))
+            ].append(record)
+    for metadata_key, primary_candidates in primary_by_metadata.items():
+        if len(primary_candidates) <= 1:
+            continue
+        for record in primary_candidates:
+            if "duplicate_primary_surface" not in record["exclusion_reasons"]:
+                record["exclusion_reasons"].append("duplicate_primary_surface")
+            record["view_role"] = "ambiguous_duplicate_key"
+            record["image_key_status"] = "ambiguous"
+            record["eligible_for_synthesis"] = False
+            duplicate_item = {
+                "source_path": record["source_path"],
+                "specimen_no": record["specimen_no"],
+                "view_type": record["view_type"],
+                "status": "duplicate_primary_surface",
+                "candidate_blocks": [metadata_key[0]],
+                "reasons": list(record["exclusion_reasons"]),
+            }
+            if not any(
+                item.get("source_path") == record["source_path"]
+                and item.get("status") == "duplicate_primary_surface"
+                for item in reports["ambiguous"]
+            ):
+                reports["ambiguous"].append(duplicate_item)
+            if not any(
+                item.get("source_path") == record["source_path"]
+                for item in reports["excluded"]
+            ):
+                reports["excluded"].append(duplicate_item)
     for item in metadata.records:
-        if (item.source_block, item.source_row) not in used_metadata_rows:
+        metadata_key = (item.source_block, item.source_row)
+        if metadata_key not in used_metadata_rows:
             metadata_unmatched.append(
                 {
                     "folder_raw": item.folder_raw,
@@ -413,6 +461,21 @@ def build_source_index(
                     "source_row": item.source_row,
                 }
             )
+        primary_candidates = primary_by_metadata.get(metadata_key, [])
+        primary_report = {
+            "folder_raw": item.folder_raw,
+            "specimen_no": item.specimen_no,
+            "source_block": item.source_block,
+            "source_row": item.source_row,
+            "primary_surface_view": primary_surface_view,
+            "candidate_paths": [
+                str(candidate["source_path"]) for candidate in primary_candidates
+            ],
+        }
+        if not primary_candidates:
+            reports["missing_primary_surface"].append(primary_report)
+        elif len(primary_candidates) > 1:
+            reports["duplicate_primary_surface"].append(primary_report)
     reports["metadata_unmatched"] = metadata_unmatched
     summary = {
         "image_count": len(candidates),
@@ -424,5 +487,10 @@ def build_source_index(
             Counter(str(item["metadata_match_status"]) for item in records)
         ),
         "unmatched_metadata_record_count": len(metadata_unmatched),
+        "missing_primary_surface_count": len(reports["missing_primary_surface"]),
+        "duplicate_primary_surface_count": len(
+            reports["duplicate_primary_surface"]
+        ),
+        "primary_surface_view": primary_surface_view,
     }
     return records, reports, summary
