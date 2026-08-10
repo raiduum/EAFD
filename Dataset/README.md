@@ -4,9 +4,9 @@ This directory is the complete boundary of the current project stage. It turns
 laboratory images and measurement tables into traceable source manifests and
 field-like synthetic images. It does **not** train or evaluate a model.
 
-## What v2 synthesizes
+## What v3 synthesizes
 
-The v2 engine combines two independently seeded axes:
+The v3 engine combines two independently seeded axes:
 
 - a parametric morphology asset axis for paste discontinuity, delamination,
   granulation, cracks, and irregular surface loss;
@@ -15,8 +15,9 @@ The v2 engine combines two independently seeded axes:
 
 Each morphology asset is reused for three different observation scenarios by
 default. Changing worker count cannot change either axis, and changing an
-observation parameter cannot resample a damage asset. The default 24 variants
-cover all five damage types, explicit hard negatives, and observation-only
+observation parameter cannot resample a damage asset. The default 36 variants
+cover all five damage factors, their approved partial combinations, explicit
+hard negatives, damage-plus-hard-negative examples, and observation-only
 examples.
 
 Observation randomization includes:
@@ -30,31 +31,35 @@ Observation randomization includes:
 - defocus, motion blur, resolution loss, sensor noise, chromatic shift,
   sharpening, and JPEG compression.
 
-Every output has lossless semantic-bit masks for injected damage and hard
-negatives plus valid-surface and occlusion masks. The manifest records type,
-generator-control intensity, realized image-space area, visibility, recipe,
+Every output has lossless packed semantic-bit masks and directly trainable binary
+PNG projections: a visible total-damage mask, five visible factor masks, a damage
+supervision-valid mask, a hard-negative total, and three hard-negative factor
+masks. Valid-surface and occlusion masks are also retained. The manifest records
+type, generator-control intensity, realized image-space area, visibility, recipe,
 parameter values, seed chain, transform trace, constraint decisions, and hashes.
-Semantic masks use nearest-neighbour geometry; a separate three-pixel QC support
-margin accounts only for image-interpolation fringes. Paste discontinuity,
-granulation, and crack area targets directly derive line width or particle count
-within the configured morphology bounds.
+All masks use nearest-neighbour geometry synchronized with the RGB transform. The
+binary training masks exclude pixels outside the valid surface and behind
+occluders; packed masks preserve full injected support for provenance and QC.
 
 The five generators are engineering priors, not field-validated physics. Their
 intensity is a normalized generator control, not damage depth, millimetres, or a
-verified field severity grade. Only conservative single-damage recipes are
-enabled; multi-damage recipes require explicit expert approval before activation.
+verified field severity grade. Single-factor recipes isolate evidence, while
+reviewed engineering-prior combinations preserve independent factor planes and
+their real overlap. The total mask is always the exact OR of those five planes.
 
-The original source surface is not annotated as clean. Consequently,
-`injected_damage_semantic_bits.png` is exact ground truth only for pixels injected
-by this generator. Pixels outside the injected masks remain unknown unless the
-source manifest explicitly says `source_damage_annotation_status:
-verified_absent`. The reserved `annotated` status remains injected-pixel-only
-until a future pipeline imports and transforms the source annotation mask. An
-exposure-condition `control` label is never silently converted into a no-damage
-label.
+The original freeze-exposed surface is not automatically annotated as clean.
+Consequently, `injected_damage_semantic_bits.png` is exact ground truth only for
+pixels injected by this generator, and `damage_supervision_valid.png` prevents
+unknown source pixels from becoming false negatives. A non-freezing control is
+an explicit class-0 source reference in the default protocol; freeze exposure
+alone is not promoted to confirmed image damage. Injected visible damage always
+sets `damage_classification_target: 1`. Without injection, a known negative
+source sets target 0 and an unverified source sets target `null`. This target is
+separate from `exposure_target`, which remains controlled-condition provenance.
 
-Every view receives the same label-independent scenario banks. Camera, damage,
-and hard-negative sampling never read temperature or the exposure target.
+Every eligible `X` source receives the same label-independent scenario banks.
+Camera, damage, and hard-negative sampling never read temperature or the
+exposure target.
 Source-specific spatial fields use deterministic child seeds so textures are not
 pixel-identical while distributions remain balanced across exposure classes.
 
@@ -74,13 +79,14 @@ raw-root/
 
 The default filename contract is strict: `<No.><X|Y|Y-L>.<extension>`.
 Upload-collision names such as `1X(1).jpg` are quarantined rather than guessed.
-`X` and `Y` are synthesis sources; `Y-L` is indexed as an auxiliary measurement
-view and excluded from synthesis.
+`X` is the sole exposed-surface synthesis source. `Y` and `Y-L` are indexed as
+auxiliary measurement views and excluded from synthesis. A specimen with no
+unique `X` image is reported as missing or duplicate primary surface and is not
+silently substituted with another view.
 
 If one directory contains multiple files for the same logical key (for example
-both `1X.jpg` and `1X.png`), all are quarantined by default. Set
-`input.duplicate_policy: prefer_extension` only after confirming that the lower
-priority file is a true derivative.
+both `1X.jpg` and `1X.png`), all are quarantined. The same rule applies when
+duplicate `X` candidates are hidden under different nested directories.
 
 The primary join key is `(normalized relative directory, No.)`. Unicode
 normalization and a unique `(series, temperature, elapsed, No.)` fallback are
@@ -170,11 +176,19 @@ training. `workers=1` and `workers=16` produce byte-identical images, masks, and
 synthetic manifests; execution settings are hashed separately from the generation
 recipe.
 
+### v2 migration
+
+The required image target and binary-mask artifacts make v3 a breaking output
+contract. Re-run `index` and `generate` to create source-manifest v2 and
+synthetic/run-manifest v3 records. Archived v2 generation runs are not silently
+reinterpreted by the v3 validator; validate them with package 0.2.x or regenerate
+them under v3.
+
 ## Full synthesis and cross-fit
 
 `full_synthesis` uses every eligible real source. Those same originals cannot
 then be described as an untouched independent test set. The source manifest
-therefore assigns all time points and X/Y views of
+therefore assigns all time points and indexed views of
 `(series, temperature, specimen No.)` to one `split_group_id` and one fold.
 
 For fold `k`, generate a leakage-safe training corpus with:
@@ -206,6 +220,17 @@ data/runs/<run>/
 ├── masks/<source_uid>/<opaque_synthetic_uid>/
 │   ├── injected_damage_semantic_bits.png
 │   ├── hard_negative_semantic_bits.png
+│   ├── damage_total.png
+│   ├── damage_paste_film_break.png
+│   ├── damage_layer_spalling.png
+│   ├── damage_granulation.png
+│   ├── damage_microcrack.png
+│   ├── damage_irregular_surface_loss.png
+│   ├── damage_supervision_valid.png
+│   ├── hard_negative_total.png
+│   ├── hard_negative_wetness.png
+│   ├── hard_negative_contamination.png
+│   ├── hard_negative_rough_finish.png
 │   ├── valid_surface.png
 │   ├── occlusion.png
 │   ├── damage_render_change.png
@@ -219,6 +244,8 @@ data/runs/<run>/
 │   ├── ambiguous.csv
 │   ├── unmatched.csv
 │   ├── invalid.csv
+│   ├── missing_primary_surface.csv
+│   ├── duplicate_primary_surface.csv
 │   └── metadata_issues.json
 └── qc/
     ├── generation_summary.json
@@ -228,13 +255,17 @@ data/runs/<run>/
 JSONL is canonical; CSV is a review copy. Brightness and temperature are retained
 as provenance/experimental metadata and never control randomization intensity.
 `exposure_target` is only the controlled exposure-condition target, not an
-independently confirmed damage label.
+independently confirmed image-damage label. Training code should use
+`damage_classification_target` and exclude its `null` records.
 
-Damage bits are fixed in this order: paste discontinuity, delamination,
-granulation, crack, surface loss. Hard-negative bits are wetness, contamination,
-and rough finish. Bit packing preserves overlaps that a single class-index mask
-would lose. Every mask path, SHA-256, dimensions, bit mapping, and per-type pixel
-count is repeated in the synthetic manifest and checked by `validate`.
+Damage bits are fixed in this order: paste film break/discontinuity, layer
+spalling/delamination, granulation, microcrack, and irregular surface loss.
+Hard-negative bits are wetness, contamination, and rough finish. Bit packing and
+the five binary planes preserve overlaps that a single class-index mask would
+lose. `validate` checks every binary plane against its packed bit, verifies each
+total as an exact OR, and recomputes the image target and usable flags. Every
+mask path, SHA-256, dimensions, bit mapping, and per-type pixel count is repeated
+in the synthetic manifest.
 The three render-change/support masks are compact, lossless staged-QC evidence;
 they let validation recompute effect recall and leakage without storing three
 full reference images per sample.

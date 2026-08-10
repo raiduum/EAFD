@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://eafd.local/schemas/synthetic_manifest.schema.json",
-  "title": "EAFD synthetic image record v2",
+  "title": "EAFD synthetic image record v3",
   "type": "object",
   "required": [
     "schema_version", "synthetic_uid", "source_uid", "source_asset_sha256",
@@ -11,7 +11,11 @@
     "procedural_hard_negative_scenario_id", "observation_confounder_types",
     "observation_seed", "damage_seed", "hard_negative_seed", "sample_seed",
     "seed_chain", "output_path", "output_sha256", "mask_outputs", "sample_kind",
-    "surface_signal_policy", "source_damage_annotation_status", "supervision_scope",
+    "surface_signal_policy", "source_damage_annotation_status",
+    "exposure_class", "exposure_target", "label_basis",
+    "source_damage_target", "source_damage_target_basis",
+    "damage_classification_target", "damage_classification_label",
+    "damage_classification_basis", "supervision_scope",
     "negative_claim_scope", "injected_damage_types", "hard_negative_types",
     "damage_vector", "damage_instances", "hard_negative_instances",
     "transform_trace", "constraint_trace", "constraint_status", "generation_attempt_count",
@@ -25,7 +29,7 @@
     "constraint_config_sha256"
   ],
   "properties": {
-    "schema_version": {"const": "2.0"},
+    "schema_version": {"const": "3.0"},
     "synthetic_uid": {"type": "string", "pattern": "^synthetic_[0-9a-f]+$"},
     "source_uid": {"type": "string", "pattern": "^source_[0-9a-f]+$"},
     "source_asset_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
@@ -61,7 +65,7 @@
     "output_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
     "output_width": {"type": "integer", "minimum": 1},
     "output_height": {"type": "integer", "minimum": 1},
-    "pipeline_id": {"const": "eafd_damage_observation_domain_randomization_v2"},
+    "pipeline_id": {"const": "eafd_exposed_surface_classification_domain_randomization_v3"},
     "pipeline_version": {"type": "string", "minLength": 1},
     "config_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
     "generation_recipe_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
@@ -71,7 +75,17 @@
     "constraint_config_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
     "mask_outputs": {
       "type": "object",
-      "required": ["injected_damage_semantic_bits", "hard_negative_semantic_bits", "valid_surface", "occlusion", "damage_render_change", "procedural_hard_negative_render_change", "procedural_hard_negative_support"],
+      "required": [
+        "injected_damage_semantic_bits", "hard_negative_semantic_bits",
+        "damage_total", "damage_paste_film_break", "damage_layer_spalling",
+        "damage_granulation", "damage_microcrack",
+        "damage_irregular_surface_loss", "damage_supervision_valid",
+        "hard_negative_total", "hard_negative_wetness",
+        "hard_negative_contamination", "hard_negative_rough_finish",
+        "valid_surface", "occlusion", "damage_render_change",
+        "procedural_hard_negative_render_change",
+        "procedural_hard_negative_support"
+      ],
       "additionalProperties": {
         "type": "object",
         "required": ["path", "sha256", "format", "coordinate_space", "width", "height"],
@@ -94,9 +108,22 @@
     },
     "surface_signal_policy": {"const": "source_morphology_preserved_with_labeled_injected_overlays"},
     "source_damage_annotation_status": {"enum": ["unknown", "verified_absent", "annotated"]},
-    "supervision_scope": {"enum": ["injected_pixels_only_outside_unknown", "complete_surface_annotation"]},
+    "exposure_class": {"type": ["string", "null"]},
+    "exposure_target": {"type": ["integer", "number", "string", "null"]},
+    "label_basis": {"type": ["string", "null"]},
+    "source_damage_target": {"type": ["integer", "null"], "enum": [0, null]},
+    "source_damage_target_basis": {"type": ["string", "null"]},
+    "damage_classification_target": {"type": ["integer", "null"], "enum": [0, 1, null]},
+    "damage_classification_label": {"enum": ["damage", "no_damage", "unknown"]},
+    "damage_classification_basis": {
+      "enum": [
+        "injected_damage_mask_nonempty", "source_damage_target",
+        "verified_absent_source", "unverified_source_without_injected_damage"
+      ]
+    },
+    "supervision_scope": {"enum": ["injected_pixels_only_outside_unknown", "complete_surface_annotation", "complete_surface_reference"]},
     "negative_claim_scope": {
-      "enum": ["not_applicable_positive_injection", "verified_source_and_no_injected_damage", "injected_target_absent_only"]
+      "enum": ["not_applicable_positive_injection", "known_negative_source_and_no_injected_damage", "injected_target_absent_only"]
     },
     "requested_damage_types": {"type": "array", "items": {"type": "string"}},
     "injected_damage_types": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
@@ -147,7 +174,6 @@
     "constraint_status": {"enum": ["pass", "review"]},
     "generation_attempt_count": {"type": "integer", "minimum": 1},
     "visible_surface_ratio": {"type": "number", "minimum": 0, "maximum": 1},
-    "exposure_target": {"type": ["integer", "number", "string", "null"]},
     "generic_observability": {"enum": ["gradable", "ungradable"]},
     "observability_basis": {"enum": ["injected_damage_mask_visibility", "generic_surface_visibility"]},
     "damage_evidence_status": {"enum": ["exact_injected_damage_mask", "no_injected_damage"]},

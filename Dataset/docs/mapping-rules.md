@@ -9,7 +9,10 @@
 6. Keep workbook cell, sheet, row, raw folder, and correction provenance.
 7. Compute Y-only and X+Y averages independently; do not trust a mixed stored
    average definition.
-8. Treat `Y-L` as auxiliary, not a model input.
+8. Treat `X` as the sole exposed-surface synthesis source; `Y` and `Y-L` are
+   auxiliary, not model inputs.
+9. Report a missing or duplicate `X` primary surface; never substitute another
+   view.
 
 The same specimen number repeated across elapsed-day directories is one temporal
 group within a temperature condition. Different temperature groups with the same

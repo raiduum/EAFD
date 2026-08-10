@@ -8,6 +8,7 @@ from eafd_dataset.masks import (
     decode_mask_png,
     encode_mask_png,
     pack_semantic_bits,
+    union_binary_masks,
     unpack_semantic_bits,
 )
 from eafd_dataset.randomization import _transform_mask
@@ -26,6 +27,8 @@ class MaskTests(unittest.TestCase):
         self.assertTrue(np.array_equal(unpacked["first"], masks["first"]))
         self.assertTrue(np.array_equal(unpacked["second"], masks["second"]))
         self.assertEqual(int(decoded_png[0, 1]), 3)
+        union = union_binary_masks(masks, ["first", "second"])
+        self.assertTrue(np.array_equal(union, decoded_png > 0))
 
     def test_binary_encoding_uses_only_zero_and_255(self):
         mask = np.asarray([[0, 1], [1, 0]], dtype=np.uint8)

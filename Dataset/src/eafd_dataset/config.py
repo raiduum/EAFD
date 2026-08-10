@@ -147,6 +147,62 @@ def validate_config(config: dict[str, Any]) -> None:
         raise ConfigurationError("At least one synthesis profile needs a positive weight")
     if not config["synthesis"].get("scenario_bank", False):
         raise ConfigurationError("synthesis.scenario_bank must remain true to prevent label leakage")
+    primary_surface_view = str(
+        config["input"].get("primary_surface_view", "")
+    ).upper()
+    if primary_surface_view != "X":
+        raise ConfigurationError(
+            "input.primary_surface_view must be X for the exposed-surface protocol"
+        )
+    auxiliary_views = {
+        str(value).upper()
+        for value in config["input"].get("auxiliary_views", [])
+    }
+    if auxiliary_views != {"Y", "Y-L"}:
+        raise ConfigurationError(
+            "input.auxiliary_views must contain Y and Y-L"
+        )
+    if primary_surface_view in auxiliary_views:
+        raise ConfigurationError(
+            "input.primary_surface_view cannot also be an auxiliary view"
+        )
+    include_views = [
+        str(value).upper()
+        for value in config["synthesis"].get("include_views", [])
+    ]
+    if include_views != [primary_surface_view]:
+        raise ConfigurationError(
+            "synthesis.include_views must contain only input.primary_surface_view"
+        )
+    source_targets = config.get("labels", {}).get(
+        "source_damage_target_by_exposure_class", {}
+    )
+    source_target_bases = config.get("labels", {}).get(
+        "source_damage_target_basis_by_exposure_class", {}
+    )
+    expected_exposure_classes = set(
+        config.get("labels", {}).get("temperature_to_class", {}).values()
+    )
+    if set(source_targets) != expected_exposure_classes:
+        raise ConfigurationError(
+            "source damage target mappings must cover every exposure class"
+        )
+    if set(source_targets) != set(source_target_bases):
+        raise ConfigurationError(
+            "source damage target and basis mappings must have identical keys"
+        )
+    for exposure_class, target in source_targets.items():
+        basis = source_target_bases[exposure_class]
+        if isinstance(target, bool) or target not in {0, None}:
+            raise ConfigurationError(
+                "source damage targets must be 0 or null until source masks are ingested"
+            )
+        if (target is None) != (basis is None):
+            raise ConfigurationError(
+                "a source damage target and its basis must either both be set or both be null"
+            )
+        if basis is not None and not str(basis).strip():
+            raise ConfigurationError("source damage target basis cannot be empty")
     minimum_crop = float(config["synthesis"]["limits"].get("minimum_crop_area", 0))
     if not 0 < minimum_crop <= 1:
         raise ConfigurationError("synthesis.limits.minimum_crop_area must be in (0, 1]")
@@ -202,11 +258,16 @@ def validate_config(config: dict[str, Any]) -> None:
     if observations_per_asset < 1:
         raise ConfigurationError("damage.observations_per_asset must be >= 1")
     role_weights = damage.get("role_weights", {})
-    expected_roles = {"injected_damage", "injected_hard_negative", "observation_only"}
+    expected_roles = {
+        "injected_damage",
+        "injected_hard_negative",
+        "injected_damage_with_hard_negative",
+        "observation_only",
+    }
     if set(role_weights) != expected_roles:
         raise ConfigurationError(
             "damage.role_weights must define injected_damage, injected_hard_negative, "
-            "and observation_only"
+            "injected_damage_with_hard_negative, and observation_only"
         )
     if sum(float(value) for value in role_weights.values()) <= 0:
         raise ConfigurationError("damage.role_weights needs a positive total")
@@ -235,10 +296,6 @@ def validate_config(config: dict[str, Any]) -> None:
             if recipe.get("review_status") not in {"engineering_prior", "expert_approved"}:
                 raise ConfigurationError(
                     f"enabled damage recipe {recipe_id} needs an explicit review_status"
-                )
-            if len(types) > 1 and recipe.get("review_status") != "expert_approved":
-                raise ConfigurationError(
-                    f"multi-damage recipe {recipe_id} must be expert_approved before enabling"
                 )
             enabled_recipes.append(recipe)
     if damage.get("enabled", False) and not enabled_recipes:
@@ -316,7 +373,10 @@ def validate_config(config: dict[str, Any]) -> None:
         raise ConfigurationError("hard_negatives.enabled requires an enabled recipe")
     if (
         damage.get("enabled", False)
-        and float(role_weights["injected_hard_negative"]) > 0
+        and (
+            float(role_weights["injected_hard_negative"]) > 0
+            or float(role_weights["injected_damage_with_hard_negative"]) > 0
+        )
         and not hard_negatives.get("enabled", False)
     ):
         raise ConfigurationError(
@@ -372,9 +432,15 @@ def validate_config(config: dict[str, Any]) -> None:
         raise ConfigurationError("execution.max_tasks_per_child must be >= 1")
     masks = config["masks"]
     if not masks.get("save", False):
-        raise ConfigurationError("masks.save must remain true for the v2 label contract")
-    if masks.get("format") != "semantic_bits_png":
-        raise ConfigurationError("masks.format must be semantic_bits_png")
+        raise ConfigurationError("masks.save must remain true for the v3 label contract")
+    if masks.get("format") != "semantic_bits_and_binary_png":
+        raise ConfigurationError(
+            "masks.format must be semantic_bits_and_binary_png"
+        )
+    if not masks.get("save_factor_masks", False):
+        raise ConfigurationError("masks.save_factor_masks must remain true")
+    if not masks.get("visible_training_masks", False):
+        raise ConfigurationError("masks.visible_training_masks must remain true")
     if masks.get("coordinate_space") != "final_output_pixels":
         raise ConfigurationError("masks.coordinate_space must be final_output_pixels")
     if tuple(masks.get("damage_bit_order", ())) != DAMAGE_TYPES:

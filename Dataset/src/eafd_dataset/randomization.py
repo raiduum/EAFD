@@ -136,12 +136,7 @@ def build_scenario(
         else [[0.0, 0.0]] * 4
     )
     composition = synthesis.get("composition", {})
-    patch_probability = float(
-        composition.get(
-            "x_surface_patch_probability" if is_x else "y_surface_patch_probability",
-            0.0,
-        )
-    )
+    patch_probability = float(composition.get("surface_patch_probability", 0.0))
     patch_low, patch_high = map(float, composition.get("patch_scale_range", [0.5, 0.8]))
 
     exposure_limit = float(limits["exposure_ev"]) * severity

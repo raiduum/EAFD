@@ -20,6 +20,7 @@ class ConfigTests(unittest.TestCase):
                 for name in (
                     "config.schema.json",
                     "source_manifest.schema.json",
+                    "source_manifest_v1.schema.json",
                     "synthetic_manifest.schema.json",
                 )
             ],
@@ -40,17 +41,42 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(ConfigurationError):
             validate_config(config)
 
-    def test_multi_damage_recipe_requires_expert_approval(self):
+    def test_multi_damage_engineering_prior_is_explicit_and_unreviewed_is_rejected(self):
         config = load_config(Path(__file__).parents[1] / "configs" / "default.yaml")
         candidate = copy.deepcopy(config)
         candidate["damage"]["recipes"].append(
             {
-                "id": "unreviewed_combo",
+                "id": "engineering_combo",
                 "types": ["crack", "surface_loss"],
                 "review_status": "engineering_prior",
                 "enabled": True,
             }
         )
+        validate_config(candidate)
+        candidate["damage"]["recipes"][-1]["review_status"] = "unreviewed"
+        with self.assertRaises(ConfigurationError):
+            validate_config(candidate)
+
+    def test_only_the_primary_exposed_surface_can_be_synthesized(self):
+        config = load_config(Path(__file__).parents[1] / "configs" / "default.yaml")
+        candidate = copy.deepcopy(config)
+        candidate["synthesis"]["include_views"] = ["X", "Y"]
+        with self.assertRaises(ConfigurationError):
+            validate_config(candidate)
+
+        candidate = copy.deepcopy(config)
+        candidate["input"]["auxiliary_views"].append("X")
+        with self.assertRaises(ConfigurationError):
+            validate_config(candidate)
+
+        candidate = copy.deepcopy(config)
+        candidate["input"]["primary_surface_view"] = "Y"
+        candidate["synthesis"]["include_views"] = ["Y"]
+        with self.assertRaises(ConfigurationError):
+            validate_config(candidate)
+
+        candidate = copy.deepcopy(config)
+        candidate["input"]["duplicate_policy"] = "prefer_extension"
         with self.assertRaises(ConfigurationError):
             validate_config(candidate)
 

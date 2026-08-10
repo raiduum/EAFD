@@ -130,6 +130,7 @@ def load_packaged_schema(name: str) -> dict[str, Any]:
     if name not in {
         "config.schema.json",
         "source_manifest.schema.json",
+        "source_manifest_v1.schema.json",
         "synthetic_manifest.schema.json",
     }:
         raise ValueError(f"Unknown EAFD schema: {name}")

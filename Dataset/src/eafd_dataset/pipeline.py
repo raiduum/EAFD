@@ -26,11 +26,14 @@ from .exceptions import MappingError, OutputExistsError
 from .indexing import build_source_index, scan_images
 from .metadata import load_metadata
 from .masks import (
+    DAMAGE_FACTOR_OUTPUT_KEYS,
+    HARD_NEGATIVE_FACTOR_OUTPUT_KEYS,
     binary_mask_record,
     decode_mask_png,
     encode_mask_png,
     pack_semantic_bits,
     semantic_mask_record,
+    union_binary_masks,
 )
 from .morphology import GENERATOR_VERSION as MORPHOLOGY_GENERATOR_VERSION
 from .morphology import build_morphology_scenario
@@ -64,6 +67,9 @@ from .utils import (
     write_jsonl,
     write_jsonl_and_csv_stream,
 )
+
+
+CURRENT_GENERATION_SCHEMA_VERSION = "3.0"
 
 
 class _IssueCollector:
@@ -274,7 +280,13 @@ def index_dataset(
     }
     write_json(output / "run.json", run, overwrite=True)
 
-    strict_failures = len(reports["ambiguous"]) + len(reports["unmatched"]) + len(reports["invalid"])
+    strict_failures = (
+        len(reports["ambiguous"])
+        + len(reports["unmatched"])
+        + len(reports["invalid"])
+        + len(reports["missing_primary_surface"])
+        + len(reports["duplicate_primary_surface"])
+    )
     if config["metadata"].get("strict", True) and strict_failures and not allow_unmatched:
         raise MappingError(
             f"Index was written, but strict mapping found {strict_failures} unresolved image records. "
@@ -356,6 +368,107 @@ def _sample_kind(damage_masks: dict[str, Any], hard_masks: dict[str, Any]) -> st
     return "observation_only"
 
 
+def _damage_classification(
+    source: dict[str, Any],
+    *,
+    has_injected_damage: bool,
+) -> tuple[int | None, str, str]:
+    """Keep image damage supervision separate from exposure-condition provenance."""
+    if has_injected_damage:
+        return 1, "damage", "injected_damage_mask_nonempty"
+    source_target = source.get("source_damage_target")
+    if _is_known_negative_source_target(source_target):
+        return 0, "no_damage", "source_damage_target"
+    if source.get("source_damage_annotation_status") == "verified_absent":
+        return 0, "no_damage", "verified_absent_source"
+    return None, "unknown", "unverified_source_without_injected_damage"
+
+
+def _is_known_negative_source_target(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value == 0
+
+
+def _expected_source_label_fields(
+    source: dict[str, Any], config: dict[str, Any]
+) -> dict[str, Any]:
+    if not isinstance(source.get("metadata_ref"), dict):
+        return {
+            "exposure_class": None,
+            "exposure_target": None,
+            "label_basis": None,
+            "source_damage_target": None,
+            "source_damage_target_basis": None,
+        }
+    temperature = source.get("exposure_temperature_c")
+    temperature_key = None
+    if isinstance(temperature, (int, float)) and not isinstance(temperature, bool):
+        temperature_key = (
+            str(int(temperature))
+            if float(temperature).is_integer()
+            else str(float(temperature))
+        )
+    labels = config["labels"]
+    exposure_class = labels["temperature_to_class"].get(temperature_key)
+    exposure_target = labels["class_to_target"].get(exposure_class)
+    source_target = labels["source_damage_target_by_exposure_class"].get(
+        exposure_class
+    )
+    source_basis = labels[
+        "source_damage_target_basis_by_exposure_class"
+    ].get(exposure_class)
+    return {
+        "exposure_class": exposure_class,
+        "exposure_target": exposure_target,
+        "label_basis": labels["label_basis"] if exposure_target is not None else None,
+        "source_damage_target": source_target,
+        "source_damage_target_basis": source_basis if source_target is not None else None,
+    }
+
+
+def _source_label_contract_issues(
+    source: dict[str, Any], config: dict[str, Any]
+) -> list[str]:
+    required = {
+        "exposure_temperature_c",
+        "exposure_class",
+        "exposure_target",
+        "label_basis",
+        "metadata_ref",
+        "source_damage_target",
+        "source_damage_target_basis",
+    }
+    issues: list[str] = []
+    missing = sorted(required - set(source))
+    if source.get("schema_version") != "2.0":
+        issues.append("source schema_version must be 2.0 for v3 generation")
+    if missing:
+        issues.append("missing required source label fields: " + ", ".join(missing))
+        return issues
+    if source.get("eligible_for_synthesis") and not isinstance(
+        source.get("metadata_ref"), dict
+    ):
+        issues.append("an eligible source requires matched metadata provenance")
+    target = source["source_damage_target"]
+    basis = source["source_damage_target_basis"]
+    if target is not None and not _is_known_negative_source_target(target):
+        issues.append("source_damage_target must be 0 or null until source masks are ingested")
+    if target is None:
+        if basis is not None:
+            issues.append("null source_damage_target requires a null basis")
+    elif not isinstance(basis, str) or not basis.strip():
+        issues.append("source_damage_target 0 requires a non-empty basis")
+    expected = _expected_source_label_fields(source, config)
+    differing = sorted(
+        name for name, value in expected.items() if source.get(name) != value
+    )
+    if differing:
+        issues.append(
+            "source label provenance disagrees with resolved config: "
+            + ", ".join(differing)
+        )
+    return issues
+
+
 def _artifact_is_valid(output: Path, artifact: dict[str, Any]) -> bool:
     try:
         path = (output / str(artifact["path"])).resolve()
@@ -422,7 +535,7 @@ def _load_checkpoint_shard(
             __version__,
         )
         expected_values = {
-            "schema_version": "2.0",
+            "schema_version": CURRENT_GENERATION_SCHEMA_VERSION,
             "synthetic_uid": expected_uid,
             "source_uid": source["source_uid"],
             "source_asset_sha256": source["source_asset_sha256"],
@@ -437,6 +550,10 @@ def _load_checkpoint_shard(
             "generation_recipe_sha256": config["_generation_recipe_sha256"],
             "source_damage_annotation_status": source.get(
                 "source_damage_annotation_status", "unknown"
+            ),
+            "source_damage_target": source.get("source_damage_target"),
+            "source_damage_target_basis": source.get(
+                "source_damage_target_basis"
             ),
             "output_path": (
                 Path("images")
@@ -531,6 +648,37 @@ def _generation_worker(task: tuple[int, dict[str, Any]]) -> tuple[int, list[dict
         hard_order = list(config["masks"]["hard_negative_bit_order"])
         damage_bits = pack_semantic_bits(randomized.damage_masks, damage_order)
         hard_bits = pack_semantic_bits(randomized.hard_negative_masks, hard_order)
+        visible_training_area = np.logical_and(
+            np.asarray(randomized.valid_surface_mask) > 0,
+            np.asarray(randomized.occlusion_mask) == 0,
+        )
+        visible_damage_masks = {
+            name: np.logical_and(
+                np.asarray(randomized.damage_masks[name]) > 0,
+                visible_training_area,
+            ).astype(np.uint8)
+            for name in damage_order
+        }
+        visible_hard_masks = {
+            name: np.logical_and(
+                np.asarray(randomized.hard_negative_masks[name]) > 0,
+                visible_training_area,
+            ).astype(np.uint8)
+            for name in hard_order
+        }
+        damage_total = union_binary_masks(visible_damage_masks, damage_order)
+        hard_negative_total = union_binary_masks(visible_hard_masks, hard_order)
+        source_negative_is_known = (
+            _is_known_negative_source_target(
+                source.get("source_damage_target")
+            )
+            or source.get("source_damage_annotation_status") == "verified_absent"
+        )
+        damage_supervision_valid = (
+            visible_training_area.astype(np.uint8)
+            if source_negative_is_known
+            else damage_total.copy()
+        )
         damage_render_change, hard_render_change = compute_effect_change_masks(
             randomized.base_geometry_reference,
             randomized.hard_negative_reference,
@@ -594,6 +742,28 @@ def _generation_worker(task: tuple[int, dict[str, Any]]) -> tuple[int, list[dict
                 None,
             ),
         }
+        binary_training_masks = {
+            "damage_total": damage_total,
+            "hard_negative_total": hard_negative_total,
+            "damage_supervision_valid": damage_supervision_valid,
+            **{
+                output_key: visible_damage_masks[damage_type]
+                for damage_type, output_key in DAMAGE_FACTOR_OUTPUT_KEYS.items()
+            },
+            **{
+                output_key: visible_hard_masks[hard_type]
+                for hard_type, output_key in HARD_NEGATIVE_FACTOR_OUTPUT_KEYS.items()
+            },
+        }
+        for output_key, values in binary_training_masks.items():
+            relative_mask = mask_root / f"{output_key}.png"
+            mask_payloads[output_key] = (
+                relative_mask,
+                encode_mask_png(values, binary=True),
+                "binary",
+                values,
+                None,
+            )
         mask_outputs: dict[str, dict[str, Any]] = {}
         for name, (relative_mask, mask_payload, kind, values, order) in mask_payloads.items():
             mask_payload = _publish_payload(
@@ -656,10 +826,17 @@ def _generation_worker(task: tuple[int, dict[str, Any]]) -> tuple[int, list[dict
             source.get("source_damage_annotation_status", "unknown")
         )
         has_damage = bool(injected_types)
-        fully_usable_negative = not has_damage and source_annotation == "verified_absent"
+        (
+            damage_classification_target,
+            damage_classification_label,
+            damage_classification_basis,
+        ) = _damage_classification(
+            source,
+            has_injected_damage=bool(np.any(damage_total)),
+        )
         usable = qc_status == "pass" and observability == "gradable"
         record = {
-            "schema_version": "2.0",
+            "schema_version": CURRENT_GENERATION_SCHEMA_VERSION,
             "synthetic_uid": synthetic_uid,
             "source_uid": source["source_uid"],
             "source_asset_sha256": source["source_asset_sha256"],
@@ -707,7 +884,7 @@ def _generation_worker(task: tuple[int, dict[str, Any]]) -> tuple[int, list[dict
             "output_width": decoded.width,
             "output_height": decoded.height,
             "mask_outputs": mask_outputs,
-            "pipeline_id": "eafd_damage_observation_domain_randomization_v2",
+            "pipeline_id": "eafd_exposed_surface_classification_domain_randomization_v3",
             "pipeline_version": __version__,
             # Per-sample identity excludes execution tuning so worker-count
             # changes cannot alter the canonical manifest.
@@ -720,17 +897,30 @@ def _generation_worker(task: tuple[int, dict[str, Any]]) -> tuple[int, list[dict
             "sample_kind": sample_kind,
             "surface_signal_policy": "source_morphology_preserved_with_labeled_injected_overlays",
             "source_damage_annotation_status": source_annotation,
+            "source_damage_target": source.get("source_damage_target"),
+            "source_damage_target_basis": source.get(
+                "source_damage_target_basis"
+            ),
+            "damage_classification_target": damage_classification_target,
+            "damage_classification_label": damage_classification_label,
+            "damage_classification_basis": damage_classification_basis,
             "supervision_scope": (
                 "complete_surface_annotation"
                 if source_annotation == "verified_absent"
-                else "injected_pixels_only_outside_unknown"
+                else (
+                    "complete_surface_reference"
+                    if _is_known_negative_source_target(
+                        source.get("source_damage_target")
+                    )
+                    else "injected_pixels_only_outside_unknown"
+                )
             ),
             "negative_claim_scope": (
                 "not_applicable_positive_injection"
                 if has_damage
                 else (
-                    "verified_source_and_no_injected_damage"
-                    if fully_usable_negative
+                    "known_negative_source_and_no_injected_damage"
+                    if source_negative_is_known
                     else "injected_target_absent_only"
                 )
             ),
@@ -762,8 +952,9 @@ def _generation_worker(task: tuple[int, dict[str, Any]]) -> tuple[int, list[dict
             "usable_for_injected_region_training": usable
             and (has_damage or bool(hard_types)),
             "usable_for_full_surface_segmentation": usable
-            and source_annotation == "verified_absent",
-            "usable_for_classification": usable and (has_damage or fully_usable_negative),
+            and source_negative_is_known,
+            "usable_for_classification": usable
+            and damage_classification_target is not None,
             "qc_status": qc_status,
             "qc_reasons": qc_reasons,
             "qc_metrics": metrics,
@@ -801,7 +992,7 @@ def generate_dataset(
     if resume and overwrite:
         raise ValueError("--resume and --overwrite are mutually exclusive")
     if not config.get("masks", {}).get("save", False):
-        raise ValueError("Dataset v2 requires masks.save=true")
+        raise ValueError("Dataset v3 requires masks.save=true")
     source_manifest = source_manifest.resolve()
     source_root = source_root.resolve()
     source_manifest_sha256 = sha256_file(source_manifest)
@@ -821,6 +1012,11 @@ def generate_dataset(
                 f"record {index}: " + "; ".join(contract_errors[:3])
             )
             continue
+        label_contract_issues = _source_label_contract_issues(source, config)
+        if label_contract_issues:
+            source_contract_issues.append(
+                f"record {index}: " + "; ".join(label_contract_issues[:3])
+            )
         source_uid = str(source["source_uid"])
         if source_uid in source_uids:
             source_contract_issues.append(
@@ -887,7 +1083,7 @@ def generate_dataset(
 
     runtime_versions = _runtime_versions()
     generation_fingerprint = stable_hash(
-        "eafd-generation-v2",
+        "eafd-generation-v3",
         source_snapshot_sha256,
         [
             (item["source_uid"], item["source_asset_sha256"], item["fold_id"])
@@ -901,7 +1097,7 @@ def generate_dataset(
     )
     plan_path = _output_path(output, ".generation/plan.json")
     plan = {
-        "schema_version": "2.0",
+        "schema_version": CURRENT_GENERATION_SCHEMA_VERSION,
         "generation_fingerprint": generation_fingerprint,
         "source_manifest_sha256": source_snapshot_sha256,
         "input_source_manifest_sha256": source_manifest_sha256,
@@ -915,7 +1111,7 @@ def generate_dataset(
     if resume:
         if not plan_path.is_file():
             raise OutputExistsError(
-                "Resume requires a v2 generation plan; use --overwrite for an older run"
+                "Resume requires a v3 generation plan; use --overwrite for an older run"
             )
         existing_plan = json.loads(plan_path.read_text(encoding="utf-8"))
         if existing_plan.get("generation_fingerprint") != generation_fingerprint:
@@ -1097,7 +1293,7 @@ def generate_dataset(
         run = _load_run(run_path)
     else:
         run = {
-            "schema_version": "2.0",
+            "schema_version": CURRENT_GENERATION_SCHEMA_VERSION,
             "run_id": stable_id(
                 "run",
                 source_snapshot_sha256,
@@ -1115,7 +1311,7 @@ def generate_dataset(
         }
     run.update(
         {
-            "schema_version": "2.0",
+            "schema_version": CURRENT_GENERATION_SCHEMA_VERSION,
             "status": "generated",
             "generated_at": utc_now(),
             "source_manifest": str(source_manifest),
@@ -1173,6 +1369,9 @@ def validate_run(output: Path) -> dict[str, Any]:
         else:
             owned_path_is_contained[relative] = True
     source_schema = load_packaged_schema("source_manifest.schema.json")
+    legacy_source_schema = load_packaged_schema(
+        "source_manifest_v1.schema.json"
+    )
     synthetic_schema = load_packaged_schema("synthetic_manifest.schema.json")
 
     run_metadata = (
@@ -1201,31 +1400,31 @@ def validate_run(output: Path) -> dict[str, Any]:
         if run_metadata is not None
         else None
     )
-    run_declares_generated_v2 = bool(
+    run_declares_generated_current = bool(
         run_metadata is not None
-        and run_version == "2.0"
+        and run_version == CURRENT_GENERATION_SCHEMA_VERSION
         and (
             "generation_recipe_sha256" in run_metadata
             or run_metadata.get("status")
             in {"generated", "validated", "validation_failed"}
         )
     )
-    summary_declares_v2 = bool(
+    summary_declares_current = bool(
         generation_summary is not None
         and "generation_recipe_sha256" in generation_summary
     )
-    v2_run_expected = bool(
+    current_run_expected = bool(
         (
             owned_path_is_contained[".generation/plan.json"]
             and plan_path.exists()
         )
-        or run_declares_generated_v2
-        or summary_declares_v2
+        or run_declares_generated_current
+        or summary_declares_current
     )
-    legacy_v1_expected = run_version == "1.0" and not v2_run_expected
+    legacy_v1_expected = run_version == "1.0" and not current_run_expected
     if run_metadata is None and not run_path.exists():
         issues.append({"severity": "error", "code": "missing_run_metadata"})
-    elif run_version not in {"1.0", "2.0"}:
+    elif run_version not in {"1.0", CURRENT_GENERATION_SCHEMA_VERSION}:
         issues.append(
             {
                 "severity": "error",
@@ -1233,18 +1432,18 @@ def validate_run(output: Path) -> dict[str, Any]:
                 "schema_version": run_version,
             }
         )
-    if not v2_run_expected and not legacy_v1_expected:
+    if not current_run_expected and not legacy_v1_expected:
         issues.append(
             {"severity": "error", "code": "run_schema_contract_missing"}
         )
-    if v2_run_expected and not (
+    if current_run_expected and not (
         owned_path_is_contained[".generation/plan.json"]
         and plan_path.is_file()
     ):
         issues.append(
             {"severity": "error", "code": "generation_plan_missing"}
         )
-    if v2_run_expected and not (
+    if current_run_expected and not (
         owned_path_is_contained["qc/generation_summary.json"]
         and generation_summary_path.is_file()
     ):
@@ -1253,7 +1452,7 @@ def validate_run(output: Path) -> dict[str, Any]:
         )
 
     generation_config: dict[str, Any] | None = None
-    if v2_run_expected:
+    if current_run_expected:
         if not (
             owned_path_is_contained["config.generation.resolved.yaml"]
             and resolved_config_path.is_file()
@@ -1272,7 +1471,7 @@ def validate_run(output: Path) -> dict[str, Any]:
                         "detail": str(error),
                     }
                 )
-    if v2_run_expected and plan is not None:
+    if current_run_expected and plan is not None:
         required_plan_fields = {
             "schema_version",
             "generation_fingerprint",
@@ -1287,7 +1486,7 @@ def validate_run(output: Path) -> dict[str, Any]:
         fingerprint = plan.get("generation_fingerprint")
         plan_contract_valid = bool(
             not missing_plan_fields
-            and plan.get("schema_version") == "2.0"
+            and plan.get("schema_version") == CURRENT_GENERATION_SCHEMA_VERSION
             and isinstance(fingerprint, str)
             and len(fingerprint) == 64
             and all(character in "0123456789abcdef" for character in fingerprint)
@@ -1377,7 +1576,12 @@ def validate_run(output: Path) -> dict[str, Any]:
                 {"severity": "error", "code": "source_record_not_object"}
             )
             continue
-        contract_errors = schema_errors(source, source_schema)
+        record_source_schema = (
+            legacy_source_schema
+            if source.get("schema_version") == "1.0"
+            else source_schema
+        )
+        contract_errors = schema_errors(source, record_source_schema)
         if contract_errors:
             issues.append(
                 {
@@ -1403,12 +1607,35 @@ def validate_run(output: Path) -> dict[str, Any]:
             "metadata_match_status",
             "eligible_for_synthesis",
         }
+        if current_run_expected:
+            required |= {
+                "exposure_temperature_c",
+                "exposure_class",
+                "exposure_target",
+                "label_basis",
+                "metadata_ref",
+                "source_damage_target",
+                "source_damage_target_basis",
+            }
         missing = sorted(required - set(source))
         if missing:
             issues.append(
                 {"severity": "error", "code": "source_required_fields_missing", "fields": missing}
             )
             continue
+        if current_run_expected and generation_config is not None:
+            label_contract_issues = _source_label_contract_issues(
+                source, generation_config
+            )
+            if label_contract_issues:
+                issues.append(
+                    {
+                        "severity": "error",
+                        "code": "source_label_contract_invalid",
+                        "source_uid": source.get("source_uid"),
+                        "details": label_contract_issues,
+                    }
+                )
         if source["source_uid"] in source_ids:
             issues.append(
                 {"severity": "error", "code": "duplicate_source_uid", "source_uid": source["source_uid"]}
@@ -1432,7 +1659,12 @@ def validate_run(output: Path) -> dict[str, Any]:
                 }
             )
             continue
-        contract_errors = schema_errors(source, source_schema)
+        record_source_schema = (
+            legacy_source_schema
+            if source.get("schema_version") == "1.0"
+            else source_schema
+        )
+        contract_errors = schema_errors(source, record_source_schema)
         if contract_errors:
             issues.append(
                 {
@@ -1483,6 +1715,20 @@ def validate_run(output: Path) -> dict[str, Any]:
                     "source_uid": source_uid,
                 }
             )
+        if generation_config is not None:
+            primary_surface_view = str(
+                generation_config["input"]["primary_surface_view"]
+            ).upper()
+            if str(source.get("view_type", "")).upper() != primary_surface_view:
+                issues.append(
+                    {
+                        "severity": "error",
+                        "code": "non_primary_surface_generation_source",
+                        "source_uid": source_uid,
+                        "view_type": source.get("view_type"),
+                        "expected": primary_surface_view,
+                    }
+                )
 
     excluded_fold = None
     if generation_summary is not None:
@@ -1528,7 +1774,10 @@ def validate_run(output: Path) -> dict[str, Any]:
             )
             continue
         record_version = str(record.get("schema_version"))
-        record_is_v2 = v2_run_expected or record_version == "2.0"
+        record_is_current = (
+            current_run_expected
+            or record_version == CURRENT_GENERATION_SCHEMA_VERSION
+        )
         if legacy_v1_expected and record_version != "1.0":
             issues.append(
                 {
@@ -1538,7 +1787,7 @@ def validate_run(output: Path) -> dict[str, Any]:
                 }
             )
             continue
-        if not record_is_v2 and not legacy_v1_expected:
+        if not record_is_current and not legacy_v1_expected:
             issues.append(
                 {
                     "severity": "error",
@@ -1547,7 +1796,7 @@ def validate_run(output: Path) -> dict[str, Any]:
                 }
             )
             continue
-        if record_is_v2:
+        if record_is_current:
             contract_errors = schema_errors(record, synthetic_schema)
             if contract_errors:
                 issues.append(
@@ -1576,7 +1825,7 @@ def validate_run(output: Path) -> dict[str, Any]:
             "damage_evidence_status",
             "qc_status",
         }
-        if record_is_v2:
+        if record_is_current:
             required |= {
                 "source_asset_sha256",
                 "lineage_group_id",
@@ -1597,6 +1846,14 @@ def validate_run(output: Path) -> dict[str, Any]:
                 "seed_chain",
                 "mask_outputs",
                 "source_damage_annotation_status",
+                "exposure_class",
+                "exposure_target",
+                "label_basis",
+                "source_damage_target",
+                "source_damage_target_basis",
+                "damage_classification_target",
+                "damage_classification_label",
+                "damage_classification_basis",
                 "supervision_scope",
                 "negative_claim_scope",
                 "injected_damage_types",
@@ -1638,7 +1895,7 @@ def validate_run(output: Path) -> dict[str, Any]:
                     "source_uid": record["source_uid"],
                 }
             )
-        if record_is_v2:
+        if record_is_current:
             source_variant = (record["source_uid"], int(record["variant_index"]))
             if source_variant in seen_source_variants:
                 issues.append(
@@ -1659,6 +1916,15 @@ def validate_run(output: Path) -> dict[str, Any]:
                     "capture_id": source_record["capture_id"],
                     "split_group_id": source_record["split_group_id"],
                     "fold_id": source_record["fold_id"],
+                    "exposure_class": source_record.get("exposure_class"),
+                    "exposure_target": source_record.get("exposure_target"),
+                    "label_basis": source_record.get("label_basis"),
+                    "source_damage_target": source_record.get(
+                        "source_damage_target"
+                    ),
+                    "source_damage_target_basis": source_record.get(
+                        "source_damage_target_basis"
+                    ),
                 }
                 differing_fields = sorted(
                     name
@@ -2081,7 +2347,7 @@ def validate_run(output: Path) -> dict[str, Any]:
                     "actual": list(actual_output_size),
                 }
             )
-        if record_is_v2:
+        if record_is_current:
             expected_composite_hard_id = stable_id(
                 "hardneg",
                 record.get("procedural_hard_negative_scenario_id"),
@@ -2098,6 +2364,11 @@ def validate_run(output: Path) -> dict[str, Any]:
             expected_mask_names = {
                 "injected_damage_semantic_bits",
                 "hard_negative_semantic_bits",
+                "damage_total",
+                "hard_negative_total",
+                "damage_supervision_valid",
+                *DAMAGE_FACTOR_OUTPUT_KEYS.values(),
+                *HARD_NEGATIVE_FACTOR_OUTPUT_KEYS.values(),
                 "valid_surface",
                 "occlusion",
                 "damage_render_change",
@@ -2105,6 +2376,11 @@ def validate_run(output: Path) -> dict[str, Any]:
                 "procedural_hard_negative_support",
             }
             binary_mask_names = {
+                "damage_total",
+                "hard_negative_total",
+                "damage_supervision_valid",
+                *DAMAGE_FACTOR_OUTPUT_KEYS.values(),
+                *HARD_NEGATIVE_FACTOR_OUTPUT_KEYS.values(),
                 "valid_surface",
                 "occlusion",
                 "damage_render_change",
@@ -2367,6 +2643,90 @@ def validate_run(output: Path) -> dict[str, Any]:
                 hard_union = hard_values > 0
                 valid_surface = decoded_masks["valid_surface"] > 0
                 occlusion = decoded_masks["occlusion"] > 0
+                visible_training_area = np.logical_and(valid_surface, ~occlusion)
+                expected_visible_damage_union = np.logical_and(
+                    damage_union, visible_training_area
+                )
+                expected_visible_hard_union = np.logical_and(
+                    hard_union, visible_training_area
+                )
+                for damage_type, output_key in DAMAGE_FACTOR_OUTPUT_KEYS.items():
+                    expected_plane = np.logical_and(
+                        damage_planes[damage_type], visible_training_area
+                    )
+                    if not np.array_equal(
+                        decoded_masks[output_key] > 0,
+                        expected_plane,
+                    ):
+                        issues.append(
+                            {
+                                "severity": "error",
+                                "code": "damage_factor_binary_projection_mismatch",
+                                "synthetic_uid": record["synthetic_uid"],
+                                "damage_type": damage_type,
+                            }
+                        )
+                for hard_type, output_key in HARD_NEGATIVE_FACTOR_OUTPUT_KEYS.items():
+                    expected_plane = np.logical_and(
+                        hard_planes[hard_type], visible_training_area
+                    )
+                    if not np.array_equal(
+                        decoded_masks[output_key] > 0,
+                        expected_plane,
+                    ):
+                        issues.append(
+                            {
+                                "severity": "error",
+                                "code": "hard_negative_factor_binary_projection_mismatch",
+                                "synthetic_uid": record["synthetic_uid"],
+                                "hard_negative_type": hard_type,
+                            }
+                        )
+                if not np.array_equal(
+                    decoded_masks["damage_total"] > 0,
+                    expected_visible_damage_union,
+                ):
+                    issues.append(
+                        {
+                            "severity": "error",
+                            "code": "damage_total_union_mismatch",
+                            "synthetic_uid": record["synthetic_uid"],
+                        }
+                    )
+                if not np.array_equal(
+                    decoded_masks["hard_negative_total"] > 0,
+                    expected_visible_hard_union,
+                ):
+                    issues.append(
+                        {
+                            "severity": "error",
+                            "code": "hard_negative_total_union_mismatch",
+                            "synthetic_uid": record["synthetic_uid"],
+                        }
+                    )
+                known_negative_source = (
+                    _is_known_negative_source_target(
+                        record.get("source_damage_target")
+                    )
+                    or record.get("source_damage_annotation_status")
+                    == "verified_absent"
+                )
+                expected_supervision_valid = (
+                    visible_training_area
+                    if known_negative_source
+                    else expected_visible_damage_union
+                )
+                if not np.array_equal(
+                    decoded_masks["damage_supervision_valid"] > 0,
+                    expected_supervision_valid,
+                ):
+                    issues.append(
+                        {
+                            "severity": "error",
+                            "code": "damage_supervision_valid_mismatch",
+                            "synthetic_uid": record["synthetic_uid"],
+                        }
+                    )
                 damage_render_change = (
                     decoded_masks["damage_render_change"] > 0
                 )
@@ -2628,10 +2988,19 @@ def validate_run(output: Path) -> dict[str, Any]:
                             "source_uid": record.get("source_uid"),
                         }
                     )
+                source_damage_target = record.get("source_damage_target")
+                known_negative_source = (
+                    annotation == "verified_absent"
+                    or _is_known_negative_source_target(source_damage_target)
+                )
                 expected_scope = (
                     "complete_surface_annotation"
                     if annotation == "verified_absent"
-                    else "injected_pixels_only_outside_unknown"
+                    else (
+                        "complete_surface_reference"
+                        if _is_known_negative_source_target(source_damage_target)
+                        else "injected_pixels_only_outside_unknown"
+                    )
                 )
                 if record.get("supervision_scope") != expected_scope:
                     issues.append(
@@ -2645,8 +3014,8 @@ def validate_run(output: Path) -> dict[str, Any]:
                     "not_applicable_positive_injection"
                     if actual_damage_types
                     else (
-                        "verified_source_and_no_injected_damage"
-                        if annotation == "verified_absent"
+                        "known_negative_source_and_no_injected_damage"
+                        if known_negative_source
                         else "injected_target_absent_only"
                     )
                 )
@@ -2656,6 +3025,45 @@ def validate_run(output: Path) -> dict[str, Any]:
                             "severity": "error",
                             "code": "negative_claim_scope_disagreement",
                             "synthetic_uid": record["synthetic_uid"],
+                        }
+                    )
+                if bool(expected_visible_damage_union.any()):
+                    expected_classification = (
+                        1,
+                        "damage",
+                        "injected_damage_mask_nonempty",
+                    )
+                elif _is_known_negative_source_target(source_damage_target):
+                    expected_classification = (
+                        0,
+                        "no_damage",
+                        "source_damage_target",
+                    )
+                elif annotation == "verified_absent":
+                    expected_classification = (
+                        0,
+                        "no_damage",
+                        "verified_absent_source",
+                    )
+                else:
+                    expected_classification = (
+                        None,
+                        "unknown",
+                        "unverified_source_without_injected_damage",
+                    )
+                actual_classification = (
+                    record.get("damage_classification_target"),
+                    record.get("damage_classification_label"),
+                    record.get("damage_classification_basis"),
+                )
+                if actual_classification != expected_classification:
+                    issues.append(
+                        {
+                            "severity": "error",
+                            "code": "damage_classification_mask_disagreement",
+                            "synthetic_uid": record["synthetic_uid"],
+                            "expected": list(expected_classification),
+                            "actual": list(actual_classification),
                         }
                     )
                 expected_damage_evidence = (
@@ -2714,13 +3122,14 @@ def validate_run(output: Path) -> dict[str, Any]:
                         )
                         if generation_config is not None:
                             constraints = generation_config["constraints"]
-                            expected_damage = (
-                                artifact_sample_role == "injected_damage"
-                            )
-                            expected_hard = (
-                                artifact_sample_role
-                                == "injected_hard_negative"
-                            )
+                            expected_damage = artifact_sample_role in {
+                                "injected_damage",
+                                "injected_damage_with_hard_negative",
+                            }
+                            expected_hard = artifact_sample_role in {
+                                "injected_hard_negative",
+                                "injected_damage_with_hard_negative",
+                            }
                             expected_rule_ids = {
                                 "damage_expected_nonempty",
                                 "hard_negative_expected_nonempty",
@@ -2954,15 +3363,9 @@ def validate_run(output: Path) -> dict[str, Any]:
                     "usable_for_injected_region_training": base_usable
                     and bool(actual_damage_types or actual_hard_types),
                     "usable_for_full_surface_segmentation": base_usable
-                    and annotation == "verified_absent",
+                    and known_negative_source,
                     "usable_for_classification": base_usable
-                    and bool(
-                        actual_damage_types
-                        or (
-                            not actual_damage_types
-                            and annotation == "verified_absent"
-                        )
-                    ),
+                    and expected_classification[0] is not None,
                 }
                 for flag, expected_value in expected_usable_flags.items():
                     if record.get(flag) is not expected_value:
@@ -2975,7 +3378,7 @@ def validate_run(output: Path) -> dict[str, Any]:
                             }
                         )
                 if (
-                    annotation != "verified_absent"
+                    not known_negative_source
                     and record.get("usable_for_full_surface_segmentation")
                 ):
                     issues.append(
@@ -2986,8 +3389,7 @@ def validate_run(output: Path) -> dict[str, Any]:
                         }
                     )
                 if (
-                    not actual_damage_types
-                    and annotation != "verified_absent"
+                    expected_classification[0] is None
                     and record.get("usable_for_classification")
                 ):
                     issues.append(
@@ -2997,7 +3399,7 @@ def validate_run(output: Path) -> dict[str, Any]:
                             "synthetic_uid": record["synthetic_uid"],
                         }
                     )
-    if v2_run_expected and plan is not None:
+    if current_run_expected and plan is not None:
         actual_source_manifest_sha256: str | None = None
         if source_manifest_available and source_manifest.is_file():
             try:
@@ -3087,7 +3489,7 @@ def validate_run(output: Path) -> dict[str, Any]:
                 )
             if actual_source_manifest_sha256 is not None:
                 expected_generation_fingerprint = stable_hash(
-                    "eafd-generation-v2",
+                    "eafd-generation-v3",
                     actual_source_manifest_sha256,
                     [
                         (
