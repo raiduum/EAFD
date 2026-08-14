@@ -97,7 +97,7 @@
     },
     "damage": {
       "type": "object",
-      "required": ["enabled", "observations_per_asset", "role_weights", "severity_profiles", "recipes", "types"],
+      "required": ["enabled", "observations_per_asset", "role_weights", "evidence_policy", "severity_profiles", "recipes", "types"],
       "properties": {
         "enabled": {"type": "boolean"},
         "observations_per_asset": {"type": "integer", "minimum": 1},
@@ -109,6 +109,24 @@
             "injected_hard_negative": {"type": "number", "minimum": 0, "maximum": 1},
             "injected_damage_with_hard_negative": {"type": "number", "minimum": 0, "maximum": 1},
             "observation_only": {"type": "number", "minimum": 0, "maximum": 1}
+          },
+          "additionalProperties": false
+        },
+        "evidence_policy": {
+          "type": "object",
+          "required": [
+            "policy_id", "connectivity", "min_component_pixels_at_1024",
+            "min_component_pixels_floor", "min_component_span_fraction_diagonal",
+            "min_components", "failed_definite_action"
+          ],
+          "properties": {
+            "policy_id": {"const": "connected_microcrack_gate_v1"},
+            "connectivity": {"const": 8},
+            "min_component_pixels_at_1024": {"const": 24},
+            "min_component_pixels_floor": {"const": 8},
+            "min_component_span_fraction_diagonal": {"const": 0.025},
+            "min_components": {"const": 1},
+            "failed_definite_action": {"const": "review"}
           },
           "additionalProperties": false
         },
@@ -130,13 +148,14 @@
           "type": "array",
           "items": {
             "type": "object",
-            "required": ["id", "types", "review_status", "enabled"],
+            "required": ["id", "types", "evidence_level", "review_status", "enabled"],
             "properties": {
               "id": {"type": "string", "minLength": 1},
               "types": {
                 "type": "array", "minItems": 1, "uniqueItems": true,
                 "items": {"enum": ["paste_discontinuity", "delamination", "granulation", "crack", "surface_loss"]}
               },
+              "evidence_level": {"enum": ["definite", "possible"]},
               "review_status": {"enum": ["engineering_prior", "expert_approved", "unreviewed"]},
               "enabled": {"type": "boolean"}
             },

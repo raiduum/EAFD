@@ -11,7 +11,13 @@ from PIL import Image
 
 from eafd_dataset.config import load_config
 from eafd_dataset.exceptions import MappingError, OutputExistsError
-from eafd_dataset.pipeline import create_preview, generate_dataset, index_dataset, validate_run
+from eafd_dataset.pipeline import (
+    _damage_classification,
+    create_preview,
+    generate_dataset,
+    index_dataset,
+    validate_run,
+)
 from eafd_dataset.utils import iter_jsonl, sha256_file, write_json, write_jsonl
 
 
@@ -21,6 +27,70 @@ class PipelineTests(unittest.TestCase):
         self.config["synthesis"]["min_long_side"] = 128
         self.config["synthesis"]["max_long_side"] = 128
         self.config["synthesis"]["variants_per_source"] = 1
+
+    def test_early_freeze_classification_contract_has_four_evidence_levels(self):
+        policy = self.config["damage"]["evidence_policy"]
+        empty = np.zeros((128, 128), dtype=np.uint8)
+        crack = empty.copy()
+        crack[np.arange(30, 70), np.arange(30, 70)] = 1
+        noncrack = empty.copy()
+        noncrack[40:80, 40:80] = 1
+        masks = {
+            "paste_discontinuity": empty,
+            "delamination": empty,
+            "granulation": empty,
+            "crack": crack,
+            "surface_loss": empty,
+        }
+        definite = _damage_classification(
+            {"source_damage_target": None},
+            requested_early_freeze_evidence_level="definite",
+            visible_damage_masks=masks,
+            evidence_policy=policy,
+        )
+        self.assertEqual(definite[:5], (1, "damage", "valid_connected_microcrack_component", "definite", "valid_connected_microcrack_component"))
+
+        masks["crack"] = empty
+        masks["granulation"] = noncrack
+        possible = _damage_classification(
+            {"source_damage_target": None},
+            requested_early_freeze_evidence_level="possible",
+            visible_damage_masks=masks,
+            evidence_policy=policy,
+        )
+        self.assertEqual(possible[0], None)
+        self.assertEqual(possible[3:5], ("possible", "noncrack_factor_evidence_only"))
+
+        masks["granulation"] = empty
+        none = _damage_classification(
+            {"source_damage_target": None, "source_damage_annotation_status": "verified_absent"},
+            requested_early_freeze_evidence_level="none",
+            visible_damage_masks=masks,
+            evidence_policy=policy,
+        )
+        self.assertEqual(none[0], 0)
+        self.assertEqual(none[3:5], ("none", "known_negative_source_without_visible_damage"))
+
+        unknown = _damage_classification(
+            {"source_damage_target": None},
+            requested_early_freeze_evidence_level="none",
+            visible_damage_masks=masks,
+            evidence_policy=policy,
+        )
+        self.assertEqual(unknown[0], None)
+        self.assertEqual(unknown[3:5], ("unknown", "unverified_source_without_visible_damage"))
+
+        failed_definite = _damage_classification(
+            {"source_damage_target": 0},
+            requested_early_freeze_evidence_level="definite",
+            visible_damage_masks=masks,
+            evidence_policy=policy,
+        )
+        self.assertEqual(failed_definite[0], None)
+        self.assertEqual(
+            failed_definite[3:5],
+            ("unknown", "requested_definite_microcrack_missing_or_invalid"),
+        )
 
     def test_end_to_end_balanced_scenario_and_hash_validation(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -122,10 +192,43 @@ class PipelineTests(unittest.TestCase):
                 unknown_record["supervision_scope"],
                 "injected_pixels_only_outside_unknown",
             )
+            definite_records = []
+            possible_records = []
             for record in synthetic:
-                if record["injected_damage_types"]:
+                if record["early_freeze_evidence_level"] == "definite":
                     self.assertEqual(record["damage_classification_target"], 1)
                     self.assertEqual(record["damage_classification_label"], "damage")
+                    self.assertGreater(
+                        record["mask_outputs"]["damage_microcrack"][
+                            "positive_pixel_count"
+                        ],
+                        0,
+                    )
+                    self.assertTrue(
+                        record["connected_microcrack_evidence"]["passed"]
+                    )
+                    definite_records.append(record)
+                elif record["early_freeze_evidence_level"] == "possible":
+                    self.assertIsNone(record["damage_classification_target"])
+                    self.assertEqual(record["damage_classification_label"], "unknown")
+                    self.assertFalse(record["usable_for_classification"])
+                    self.assertFalse(
+                        record["connected_microcrack_evidence"]["passed"]
+                    )
+                    self.assertGreater(
+                        sum(
+                            record["mask_outputs"][key]["positive_pixel_count"]
+                            for key in (
+                                "damage_paste_film_break",
+                                "damage_layer_spalling",
+                                "damage_granulation",
+                                "damage_irregular_surface_loss",
+                            )
+                        ),
+                        0,
+                    )
+                    possible_records.append(record)
+            self.assertTrue(possible_records)
             control_hard_negative = next(
                 record
                 for record in synthetic
@@ -140,8 +243,10 @@ class PipelineTests(unittest.TestCase):
             )
             self.assertEqual(control_hard_negative["damage_classification_target"], 0)
             self.assertEqual(control_hard_negative["damage_classification_label"], "no_damage")
+            self.assertEqual(control_hard_negative["early_freeze_evidence_level"], "none")
             self.assertIsNone(unknown_hard_negative["damage_classification_target"])
             self.assertEqual(unknown_hard_negative["damage_classification_label"], "unknown")
+            self.assertEqual(unknown_hard_negative["early_freeze_evidence_level"], "unknown")
             factor_keys = (
                 "damage_paste_film_break",
                 "damage_layer_spalling",
@@ -162,9 +267,12 @@ class PipelineTests(unittest.TestCase):
                 self.assertTrue(np.array_equal(total, np.logical_or.reduce(factors)))
 
             clean_records = json.loads(json.dumps(synthetic))
-            synthetic[0]["damage_classification_target"] = 0
-            synthetic[0]["damage_classification_label"] = "no_damage"
-            synthetic[0]["damage_classification_basis"] = "source_damage_target"
+            tampered_index = synthetic.index(possible_records[0])
+            synthetic[tampered_index]["damage_classification_target"] = 1
+            synthetic[tampered_index]["damage_classification_label"] = "damage"
+            synthetic[tampered_index]["damage_classification_basis"] = (
+                "valid_connected_microcrack_component"
+            )
             write_jsonl(synthetic_path, synthetic, overwrite=True)
             invalid_target = validate_run(run)
             self.assertIn(
@@ -317,6 +425,95 @@ class PipelineTests(unittest.TestCase):
             self.assertFalse(malformed["valid"])
             self.assertIn(
                 "synthetic_manifest_json_invalid", malformed["issue_counts"]
+            )
+
+    def test_definite_recipe_requires_final_maskable_microcrack(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "raw"
+            run = Path(directory) / "run"
+            folder = root / "A-20-0"
+            folder.mkdir(parents=True)
+            Image.new("RGB", (128, 128), (110, 115, 120)).save(
+                folder / "1X.jpg"
+            )
+            metadata = root / "brightness.csv"
+            with metadata.open("w", encoding="utf-8-sig", newline="") as stream:
+                writer = csv.DictWriter(
+                    stream,
+                    fieldnames=(
+                        "folder_name",
+                        "specimen_no",
+                        "x_brightness",
+                        "y1",
+                        "y2",
+                        "y3",
+                        "y4",
+                        "y5",
+                        "y6",
+                    ),
+                )
+                writer.writeheader()
+                writer.writerow(
+                    {
+                        "folder_name": "A-20-0",
+                        "specimen_no": 1,
+                        "x_brightness": 45,
+                        "y1": 40,
+                        "y2": 41,
+                        "y3": 42,
+                        "y4": 43,
+                        "y5": 44,
+                        "y6": 45,
+                    }
+                )
+            definite_config = json.loads(json.dumps(self.config))
+            definite_config["damage"]["observations_per_asset"] = 1
+            definite_config["damage"]["role_weights"] = {
+                "injected_damage": 1.0,
+                "injected_hard_negative": 0.0,
+                "injected_damage_with_hard_negative": 0.0,
+                "observation_only": 0.0,
+            }
+            for recipe in definite_config["damage"]["recipes"]:
+                recipe["enabled"] = recipe["id"] == "crack_only"
+            from eafd_dataset.config import refresh_config_hashes
+
+            refresh_config_hashes(definite_config)
+            index_dataset(root, metadata, run, definite_config)
+            generate_dataset(
+                run / "manifests" / "source.jsonl",
+                root,
+                run,
+                definite_config,
+                variants=1,
+            )
+            record = next(iter(iter_jsonl(run / "manifests" / "synthetic.jsonl")))
+            self.assertEqual(record["requested_early_freeze_evidence_level"], "definite")
+            self.assertEqual(record["early_freeze_evidence_level"], "definite")
+            self.assertEqual(record["damage_classification_target"], 1)
+            self.assertTrue(record["connected_microcrack_evidence"]["passed"])
+            self.assertGreater(
+                record["mask_outputs"]["damage_microcrack"]["positive_pixel_count"],
+                0,
+            )
+            self.assertTrue(validate_run(run)["valid"])
+
+            synthetic_path = run / "manifests" / "synthetic.jsonl"
+            record["connected_microcrack_evidence"]["passed"] = False
+            record["early_freeze_evidence_level"] = "possible"
+            record["early_freeze_evidence_basis"] = (
+                "noncrack_factor_evidence_only"
+            )
+            write_jsonl(synthetic_path, [record], overwrite=True)
+            tampered = validate_run(run)
+            self.assertFalse(tampered["valid"])
+            self.assertIn(
+                "connected_microcrack_evidence_mask_disagreement",
+                tampered["issue_counts"],
+            )
+            self.assertIn(
+                "early_freeze_evidence_mask_disagreement",
+                tampered["issue_counts"],
             )
 
     def test_crossfit_output_is_self_describing_and_validatable(self):

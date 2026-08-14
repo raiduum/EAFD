@@ -6,6 +6,8 @@ from typing import Any, Iterable
 import numpy as np
 from PIL import Image, ImageFilter
 
+from .evidence import evaluate_connected_microcrack
+
 
 def _gray(image: Image.Image) -> np.ndarray:
     array = np.asarray(image.convert("RGB"), dtype=np.float32) / 255.0
@@ -72,6 +74,15 @@ def derive_quality_outcome(
         "injected_damage_with_hard_negative",
     } and damage_pixels == 0:
         reasons.append("expected_injected_damage_mask_is_empty")
+    failed_definite_action = config["damage"]["evidence_policy"][
+        "failed_definite_action"
+    ]
+    if failed_definite_action != "review":
+        raise ValueError("unsupported failed definite evidence action")
+    if metrics.get("requested_definite_microcrack_required") is True and (
+        metrics.get("final_connected_microcrack_evidence_passed") is not True
+    ):
+        reasons.append("required_connected_microcrack_component_missing")
     if sample_role in {
         "injected_hard_negative",
         "injected_damage_with_hard_negative",
@@ -188,6 +199,7 @@ def evaluate_quality(
     occlusion_mask: np.ndarray | None = None,
     damage_instances: list[dict[str, Any]] | None = None,
     sample_role: str = "observation_only",
+    requested_early_freeze_evidence_level: str = "none",
     constraint_status: str = "pass",
 ) -> tuple[dict[str, Any], str, list[str], str]:
     reference_gray = _gray(geometry_reference)
@@ -281,6 +293,17 @@ def evaluate_quality(
     )
     damage_area_surface = float(damage_pixels / max(1, int(surface.sum())))
     hard_area_surface = float(hard_pixels / max(1, int(surface.sum())))
+    visible_microcrack = np.logical_and(
+        np.asarray(
+            damage_masks.get("crack", np.zeros(mask_shape, dtype=np.uint8))
+        )
+        > 0,
+        np.logical_and(surface, ~occlusion),
+    )
+    connected_microcrack = evaluate_connected_microcrack(
+        visible_microcrack,
+        config["damage"]["evidence_policy"],
+    )
 
     constraints = config.get("constraints", {})
     effect_threshold = 2.0 / 255.0
@@ -389,6 +412,12 @@ def evaluate_quality(
             "maximum_requested_area_relative_error": round(
                 max(requested_area_errors, default=0.0), 6
             ),
+            "requested_definite_microcrack_required": (
+                requested_early_freeze_evidence_level == "definite"
+            ),
+            "final_connected_microcrack_evidence_passed": bool(
+                connected_microcrack["passed"]
+            ),
             "constraint_status": constraint_status,
         }
     )
@@ -407,6 +436,8 @@ class DistributionAuditAccumulator:
         self.record_count = 0
         self.class_counts: Counter[str] = Counter()
         self.damage_classification_counts: Counter[str] = Counter()
+        self.early_freeze_evidence_counts: Counter[str] = Counter()
+        self.requested_early_freeze_evidence_counts: Counter[str] = Counter()
         self.scenario_sets: dict[str, Counter[str]] = defaultdict(Counter)
         self.profiles: dict[str, Counter[str]] = defaultdict(Counter)
         self.qc_status_counts: Counter[str] = Counter()
@@ -422,6 +453,12 @@ class DistributionAuditAccumulator:
         damage_target = row.get("damage_classification_target")
         self.damage_classification_counts[
             "unknown" if damage_target is None else str(int(damage_target))
+        ] += 1
+        self.early_freeze_evidence_counts[
+            str(row.get("early_freeze_evidence_level", "unknown"))
+        ] += 1
+        self.requested_early_freeze_evidence_counts[
+            str(row.get("requested_early_freeze_evidence_level", "none"))
         ] += 1
         self.scenario_sets[label][
             str(row.get("observation_scenario_id", row.get("scenario_id")))
@@ -489,6 +526,12 @@ class DistributionAuditAccumulator:
             "class_counts": dict(self.class_counts),
             "damage_classification_target_counts": dict(
                 self.damage_classification_counts
+            ),
+            "early_freeze_evidence_level_counts": dict(
+                self.early_freeze_evidence_counts
+            ),
+            "requested_early_freeze_evidence_level_counts": dict(
+                self.requested_early_freeze_evidence_counts
             ),
             "scenario_counts_by_class": {
                 label: dict(counter) for label, counter in scenario_sets.items()

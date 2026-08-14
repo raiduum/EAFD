@@ -22,6 +22,7 @@ from .config import (
     validate_config,
 )
 from .execution import ordered_bounded_process_map, resolve_worker_count
+from .evidence import evaluate_connected_microcrack
 from .exceptions import MappingError, OutputExistsError
 from .indexing import build_source_index, scan_images
 from .metadata import load_metadata
@@ -371,17 +372,89 @@ def _sample_kind(damage_masks: dict[str, Any], hard_masks: dict[str, Any]) -> st
 def _damage_classification(
     source: dict[str, Any],
     *,
-    has_injected_damage: bool,
-) -> tuple[int | None, str, str]:
-    """Keep image damage supervision separate from exposure-condition provenance."""
-    if has_injected_damage:
-        return 1, "damage", "injected_damage_mask_nonempty"
+    requested_early_freeze_evidence_level: str,
+    visible_damage_masks: dict[str, np.ndarray],
+    evidence_policy: dict[str, Any],
+) -> tuple[int | None, str, str, str, str, dict[str, Any]]:
+    """Derive image-level early-freeze evidence from final drawable masks.
+
+    A positive classification requires a qualifying connected component in the
+    final visible microcrack plane.  Other injected factors remain useful for
+    factor segmentation, but only support a ``possible`` evidence level.
+    """
+    crack_evidence = evaluate_connected_microcrack(
+        visible_damage_masks.get("crack", np.zeros((1, 1), dtype=np.uint8)),
+        evidence_policy,
+    )
+    noncrack_visible = any(
+        bool(np.any(mask))
+        for name, mask in visible_damage_masks.items()
+        if name != "crack"
+    )
+    any_visible = any(bool(np.any(mask)) for mask in visible_damage_masks.values())
+    if crack_evidence["passed"]:
+        return (
+            1,
+            "damage",
+            "valid_connected_microcrack_component",
+            "definite",
+            "valid_connected_microcrack_component",
+            crack_evidence,
+        )
+    if requested_early_freeze_evidence_level == "definite":
+        return (
+            None,
+            "unknown",
+            "requested_definite_microcrack_missing_or_invalid",
+            "unknown",
+            "requested_definite_microcrack_missing_or_invalid",
+            crack_evidence,
+        )
+    if any_visible and not noncrack_visible:
+        return (
+            None,
+            "unknown",
+            "requested_definite_microcrack_missing_or_invalid",
+            "unknown",
+            "requested_definite_microcrack_missing_or_invalid",
+            crack_evidence,
+        )
+    if noncrack_visible:
+        return (
+            None,
+            "unknown",
+            "noncrack_factor_evidence_only",
+            "possible",
+            "noncrack_factor_evidence_only",
+            crack_evidence,
+        )
     source_target = source.get("source_damage_target")
     if _is_known_negative_source_target(source_target):
-        return 0, "no_damage", "source_damage_target"
+        return (
+            0,
+            "no_damage",
+            "source_damage_target",
+            "none",
+            "known_negative_source_without_visible_damage",
+            crack_evidence,
+        )
     if source.get("source_damage_annotation_status") == "verified_absent":
-        return 0, "no_damage", "verified_absent_source"
-    return None, "unknown", "unverified_source_without_injected_damage"
+        return (
+            0,
+            "no_damage",
+            "verified_absent_source",
+            "none",
+            "known_negative_source_without_visible_damage",
+            crack_evidence,
+        )
+    return (
+        None,
+        "unknown",
+        "unverified_source_without_injected_damage",
+        "unknown",
+        "unverified_source_without_visible_damage",
+        crack_evidence,
+    )
 
 
 def _is_known_negative_source_target(value: Any) -> bool:
@@ -800,6 +873,9 @@ def _generation_worker(task: tuple[int, dict[str, Any]]) -> tuple[int, list[dict
             occlusion_mask=randomized.occlusion_mask,
             damage_instances=randomized.damage_instances,
             sample_role=morphology["sample_role"],
+            requested_early_freeze_evidence_level=morphology[
+                "requested_early_freeze_evidence_level"
+            ],
             constraint_status=randomized.constraint_status,
         )
         injected_types = [
@@ -830,9 +906,16 @@ def _generation_worker(task: tuple[int, dict[str, Any]]) -> tuple[int, list[dict
             damage_classification_target,
             damage_classification_label,
             damage_classification_basis,
+            early_freeze_evidence_level,
+            early_freeze_evidence_basis,
+            connected_microcrack_evidence,
         ) = _damage_classification(
             source,
-            has_injected_damage=bool(np.any(damage_total)),
+            requested_early_freeze_evidence_level=morphology[
+                "requested_early_freeze_evidence_level"
+            ],
+            visible_damage_masks=visible_damage_masks,
+            evidence_policy=config["damage"]["evidence_policy"],
         )
         usable = qc_status == "pass" and observability == "gradable"
         record = {
@@ -904,6 +987,12 @@ def _generation_worker(task: tuple[int, dict[str, Any]]) -> tuple[int, list[dict
             "damage_classification_target": damage_classification_target,
             "damage_classification_label": damage_classification_label,
             "damage_classification_basis": damage_classification_basis,
+            "requested_early_freeze_evidence_level": morphology[
+                "requested_early_freeze_evidence_level"
+            ],
+            "early_freeze_evidence_level": early_freeze_evidence_level,
+            "early_freeze_evidence_basis": early_freeze_evidence_basis,
+            "connected_microcrack_evidence": connected_microcrack_evidence,
             "supervision_scope": (
                 "complete_surface_annotation"
                 if source_annotation == "verified_absent"
@@ -1854,6 +1943,10 @@ def validate_run(output: Path) -> dict[str, Any]:
                 "damage_classification_target",
                 "damage_classification_label",
                 "damage_classification_basis",
+                "requested_early_freeze_evidence_level",
+                "early_freeze_evidence_level",
+                "early_freeze_evidence_basis",
+                "connected_microcrack_evidence",
                 "supervision_scope",
                 "negative_claim_scope",
                 "injected_damage_types",
@@ -2081,6 +2174,9 @@ def validate_run(output: Path) -> dict[str, Any]:
                     "hard_negative_seed": morphology["hard_negative_seed"],
                     "sample_seed": expected_sample_seed,
                     "damage_recipe_id": morphology["damage_recipe_id"],
+                    "requested_early_freeze_evidence_level": morphology[
+                        "requested_early_freeze_evidence_level"
+                    ],
                     "hard_negative_recipe_id": morphology[
                         "hard_negative_recipe_id"
                     ],
@@ -2644,6 +2740,27 @@ def validate_run(output: Path) -> dict[str, Any]:
                 valid_surface = decoded_masks["valid_surface"] > 0
                 occlusion = decoded_masks["occlusion"] > 0
                 visible_training_area = np.logical_and(valid_surface, ~occlusion)
+                visible_damage_planes = {
+                    name: np.logical_and(plane, visible_training_area).astype(
+                        np.uint8
+                    )
+                    for name, plane in damage_planes.items()
+                }
+                evidence_policy = (
+                    generation_config["damage"]["evidence_policy"]
+                    if generation_config is not None
+                    else {
+                        "policy_id": "connected_microcrack_gate_v1",
+                        "connectivity": 8,
+                        "min_components": 1,
+                        "min_component_pixels_at_1024": 24,
+                        "min_component_pixels_floor": 8,
+                        "min_component_span_fraction_diagonal": 0.025,
+                    }
+                )
+                expected_crack_evidence = evaluate_connected_microcrack(
+                    visible_damage_planes["crack"], evidence_policy
+                )
                 expected_visible_damage_union = np.logical_and(
                     damage_union, visible_training_area
                 )
@@ -2886,6 +3003,13 @@ def validate_run(output: Path) -> dict[str, Any]:
                     "maximum_requested_area_relative_error": round(
                         max(requested_area_errors, default=0.0), 6
                     ),
+                    "requested_definite_microcrack_required": (
+                        record.get("requested_early_freeze_evidence_level")
+                        == "definite"
+                    ),
+                    "final_connected_microcrack_evidence_passed": bool(
+                        expected_crack_evidence["passed"]
+                    ),
                     "damage_changed_pixel_recall_inside_mask": round(
                         damage_effect_recall, 6
                     ),
@@ -3027,30 +3151,29 @@ def validate_run(output: Path) -> dict[str, Any]:
                             "synthetic_uid": record["synthetic_uid"],
                         }
                     )
-                if bool(expected_visible_damage_union.any()):
-                    expected_classification = (
-                        1,
-                        "damage",
-                        "injected_damage_mask_nonempty",
-                    )
-                elif _is_known_negative_source_target(source_damage_target):
-                    expected_classification = (
-                        0,
-                        "no_damage",
-                        "source_damage_target",
-                    )
-                elif annotation == "verified_absent":
-                    expected_classification = (
-                        0,
-                        "no_damage",
-                        "verified_absent_source",
-                    )
-                else:
-                    expected_classification = (
-                        None,
-                        "unknown",
-                        "unverified_source_without_injected_damage",
-                    )
+                requested_evidence_level = record.get(
+                    "requested_early_freeze_evidence_level"
+                )
+                (
+                    expected_target,
+                    expected_label,
+                    expected_basis,
+                    expected_early_freeze_level,
+                    expected_early_freeze_basis,
+                    expected_crack_evidence,
+                ) = _damage_classification(
+                    record,
+                    requested_early_freeze_evidence_level=str(
+                        requested_evidence_level
+                    ),
+                    visible_damage_masks=visible_damage_planes,
+                    evidence_policy=evidence_policy,
+                )
+                expected_classification = (
+                    expected_target,
+                    expected_label,
+                    expected_basis,
+                )
                 actual_classification = (
                     record.get("damage_classification_target"),
                     record.get("damage_classification_label"),
@@ -3064,6 +3187,34 @@ def validate_run(output: Path) -> dict[str, Any]:
                             "synthetic_uid": record["synthetic_uid"],
                             "expected": list(expected_classification),
                             "actual": list(actual_classification),
+                        }
+                    )
+                actual_early_freeze = (
+                    record.get("early_freeze_evidence_level"),
+                    record.get("early_freeze_evidence_basis"),
+                )
+                expected_early_freeze = (
+                    expected_early_freeze_level,
+                    expected_early_freeze_basis,
+                )
+                if actual_early_freeze != expected_early_freeze:
+                    issues.append(
+                        {
+                            "severity": "error",
+                            "code": "early_freeze_evidence_mask_disagreement",
+                            "synthetic_uid": record["synthetic_uid"],
+                            "expected": list(expected_early_freeze),
+                            "actual": list(actual_early_freeze),
+                        }
+                    )
+                if record.get("connected_microcrack_evidence") != (
+                    expected_crack_evidence
+                ):
+                    issues.append(
+                        {
+                            "severity": "error",
+                            "code": "connected_microcrack_evidence_mask_disagreement",
+                            "synthetic_uid": record["synthetic_uid"],
                         }
                     )
                 expected_damage_evidence = (
@@ -3133,6 +3284,7 @@ def validate_run(output: Path) -> dict[str, Any]:
                             expected_rule_ids = {
                                 "damage_expected_nonempty",
                                 "hard_negative_expected_nonempty",
+                                "definite_early_freeze_requires_connected_microcrack",
                                 "damage_surface_containment",
                                 "damage_union_area",
                                 "damage_pairwise_overlap",
@@ -3157,6 +3309,36 @@ def validate_run(output: Path) -> dict[str, Any]:
                                         )
                                         metadata_matches = (
                                             rule.get("required") is expected_hard
+                                        )
+                                    elif rule_id == "definite_early_freeze_requires_connected_microcrack":
+                                        requested_level = str(
+                                            record.get(
+                                                "requested_early_freeze_evidence_level",
+                                                "none",
+                                            )
+                                        )
+                                        required = requested_level == "definite" or (
+                                            "crack"
+                                            in record.get("requested_damage_types", [])
+                                        )
+                                        traced_evidence = rule.get(
+                                            "connected_microcrack_evidence"
+                                        )
+                                        expected_passed = (not required) or bool(
+                                            isinstance(traced_evidence, dict)
+                                            and traced_evidence.get("passed") is True
+                                        )
+                                        metadata_matches = (
+                                            rule.get("required") is required
+                                            and rule.get(
+                                                "requested_early_freeze_evidence_level"
+                                            )
+                                            == requested_level
+                                            and isinstance(traced_evidence, dict)
+                                            and traced_evidence.get("policy_id")
+                                            == generation_config["damage"][
+                                                "evidence_policy"
+                                            ]["policy_id"]
                                         )
                                     elif rule_id == "damage_surface_containment":
                                         threshold = float(
@@ -3534,6 +3716,20 @@ def validate_run(output: Path) -> dict[str, Any]:
             )
 
     audit = validation_audit.finalize()
+    if generation_summary is not None:
+        for field in (
+            "damage_classification_target_counts",
+            "early_freeze_evidence_level_counts",
+            "requested_early_freeze_evidence_level_counts",
+        ):
+            if generation_summary.get(field) != audit.get(field):
+                issues.append(
+                    {
+                        "severity": "error",
+                        "code": "generation_summary_evidence_distribution_mismatch",
+                        "field": field,
+                    }
+                )
     if (
         len(audit["class_counts"]) > 1
         and not audit["scenario_frequency_balance_across_classes"]

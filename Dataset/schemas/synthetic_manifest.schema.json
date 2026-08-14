@@ -15,7 +15,9 @@
     "exposure_class", "exposure_target", "label_basis",
     "source_damage_target", "source_damage_target_basis",
     "damage_classification_target", "damage_classification_label",
-    "damage_classification_basis", "supervision_scope",
+    "damage_classification_basis", "requested_early_freeze_evidence_level",
+    "early_freeze_evidence_level", "early_freeze_evidence_basis",
+    "connected_microcrack_evidence", "supervision_scope",
     "negative_claim_scope", "injected_damage_types", "hard_negative_types",
     "damage_vector", "damage_instances", "hard_negative_instances",
     "transform_trace", "constraint_trace", "constraint_status", "generation_attempt_count",
@@ -117,9 +119,52 @@
     "damage_classification_label": {"enum": ["damage", "no_damage", "unknown"]},
     "damage_classification_basis": {
       "enum": [
-        "injected_damage_mask_nonempty", "source_damage_target",
+        "valid_connected_microcrack_component", "noncrack_factor_evidence_only",
+        "requested_definite_microcrack_missing_or_invalid", "source_damage_target",
         "verified_absent_source", "unverified_source_without_injected_damage"
       ]
+    },
+    "requested_early_freeze_evidence_level": {
+      "enum": ["definite", "possible", "none"]
+    },
+    "early_freeze_evidence_level": {
+      "enum": ["definite", "possible", "none", "unknown"]
+    },
+    "early_freeze_evidence_basis": {
+      "enum": [
+        "valid_connected_microcrack_component",
+        "noncrack_factor_evidence_only",
+        "known_negative_source_without_visible_damage",
+        "unverified_source_without_visible_damage",
+        "requested_definite_microcrack_missing_or_invalid"
+      ]
+    },
+    "connected_microcrack_evidence": {
+      "type": "object",
+      "required": [
+        "policy_id", "connectivity", "component_count",
+        "qualifying_component_count", "largest_component_pixel_count",
+        "largest_component_span_fraction_diagonal", "minimum_components",
+        "minimum_component_pixels", "minimum_component_span_fraction_diagonal",
+        "passed"
+      ],
+      "properties": {
+        "policy_id": {"const": "connected_microcrack_gate_v1"},
+        "connectivity": {"type": "integer", "const": 8},
+        "component_count": {"type": "integer", "minimum": 0},
+        "qualifying_component_count": {"type": "integer", "minimum": 0},
+        "largest_component_pixel_count": {"type": "integer", "minimum": 0},
+        "largest_component_span_fraction_diagonal": {
+          "type": "number", "minimum": 0, "maximum": 1
+        },
+        "minimum_components": {"type": "integer", "minimum": 1},
+        "minimum_component_pixels": {"type": "integer", "minimum": 1},
+        "minimum_component_span_fraction_diagonal": {
+          "type": "number", "minimum": 0, "maximum": 1
+        },
+        "passed": {"type": "boolean"}
+      },
+      "additionalProperties": false
     },
     "supervision_scope": {"enum": ["injected_pixels_only_outside_unknown", "complete_surface_annotation", "complete_surface_reference"]},
     "negative_claim_scope": {

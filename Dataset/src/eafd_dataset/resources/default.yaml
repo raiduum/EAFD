@@ -125,6 +125,19 @@ damage:
     injected_hard_negative: 0.20
     injected_damage_with_hard_negative: 0.15
     observation_only: 0.10
+  # A generated image is a definite early-freeze positive only when its final
+  # visible microcrack mask retains at least one maskable connected component.
+  # Thresholds are evaluated after geometry, valid-surface clipping, and
+  # occlusion; they reject isolated resampling remnants rather than redefining
+  # crack morphology.
+  evidence_policy:
+    policy_id: connected_microcrack_gate_v1
+    connectivity: 8
+    min_component_pixels_at_1024: 24
+    min_component_pixels_floor: 8
+    min_component_span_fraction_diagonal: 0.025
+    min_components: 1
+    failed_definite_action: review
   severity_profiles:
     subtle:
       weight: 0.25
@@ -141,30 +154,37 @@ damage:
   recipes:
     - id: paste_discontinuity_only
       types: [paste_discontinuity]
+      evidence_level: possible
       review_status: engineering_prior
       enabled: true
     - id: delamination_only
       types: [delamination]
+      evidence_level: possible
       review_status: engineering_prior
       enabled: true
     - id: granulation_only
       types: [granulation]
+      evidence_level: possible
       review_status: engineering_prior
       enabled: true
     - id: crack_only
       types: [crack]
+      evidence_level: definite
       review_status: engineering_prior
       enabled: true
     - id: surface_loss_only
       types: [surface_loss]
+      evidence_level: possible
       review_status: engineering_prior
       enabled: true
     - id: film_break_with_microcrack
       types: [paste_discontinuity, crack]
+      evidence_level: definite
       review_status: engineering_prior
       enabled: true
     - id: layer_spalling_with_surface_loss
       types: [delamination, surface_loss]
+      evidence_level: possible
       review_status: engineering_prior
       enabled: true
   types:

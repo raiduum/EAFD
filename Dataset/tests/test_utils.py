@@ -15,6 +15,8 @@ class UtilsTests(unittest.TestCase):
                 "exposure_class": "control",
                 "scenario_id": "scenario_1",
                 "scenario_profile": "field",
+                "requested_early_freeze_evidence_level": "none",
+                "early_freeze_evidence_level": "none",
                 "qc_status": "pass",
                 "generic_observability": "gradable",
             },
@@ -22,6 +24,8 @@ class UtilsTests(unittest.TestCase):
                 "exposure_class": "freeze_exposed",
                 "scenario_id": "scenario_1",
                 "scenario_profile": "field",
+                "requested_early_freeze_evidence_level": "definite",
+                "early_freeze_evidence_level": "definite",
                 "qc_status": "review",
                 "generic_observability": "ungradable",
             },
@@ -33,6 +37,11 @@ class UtilsTests(unittest.TestCase):
         self.assertEqual(
             accumulator.finalize(),
             distribution_audit(row for row in rows),
+        )
+        summary = accumulator.finalize()
+        self.assertEqual(
+            summary["early_freeze_evidence_level_counts"],
+            {"none": 1, "definite": 1},
         )
 
     def test_stream_writer_publishes_jsonl_and_csv(self):
