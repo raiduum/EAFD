@@ -1,0 +1,110 @@
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Any
+
+from .assets import build_asset_bank
+from .config import load_config, validate_config
+from .indexer import index_raw_folder
+from .pipeline import generate_dataset, prepare_raw_data
+from .utils import read_json
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="eafd-raw-synth",
+        description="Build image-only EAFD synthesis data from flat RGB+mask raw folders.",
+    )
+    parser.add_argument("--config", type=Path, help="YAML override configuration")
+    parser.add_argument("--device", help="Override synthesis device, e.g. cuda or cpu")
+    parser.add_argument("--batch-size", type=int, help="Override GPU batch size")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    index = subparsers.add_parser("index", help="Validate and index the flat raw folder")
+    index.add_argument("--raw-dir", type=Path, required=True)
+    index.add_argument("--manifest", type=Path, required=True)
+
+    assets = subparsers.add_parser("build-assets", help="Build the real factor asset bank")
+    assets.add_argument("--manifest", type=Path, required=True)
+    assets.add_argument("--output", type=Path, required=True)
+
+    prepare = subparsers.add_parser("prepare", help="Index raw data and build assets")
+    prepare.add_argument("--raw-dir", type=Path, required=True)
+    prepare.add_argument("--work-dir", type=Path, required=True)
+
+    generate = subparsers.add_parser("generate", help="Run GPU batch synthesis")
+    generate.add_argument("--manifest", type=Path, required=True)
+    generate.add_argument("--asset-bank", type=Path, required=True)
+    generate.add_argument("--output", type=Path, required=True)
+    generate.add_argument("--start-index", type=int, default=0)
+    generate.add_argument("--count", type=int)
+
+    run = subparsers.add_parser("run", help="Prepare and generate in one command")
+    run.add_argument("--raw-dir", type=Path, required=True)
+    run.add_argument("--work-dir", type=Path, required=True)
+    run.add_argument("--output", type=Path, required=True)
+    run.add_argument("--start-index", type=int, default=0)
+    run.add_argument("--count", type=int)
+    return parser
+
+
+def _config(arguments: argparse.Namespace) -> dict[str, Any]:
+    config = load_config(arguments.config)
+    if arguments.device:
+        config["synthesis"]["device"] = arguments.device
+        if arguments.device == "cpu":
+            config["synthesis"]["require_cuda"] = False
+    if arguments.batch_size is not None:
+        config["synthesis"]["batch_size"] = arguments.batch_size
+    validate_config(config)
+    return config
+
+
+def main(argv: list[str] | None = None) -> int:
+    arguments = _parser().parse_args(argv)
+    config = _config(arguments)
+    if arguments.command == "index":
+        result = index_raw_folder(
+            arguments.raw_dir, config=config, manifest_path=arguments.manifest
+        )
+        output = result["summary"]
+    elif arguments.command == "build-assets":
+        result = build_asset_bank(
+            read_json(arguments.manifest),
+            output_root=arguments.output,
+            config=config,
+        )
+        output = result["summary"]
+    elif arguments.command == "prepare":
+        raw, assets = prepare_raw_data(
+            arguments.raw_dir, arguments.work_dir, config=config
+        )
+        output = {"raw": raw["summary"], "assets": assets["summary"]}
+    elif arguments.command == "generate":
+        output = generate_dataset(
+            arguments.manifest,
+            arguments.asset_bank,
+            arguments.output,
+            config=config,
+            start_index=arguments.start_index,
+            count=arguments.count,
+        )
+    elif arguments.command == "run":
+        raw, _ = prepare_raw_data(
+            arguments.raw_dir, arguments.work_dir, config=config
+        )
+        output = generate_dataset(
+            raw,
+            arguments.work_dir / "asset_bank",
+            arguments.output,
+            config=config,
+            start_index=arguments.start_index,
+            count=arguments.count,
+        )
+    else:  # pragma: no cover
+        raise AssertionError(arguments.command)
+    print(json.dumps(output, ensure_ascii=False, indent=2, sort_keys=True))
+    return 0
+

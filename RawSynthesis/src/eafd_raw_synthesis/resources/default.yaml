@@ -1,0 +1,75 @@
+version: 1
+seed: 20260825
+
+index:
+  strict_complete: true
+  require_rgb_masks: true
+  strict_binary: true
+  black_max: 32
+  white_min: 223
+  max_ambiguous_fraction: 0.0
+  overall_union_missing_tolerance: 0.01
+
+assets:
+  normalized_size: 256
+  context_margin_fraction: 0.025
+  context_margin_min_pixels: 12
+  feather_pixels: 2.0
+  grouping_gap_pixels:
+    paste_film_continuity_loss: 8
+    plate_layer_delamination: 6
+    granulation_powdering: 8
+    connected_microcracks: 1
+    irregular_surface_loss: 6
+  minimum_pixels:
+    paste_film_continuity_loss: 32
+    plate_layer_delamination: 24
+    granulation_powdering: 32
+    connected_microcracks: 8
+    irregular_surface_loss: 24
+  maximum_assets_per_factor_per_source: 32
+  overlap_semantic_fraction: 0.10
+
+synthesis:
+  device: cuda
+  require_cuda: true
+  batch_size: 8
+  output_height: 1024
+  output_width: 1024
+  samples_per_background: 100
+  max_injected_assets: 4
+  avoid_self_donor: true
+  recipe_probabilities:
+    definite: 0.55
+    possible: 0.40
+    observation_only: 0.05
+  definite_crack_count: [1, 2]
+  definite_companion_count: [1, 2]
+  possible_factor_count: [1, 3]
+  placement_scale_fraction: [0.16, 0.46]
+  rotation_degrees: [-35.0, 35.0]
+  residual_strength: [0.75, 1.25]
+  center_fraction: [0.18, 0.82]
+  asset_cache_items: 512
+  roi_buckets: [128, 192, 256, 384, 512]
+  occlusion_alpha_threshold: 0.90
+  max_recipe_retries: 8
+  writer_workers: 4
+  output_image_format: png
+  output_mask_polarity: black_foreground
+
+observation:
+  brightness: [0.88, 1.12]
+  contrast: [0.90, 1.10]
+  gamma: [0.90, 1.10]
+  white_balance: [0.96, 1.04]
+  gaussian_noise_std: [0.0, 0.018]
+  blur_probability: 0.20
+
+evidence:
+  policy_id: connected_microcrack_gate_v1
+  connectivity: 8
+  min_component_pixels_at_1024: 24
+  min_component_pixels_floor: 8
+  min_component_span_fraction_diagonal: 0.025
+  min_components: 1
