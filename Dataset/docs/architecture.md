@@ -44,7 +44,26 @@ only inside staged QC and never expanded into semantic labels.
 Lossless render-change and procedural-support masks preserve the minimal staged
 evidence needed to recompute effect recall/leakage during run validation.
 
-Image-level `damage_classification_target` is derived from mask supervision: a
-visible injected positive is 1, a known-negative source with no injected damage
-is 0, and an unverified source without injected damage is `null`. It never reuses
-the controlled-condition `exposure_target` as an image observation label.
+Image-level early-freeze evidence is derived from the final visible factor masks,
+after valid-surface clipping and occlusion:
+
+| Evidence level | Final visible evidence | `damage_classification_target` |
+|---|---|---:|
+| `definite` | At least one qualifying 8-connected microcrack component | `1` |
+| `possible` | Non-crack factor mask(s), but no qualifying microcrack | `null` |
+| `none` | No factor mask and a verified class-0 source | `0` |
+| `unknown` | No factor mask and no verified negative source claim | `null` |
+
+A failed `definite` intent takes precedence over visible companion factors: the
+record is `unknown`/`review`, not `possible`, so quota loss cannot be hidden by a
+silent downgrade.
+
+The `connected_microcrack_gate_v1` maskability contract requires one component,
+24 pixels at the 1024-pixel reference scale with an 8-pixel floor, and a
+bounding-box diagonal covering at least 0.025 of the image diagonal. Damage
+recipes declare their intended `evidence_level`: recipes containing `crack` are
+`definite`, and all other damage recipes are `possible`. If post-transform
+visibility makes a definite-intent component fail this gate, the sample becomes
+`review`; it is not silently accepted as a definite positive or converted to a
+clean negative. The rule never reuses the controlled-condition
+`exposure_target` as an image observation label.

@@ -8,6 +8,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
 from .config import DAMAGE_TYPES, HARD_NEGATIVE_TYPES
+from .evidence import evaluate_connected_microcrack
 from .utils import stable_hash, stable_id
 
 
@@ -238,6 +239,9 @@ def build_morphology_scenario(
         "damage_recipe_id": damage_recipe["id"] if damage_recipe else None,
         "damage_recipe_review_status": (
             damage_recipe.get("review_status") if damage_recipe else None
+        ),
+        "requested_early_freeze_evidence_level": (
+            damage_recipe["evidence_level"] if damage_recipe else "none"
         ),
         "damage_types": list(damage_recipe["types"]) if damage_recipe else [],
         "damage_severity_profile": severity_profile,
@@ -774,6 +778,16 @@ def _constraint_evaluation(
     expected_damage = scenario["sample_role"] in DAMAGE_SAMPLE_ROLES
     expected_hard = scenario["sample_role"] in HARD_NEGATIVE_SAMPLE_ROLES
     hard_nonzero = any(np.any(mask) for mask in hard_masks.values())
+    requested_evidence_level = scenario.get(
+        "requested_early_freeze_evidence_level", "none"
+    )
+    requires_connected_microcrack = (
+        requested_evidence_level == "definite"
+        or "crack" in scenario.get("damage_types", [])
+    )
+    connected_microcrack = evaluate_connected_microcrack(
+        damage_masks["crack"], config["damage"]["evidence_policy"]
+    )
     rules = [
         {
             "rule_id": "damage_expected_nonempty",
@@ -786,6 +800,14 @@ def _constraint_evaluation(
             "observed": hard_nonzero,
             "required": expected_hard,
             "passed": (not expected_hard) or hard_nonzero,
+        },
+        {
+            "rule_id": "definite_early_freeze_requires_connected_microcrack",
+            "required": requires_connected_microcrack,
+            "requested_early_freeze_evidence_level": requested_evidence_level,
+            "connected_microcrack_evidence": connected_microcrack,
+            "passed": (not requires_connected_microcrack)
+            or bool(connected_microcrack["passed"]),
         },
         {
             "rule_id": "damage_surface_containment",

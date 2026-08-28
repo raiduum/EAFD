@@ -47,15 +47,41 @@ verified field severity grade. Single-factor recipes isolate evidence, while
 reviewed engineering-prior combinations preserve independent factor planes and
 their real overlap. The total mask is always the exact OR of those five planes.
 
+Early-freeze evidence uses a connected-microcrack gate rather than treating all
+five factors as equivalent image-level proof. A `definite` recipe must include
+`crack`; a recipe without `crack` is `possible`. After the complete image
+geometry, valid-surface clipping, and occlusion, the visible
+`damage_microcrack.png` must retain at least one 8-connected, maskable component.
+At the 1024-pixel reference scale that component needs at least 24 pixels (never
+fewer than 8 after scale adjustment) and a bounding-box diagonal spanning at
+least 2.5% of the image diagonal. A definite-intent sample that no longer meets
+the gate is retained for `review`, never silently relabeled as a clean positive.
+
 The original freeze-exposed surface is not automatically annotated as clean.
 Consequently, `injected_damage_semantic_bits.png` is exact ground truth only for
 pixels injected by this generator, and `damage_supervision_valid.png` prevents
 unknown source pixels from becoming false negatives. A non-freezing control is
 an explicit class-0 source reference in the default protocol; freeze exposure
-alone is not promoted to confirmed image damage. Injected visible damage always
-sets `damage_classification_target: 1`. Without injection, a known negative
-source sets target 0 and an unverified source sets target `null`. This target is
-separate from `exposure_target`, which remains controlled-condition provenance.
+alone is not promoted to confirmed image damage. Visible injected damage without
+a qualifying connected microcrack is possible evidence, not an automatic
+positive target. The evidence and target mapping is:
+
+- `definite`: at least one qualifying connected microcrack component;
+  `damage_classification_target: 1`;
+- `possible`: one or more visible non-crack factor masks but no qualifying
+  connected microcrack; target `null`;
+- `none`: no visible factor mask on a verified class-0 source; target `0`;
+- `unknown`: no visible factor mask and no verified negative source claim;
+  target `null`.
+
+There is one intentional precedence rule: if a `definite`-intent recipe loses
+its qualifying crack after transformation or occlusion, its result is
+`unknown`/`review` even when a companion non-crack factor remains visible. It is
+never silently downgraded to an ordinary `possible` sample.
+
+This target is separate from `exposure_target`, which remains
+controlled-condition provenance. The gate is an operational maskability rule
+for this dataset, not a claim that a surface image alone proves physical cause.
 
 Every eligible `X` source receives the same label-independent scenario banks.
 Camera, damage, and hard-negative sampling never read temperature or the
@@ -256,7 +282,9 @@ JSONL is canonical; CSV is a review copy. Brightness and temperature are retaine
 as provenance/experimental metadata and never control randomization intensity.
 `exposure_target` is only the controlled exposure-condition target, not an
 independently confirmed image-damage label. Training code should use
-`damage_classification_target` and exclude its `null` records.
+`damage_classification_target` and exclude its `null` records. In particular,
+non-crack factors alone remain `possible` evidence and do not become positive
+classification labels.
 
 Damage bits are fixed in this order: paste film break/discontinuity, layer
 spalling/delamination, granulation, microcrack, and irregular surface loss.

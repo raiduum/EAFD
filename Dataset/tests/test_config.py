@@ -48,11 +48,16 @@ class ConfigTests(unittest.TestCase):
             {
                 "id": "engineering_combo",
                 "types": ["crack", "surface_loss"],
+                "evidence_level": "definite",
                 "review_status": "engineering_prior",
                 "enabled": True,
             }
         )
         validate_config(candidate)
+        candidate["damage"]["recipes"][-1]["evidence_level"] = "possible"
+        with self.assertRaises(ConfigurationError):
+            validate_config(candidate)
+        candidate["damage"]["recipes"][-1]["evidence_level"] = "definite"
         candidate["damage"]["recipes"][-1]["review_status"] = "unreviewed"
         with self.assertRaises(ConfigurationError):
             validate_config(candidate)

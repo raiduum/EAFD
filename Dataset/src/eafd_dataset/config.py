@@ -274,6 +274,22 @@ def validate_config(config: dict[str, Any]) -> None:
     for name, value in role_weights.items():
         probability(value, f"damage.role_weights.{name}")
 
+    evidence_policy = damage.get("evidence_policy", {})
+    expected_evidence_policy = {
+        "policy_id": "connected_microcrack_gate_v1",
+        "connectivity": 8,
+        "min_component_pixels_at_1024": 24,
+        "min_component_pixels_floor": 8,
+        "min_component_span_fraction_diagonal": 0.025,
+        "min_components": 1,
+        "failed_definite_action": "review",
+    }
+    if evidence_policy != expected_evidence_policy:
+        raise ConfigurationError(
+            "damage.evidence_policy must use the connected_microcrack_gate_v1 "
+            "maskability contract"
+        )
+
     type_config = damage.get("types", {})
     if set(type_config) != set(DAMAGE_TYPES):
         raise ConfigurationError(
@@ -292,6 +308,12 @@ def validate_config(config: dict[str, Any]) -> None:
             raise ConfigurationError(f"damage recipe {recipe_id} contains an unknown type")
         if len(types) != len(set(types)):
             raise ConfigurationError(f"damage recipe {recipe_id} repeats a type")
+        expected_evidence_level = "definite" if "crack" in types else "possible"
+        if recipe.get("evidence_level") != expected_evidence_level:
+            raise ConfigurationError(
+                f"damage recipe {recipe_id} must declare evidence_level "
+                f"{expected_evidence_level} for its configured types"
+            )
         if recipe.get("enabled"):
             if recipe.get("review_status") not in {"engineering_prior", "expert_approved"}:
                 raise ConfigurationError(

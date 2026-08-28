@@ -1,0 +1,235 @@
+from __future__ import annotations
+
+import copy
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from .constants import FACTORS
+from .errors import ConfigurationError
+
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "version": 1,
+    "seed": 20260825,
+    "index": {
+        "strict_complete": True,
+        "require_rgb_masks": True,
+        "strict_binary": True,
+        "black_max": 32,
+        "white_min": 223,
+        "max_ambiguous_fraction": 0.0,
+        "overall_union_missing_tolerance": 0.01,
+    },
+    "assets": {
+        "normalized_size": 256,
+        "context_margin_fraction": 0.025,
+        "context_margin_min_pixels": 12,
+        "feather_pixels": 2.0,
+        "grouping_gap_pixels": {
+            "paste_film_continuity_loss": 8,
+            "plate_layer_delamination": 6,
+            "granulation_powdering": 8,
+            "connected_microcracks": 1,
+            "irregular_surface_loss": 6,
+        },
+        "minimum_pixels": {
+            "paste_film_continuity_loss": 32,
+            "plate_layer_delamination": 24,
+            "granulation_powdering": 32,
+            "connected_microcracks": 8,
+            "irregular_surface_loss": 24,
+        },
+        "maximum_assets_per_factor_per_source": 32,
+        "overlap_semantic_fraction": 0.10,
+    },
+    "harmonization": {
+        "mode": "relative_log_luminance_chroma_v1",
+        "epsilon": 0.0001,
+        "shadow_chroma_floor": 0.03,
+        "luminance_log_ratio_clip": [-2.0, 0.7],
+        "chroma_log_ratio_clip": [-0.7, 0.7],
+        "chroma_strength": 1.0,
+    },
+    "synthesis": {
+        "device": "cuda",
+        "require_cuda": True,
+        "batch_size": 8,
+        "output_height": 1024,
+        "output_width": 1024,
+        "samples_per_background": 100,
+        "max_injected_assets": 4,
+        "avoid_self_donor": True,
+        "recipe_probabilities": {
+            "definite": 0.55,
+            "possible": 0.40,
+            "observation_only": 0.05,
+        },
+        "definite_crack_count": [1, 2],
+        "definite_companion_count": [1, 2],
+        "possible_factor_count": [1, 3],
+        "placement_scale_fraction": [0.16, 0.46],
+        "rotation_degrees": [-35.0, 35.0],
+        "residual_strength": [0.75, 1.25],
+        "center_fraction": [0.18, 0.82],
+        "asset_cache_items": 512,
+        "roi_buckets": [128, 192, 256, 384, 512],
+        "occlusion_alpha_threshold": 0.90,
+        "max_recipe_retries": 8,
+        "writer_workers": 4,
+        "output_image_format": "png",
+        "output_mask_polarity": "black_foreground",
+    },
+    "observation": {
+        "brightness": [0.88, 1.12],
+        "contrast": [0.90, 1.10],
+        "gamma": [0.90, 1.10],
+        "white_balance": [0.96, 1.04],
+        "gaussian_noise_std": [0.0, 0.018],
+        "blur_probability": 0.20,
+    },
+    "evidence": {
+        "policy_id": "connected_microcrack_gate_v1",
+        "connectivity": 8,
+        "min_component_pixels_at_1024": 24,
+        "min_component_pixels_floor": 8,
+        "min_component_span_fraction_diagonal": 0.025,
+        "min_components": 1,
+    },
+}
+
+
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    result = copy.deepcopy(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(result.get(key), dict):
+            result[key] = _deep_merge(result[key], value)
+        else:
+            result[key] = copy.deepcopy(value)
+    return result
+
+
+def load_config(path: str | Path | None = None) -> dict[str, Any]:
+    config = copy.deepcopy(DEFAULT_CONFIG)
+    if path is not None:
+        with Path(path).open("r", encoding="utf-8") as handle:
+            override = yaml.safe_load(handle) or {}
+        if not isinstance(override, dict):
+            raise ConfigurationError("configuration root must be a mapping")
+        config = _deep_merge(config, override)
+    validate_config(config)
+    return config
+
+
+def _range(config: dict[str, Any], path: str) -> tuple[float, float]:
+    value: Any = config
+    for part in path.split("."):
+        value = value[part]
+    if not isinstance(value, list) or len(value) != 2:
+        raise ConfigurationError(f"{path} must contain exactly two values")
+    low, high = float(value[0]), float(value[1])
+    if low > high:
+        raise ConfigurationError(f"{path} lower bound exceeds upper bound")
+    return low, high
+
+
+def validate_config(config: dict[str, Any]) -> None:
+    if int(config.get("version", -1)) != 1:
+        raise ConfigurationError("only configuration version 1 is supported")
+
+    index = config["index"]
+    black_max = int(index["black_max"])
+    white_min = int(index["white_min"])
+    if not 0 <= black_max < white_min <= 255:
+        raise ConfigurationError("index black_max/white_min thresholds are invalid")
+    ambiguous = float(index["max_ambiguous_fraction"])
+    if not 0.0 <= ambiguous <= 1.0:
+        raise ConfigurationError("max_ambiguous_fraction must be in [0, 1]")
+    if bool(index["strict_binary"]) and ambiguous != 0.0:
+        raise ConfigurationError(
+            "strict_binary requires max_ambiguous_fraction=0; use repair mode explicitly"
+        )
+
+    assets = config["assets"]
+    if int(assets["normalized_size"]) < 32:
+        raise ConfigurationError("assets.normalized_size must be at least 32")
+    for key in ("grouping_gap_pixels", "minimum_pixels"):
+        if set(assets[key]) != set(FACTORS):
+            raise ConfigurationError(f"assets.{key} must define all five factors")
+        if any(int(value) < 0 for value in assets[key].values()):
+            raise ConfigurationError(f"assets.{key} values cannot be negative")
+
+    harmonization = config["harmonization"]
+    if harmonization["mode"] != "relative_log_luminance_chroma_v1":
+        raise ConfigurationError("unsupported color harmonization mode")
+    epsilon = float(harmonization["epsilon"])
+    if not 0.0 < epsilon <= 0.01:
+        raise ConfigurationError("harmonization.epsilon must be in (0, 0.01]")
+    shadow_floor = float(harmonization["shadow_chroma_floor"])
+    if not 0.0 < shadow_floor <= 1.0:
+        raise ConfigurationError(
+            "harmonization.shadow_chroma_floor must be in (0, 1]"
+        )
+    chroma_strength = float(harmonization["chroma_strength"])
+    if not 0.0 <= chroma_strength <= 2.0:
+        raise ConfigurationError(
+            "harmonization.chroma_strength must be in [0, 2]"
+        )
+    luminance_clip = _range(config, "harmonization.luminance_log_ratio_clip")
+    chroma_clip = _range(config, "harmonization.chroma_log_ratio_clip")
+    if not luminance_clip[0] <= 0.0 <= luminance_clip[1]:
+        raise ConfigurationError(
+            "harmonization luminance clip must contain the identity value 0"
+        )
+    if not chroma_clip[0] <= 0.0 <= chroma_clip[1]:
+        raise ConfigurationError(
+            "harmonization chroma clip must contain the identity value 0"
+        )
+
+    synthesis = config["synthesis"]
+    for key in (
+        "batch_size",
+        "output_height",
+        "output_width",
+        "samples_per_background",
+        "max_injected_assets",
+    ):
+        if int(synthesis[key]) < 1:
+            raise ConfigurationError(f"synthesis.{key} must be positive")
+    buckets = [int(value) for value in synthesis["roi_buckets"]]
+    if not buckets or buckets != sorted(set(buckets)) or buckets[0] < 16:
+        raise ConfigurationError("synthesis.roi_buckets must be sorted unique sizes")
+    threshold = float(synthesis["occlusion_alpha_threshold"])
+    if not 0.0 <= threshold <= 1.0:
+        raise ConfigurationError("occlusion_alpha_threshold must be in [0, 1]")
+    probabilities = synthesis["recipe_probabilities"]
+    if set(probabilities) != {"definite", "possible", "observation_only"}:
+        raise ConfigurationError("recipe_probabilities keys are invalid")
+    if any(float(value) < 0 for value in probabilities.values()):
+        raise ConfigurationError("recipe probabilities cannot be negative")
+    if abs(sum(float(value) for value in probabilities.values()) - 1.0) > 1e-6:
+        raise ConfigurationError("recipe probabilities must sum to 1")
+    if synthesis["output_mask_polarity"] not in {
+        "black_foreground",
+        "white_foreground",
+    }:
+        raise ConfigurationError("unsupported output mask polarity")
+    for path in (
+        "synthesis.placement_scale_fraction",
+        "synthesis.rotation_degrees",
+        "synthesis.residual_strength",
+        "synthesis.center_fraction",
+        "observation.brightness",
+        "observation.contrast",
+        "observation.gamma",
+        "observation.white_balance",
+        "observation.gaussian_noise_std",
+    ):
+        _range(config, path)
+
+    evidence = config["evidence"]
+    if evidence.get("policy_id") != "connected_microcrack_gate_v1":
+        raise ConfigurationError("unsupported connected-microcrack evidence policy")
+    if int(evidence["connectivity"]) != 8:
+        raise ConfigurationError("connected microcracks require 8-connectivity")

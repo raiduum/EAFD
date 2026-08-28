@@ -73,6 +73,64 @@ class MorphologyTests(unittest.TestCase):
                         first.damage_instances[0]["realized_metrics"],
                     )
 
+    def test_definite_recipe_requires_a_maskable_connected_microcrack(self):
+        scenario = self._scenario_for_damage("crack")
+        self.assertEqual(
+            scenario["requested_early_freeze_evidence_level"], "definite"
+        )
+        result = apply_morphology(
+            self.image, self.surface, "source_crack_gate", scenario, self.config
+        )
+        rules = [
+            rule
+            for rule in result.constraint_trace
+            if rule["rule_id"]
+            == "definite_early_freeze_requires_connected_microcrack"
+        ]
+        self.assertTrue(rules)
+        self.assertTrue(rules[-1]["required"])
+        self.assertTrue(rules[-1]["connected_microcrack_evidence"]["passed"])
+        self.assertTrue(rules[-1]["passed"])
+
+    def test_failed_definite_microcrack_gate_retries_then_marks_review(self):
+        config = copy.deepcopy(self.config)
+        config["constraints"]["max_attempts"] = 2
+        config["damage"]["evidence_policy"][
+            "min_component_pixels_floor"
+        ] = 1_000_000
+        scenario = self._scenario_for_damage("crack")
+        result = apply_morphology(
+            self.image, self.surface, "source_impossible_crack_gate", scenario, config
+        )
+        self.assertEqual(result.constraint_status, "review")
+        self.assertEqual(result.generation_attempt_count, 2)
+        rules = [
+            rule
+            for rule in result.constraint_trace
+            if rule["rule_id"]
+            == "definite_early_freeze_requires_connected_microcrack"
+        ]
+        self.assertEqual(len(rules), 2)
+        self.assertTrue(all(rule["required"] for rule in rules))
+        self.assertTrue(all(not rule["passed"] for rule in rules))
+
+    def test_possible_recipe_does_not_require_microcrack_gate(self):
+        scenario = self._scenario_for_damage("granulation")
+        self.assertEqual(
+            scenario["requested_early_freeze_evidence_level"], "possible"
+        )
+        result = apply_morphology(
+            self.image, self.surface, "source_possible_gate", scenario, self.config
+        )
+        rule = next(
+            rule
+            for rule in result.constraint_trace
+            if rule["rule_id"]
+            == "definite_early_freeze_requires_connected_microcrack"
+        )
+        self.assertFalse(rule["required"])
+        self.assertTrue(rule["passed"])
+
     def test_explicit_hard_negatives_never_create_target_damage(self):
         observed = set()
         for index in range(40):

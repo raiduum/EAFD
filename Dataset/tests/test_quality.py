@@ -11,6 +11,32 @@ from eafd_dataset.quality import evaluate_quality
 
 
 class QualityTests(unittest.TestCase):
+    def test_definite_intent_without_final_connected_crack_is_reviewed(self):
+        config = load_config(Path(__file__).parents[1] / "configs" / "default.yaml")
+        image = Image.new("RGB", (128, 128), (110, 115, 120))
+        crack = np.zeros((128, 128), dtype=np.uint8)
+        crack[64, 64] = 1
+
+        metrics, status, reasons, _ = evaluate_quality(
+            image,
+            image,
+            1.0,
+            config,
+            pre_encode_reference=image,
+            base_geometry_reference=image,
+            hard_negative_reference=image,
+            damage_masks={"crack": crack},
+            hard_negative_masks={},
+            valid_surface_mask=np.ones((128, 128), dtype=np.uint8),
+            occlusion_mask=np.zeros((128, 128), dtype=np.uint8),
+            sample_role="injected_damage",
+            requested_early_freeze_evidence_level="definite",
+        )
+
+        self.assertFalse(metrics["final_connected_microcrack_evidence_passed"])
+        self.assertEqual(status, "review")
+        self.assertIn("required_connected_microcrack_component_missing", reasons)
+
     def test_nonempty_procedural_hard_negative_requires_a_render_effect(self):
         config = load_config(Path(__file__).parents[1] / "configs" / "default.yaml")
         yy, xx = np.mgrid[0:128, 0:128]
