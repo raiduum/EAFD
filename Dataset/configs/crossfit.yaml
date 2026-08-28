@@ -1,8 +1,0 @@
-run:
-  protocol: crossfit
-
-identity:
-  folds: 5
-
-synthesis:
-  variants_per_source: 100
