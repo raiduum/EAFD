@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 import os
 from pathlib import Path
 from typing import Any
@@ -9,32 +8,17 @@ import numpy as np
 from PIL import Image, ImageOps
 from scipy import ndimage
 
-from .constants import CONFIDENCE_WEIGHTS, FACTORS
+from .color import (
+    extract_relative_log_appearance,
+    linear_to_srgb,
+    srgb_to_linear,
+)
+from .constants import CONFIDENCE_WEIGHTS, FACTORS, OVERALL_MASK
 from .errors import InputContractError
 from .mask_io import decode_binary_mask
 from .records import AssetRecord, RawSampleRecord
-from .regions import MaskRegion, grouped_regions
+from .regions import grouped_regions
 from .utils import read_json, stable_digest, write_json_atomic
-
-
-def srgb_to_linear(rgb: np.ndarray) -> np.ndarray:
-    value = np.asarray(rgb, dtype=np.float32)
-    value = value / 255.0 if value.max(initial=0.0) > 1.0 else value
-    return np.where(
-        value <= 0.04045,
-        value / 12.92,
-        ((value + 0.055) / 1.055) ** 2.4,
-    ).astype(np.float32)
-
-
-def linear_to_srgb(linear: np.ndarray) -> np.ndarray:
-    value = np.clip(np.asarray(linear, dtype=np.float32), 0.0, 1.0)
-    srgb = np.where(
-        value <= 0.0031308,
-        value * 12.92,
-        1.055 * np.power(value, 1.0 / 2.4) - 0.055,
-    )
-    return np.clip(np.rint(srgb * 255.0), 0, 255).astype(np.uint8)
 
 
 def load_source_rgb(path: str | Path) -> np.ndarray:
@@ -111,7 +95,8 @@ def _resize_binary_conservative(mask: np.ndarray, size: tuple[int, int]) -> np.n
 def _letterbox_asset(
     donor_rgb: np.ndarray,
     healthy_rgb: np.ndarray,
-    residual: np.ndarray,
+    log_luminance_ratio: np.ndarray,
+    log_chroma_ratio: np.ndarray,
     semantic_masks: np.ndarray,
     alpha: np.ndarray,
     *,
@@ -129,7 +114,10 @@ def _letterbox_asset(
 
     donor_canvas = np.zeros((normalized_size, normalized_size, 3), dtype=np.uint8)
     healthy_canvas = np.zeros_like(donor_canvas)
-    residual_canvas = np.zeros((normalized_size, normalized_size, 3), dtype=np.float16)
+    luminance_canvas = np.zeros((normalized_size, normalized_size), dtype=np.float16)
+    chroma_canvas = np.zeros(
+        (normalized_size, normalized_size, 3), dtype=np.float16
+    )
     semantic_canvas = np.zeros(
         (len(FACTORS), normalized_size, normalized_size), dtype=np.uint8
     )
@@ -146,9 +134,12 @@ def _letterbox_asset(
         ),
         dtype=np.uint8,
     )
-    residual_canvas[y0:y1, x0:x1] = _resize_float(residual, size).astype(
-        np.float16
-    )
+    luminance_canvas[y0:y1, x0:x1] = _resize_float(
+        log_luminance_ratio, size
+    ).astype(np.float16)
+    chroma_canvas[y0:y1, x0:x1] = _resize_float(
+        log_chroma_ratio, size
+    ).astype(np.float16)
     alpha_canvas[y0:y1, x0:x1] = _resize_float(alpha, size).astype(np.float16)
     for index in range(len(FACTORS)):
         semantic_canvas[index, y0:y1, x0:x1] = _resize_binary_conservative(
@@ -158,7 +149,8 @@ def _letterbox_asset(
     return {
         "donor_rgb": donor_canvas,
         "healthy_rgb": healthy_canvas,
-        "residual_linear": residual_canvas,
+        "relative_log_luminance": luminance_canvas,
+        "relative_log_chroma": chroma_canvas,
         "semantic_masks": semantic_canvas,
         "soft_alpha": alpha_canvas,
         "content_box_xyxy": np.asarray([x0, y0, x1, y1], dtype=np.int32),
@@ -220,12 +212,23 @@ def build_asset_bank(
     raw_root = Path(manifest["raw_root"])
     destination = Path(output_root).resolve()
     destination.mkdir(parents=True, exist_ok=True)
-    arrays_root = destination / "assets"
     index_config = config["index"]
     asset_config = config["assets"]
+    harmonization_config = config["harmonization"]
     normalized_size = int(asset_config["normalized_size"])
     overlap_threshold = float(asset_config["overlap_semantic_fraction"])
-    config_fingerprint = stable_digest(asset_config)
+    config_fingerprint = stable_digest(
+        {
+            "assets": asset_config,
+            "appearance_encoding": {
+                "mode": harmonization_config["mode"],
+                "epsilon": harmonization_config["epsilon"],
+                "shadow_chroma_floor": harmonization_config[
+                    "shadow_chroma_floor"
+                ],
+            },
+        }
+    )
     records: list[AssetRecord] = []
     dedupe: set[str] = set()
 
@@ -241,6 +244,11 @@ def build_asset_bank(
                 expected_size=(width, height),
                 config=index_config,
             ).binary
+        overall_mask = decode_binary_mask(
+            raw_root / sample.masks[OVERALL_MASK].path,
+            expected_size=(width, height),
+            config=index_config,
+        ).binary
 
         for primary_factor in FACTORS:
             binary = masks[primary_factor]
@@ -282,8 +290,26 @@ def build_asset_bank(
                 x0, y0, x1, y1 = crop_bbox
                 donor_rgb = image[y0:y1, x0:x1]
                 donor_linear = srgb_to_linear(donor_rgb)
-                healthy_linear = _healthy_estimate(donor_linear, support)
-                residual = (donor_linear - healthy_linear) * support[:, :, None]
+                all_factor_damage = np.logical_or.reduce(
+                    [masks[factor][y0:y1, x0:x1] for factor in FACTORS]
+                )
+                context_exclusion = all_factor_damage | overall_mask[y0:y1, x0:x1]
+                if context_exclusion.all():
+                    continue
+                healthy_linear = _healthy_estimate(
+                    donor_linear, context_exclusion
+                )
+                log_luminance_ratio, log_chroma_ratio = (
+                    extract_relative_log_appearance(
+                        donor_linear,
+                        healthy_linear,
+                        support,
+                        epsilon=float(harmonization_config["epsilon"]),
+                        shadow_chroma_floor=float(
+                            harmonization_config["shadow_chroma_floor"]
+                        ),
+                    )
+                )
                 if primary_factor == "connected_microcracks":
                     alpha = support.astype(np.float32)
                 else:
@@ -297,7 +323,8 @@ def build_asset_bank(
                 arrays = _letterbox_asset(
                     donor_rgb,
                     linear_to_srgb(healthy_linear),
-                    residual,
+                    log_luminance_ratio,
+                    log_chroma_ratio,
                     semantic_masks,
                     alpha,
                     normalized_size=normalized_size,
@@ -354,11 +381,18 @@ def build_asset_bank(
 
     records.sort(key=lambda record: record.asset_id)
     asset_manifest = {
-        "schema_version": "eafd.factor_asset_bank.v1",
+        "schema_version": "eafd.factor_asset_bank.v2",
         "raw_dataset_fingerprint": manifest["dataset_fingerprint"],
         "asset_config_fingerprint": config_fingerprint,
         "factor_order": list(FACTORS),
         "normalized_size": normalized_size,
+        "appearance_encoding": {
+            "mode": harmonization_config["mode"],
+            "epsilon": float(harmonization_config["epsilon"]),
+            "shadow_chroma_floor": float(
+                harmonization_config["shadow_chroma_floor"]
+            ),
+        },
         "assets": [record.to_dict() for record in records],
         "summary": {
             "asset_count": len(records),
@@ -376,4 +410,3 @@ def build_asset_bank(
     }
     write_json_atomic(destination / "asset_manifest.json", asset_manifest)
     return asset_manifest
-

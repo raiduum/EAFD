@@ -30,6 +30,14 @@ assets:
   maximum_assets_per_factor_per_source: 32
   overlap_semantic_fraction: 0.10
 
+harmonization:
+  mode: relative_log_luminance_chroma_v1
+  epsilon: 0.0001
+  shadow_chroma_floor: 0.03
+  luminance_log_ratio_clip: [-2.0, 0.7]
+  chroma_log_ratio_clip: [-0.7, 0.7]
+  chroma_strength: 1.0
+
 synthesis:
   device: cuda
   require_cuda: true

@@ -8,7 +8,7 @@ from typing import Any, Iterable
 
 import numpy as np
 
-from .errors import BackendUnavailableError
+from .errors import BackendUnavailableError, InputContractError
 from .recipe import SampleRecipe, derive_seed
 from .records import AssetRecord
 
@@ -65,23 +65,46 @@ class AssetTensorStore:
         self.root = Path(asset_root)
         self.assets = {asset.asset_id: asset for asset in assets}
         self.cache_items = max(1, int(cache_items))
-        self.cache: OrderedDict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = (
-            OrderedDict()
-        )
+        self.cache: OrderedDict[
+            str,
+            tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+        ] = OrderedDict()
 
-    def _load(self, asset_id: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def _load(
+        self, asset_id: str
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         record = self.assets[asset_id]
         with np.load(self.root / record.path, allow_pickle=False) as payload:
-            residual = np.asarray(payload["residual_linear"], dtype=np.float32)
+            required = {
+                "relative_log_luminance",
+                "relative_log_chroma",
+                "soft_alpha",
+                "semantic_masks",
+            }
+            missing = required.difference(payload.files)
+            if missing:
+                raise InputContractError(
+                    "factor asset bank predates relative color harmonization; "
+                    "rebuild it with build-assets (missing: "
+                    + ", ".join(sorted(missing))
+                    + ")"
+                )
+            luminance = np.asarray(
+                payload["relative_log_luminance"], dtype=np.float32
+            )
+            chroma = np.asarray(payload["relative_log_chroma"], dtype=np.float32)
             alpha = np.asarray(payload["soft_alpha"], dtype=np.float32)
             semantic = np.asarray(payload["semantic_masks"], dtype=np.uint8)
         return (
-            np.ascontiguousarray(residual.transpose(2, 0, 1)),
+            np.ascontiguousarray(luminance[None]),
+            np.ascontiguousarray(chroma.transpose(2, 0, 1)),
             np.ascontiguousarray(alpha[None]),
             np.ascontiguousarray(semantic),
         )
 
-    def get(self, asset_id: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def get(
+        self, asset_id: str
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         if asset_id in self.cache:
             value = self.cache.pop(asset_id)
             self.cache[asset_id] = value
@@ -92,18 +115,21 @@ class AssetTensorStore:
             self.cache.popitem(last=False)
         return value
 
-    def batch(self, asset_ids: list[str], device: Any) -> tuple[Any, Any, Any]:
+    def batch(self, asset_ids: list[str], device: Any) -> tuple[Any, Any, Any, Any]:
         torch = _torch()
         values = [self.get(asset_id) for asset_id in asset_ids]
-        residual = torch.from_numpy(np.stack([value[0] for value in values]))
-        alpha = torch.from_numpy(np.stack([value[1] for value in values]))
-        semantic = torch.from_numpy(np.stack([value[2] for value in values]))
+        luminance = torch.from_numpy(np.stack([value[0] for value in values]))
+        chroma = torch.from_numpy(np.stack([value[1] for value in values]))
+        alpha = torch.from_numpy(np.stack([value[2] for value in values]))
+        semantic = torch.from_numpy(np.stack([value[3] for value in values]))
         if device.type == "cuda":
-            residual = residual.pin_memory()
+            luminance = luminance.pin_memory()
+            chroma = chroma.pin_memory()
             alpha = alpha.pin_memory()
             semantic = semantic.pin_memory()
         return (
-            residual.to(device=device, non_blocking=True),
+            luminance.to(device=device, non_blocking=True),
+            chroma.to(device=device, non_blocking=True),
             alpha.to(device=device, non_blocking=True),
             semantic.to(device=device, non_blocking=True),
         )
@@ -157,12 +183,20 @@ class BatchCompositor:
         asset_ids: list[str],
         angles_degrees: list[float],
         roi_size: int,
-    ) -> tuple[Any, Any, Any]:
+    ) -> tuple[Any, Any, Any, Any]:
         torch = self.torch
         F = self.functional
-        residual, alpha, semantic = self.asset_store.batch(asset_ids, self.device)
-        residual = F.interpolate(
-            residual, size=(roi_size, roi_size), mode="bilinear", align_corners=False
+        luminance, chroma, alpha, semantic = self.asset_store.batch(
+            asset_ids, self.device
+        )
+        luminance = F.interpolate(
+            luminance,
+            size=(roi_size, roi_size),
+            mode="bilinear",
+            align_corners=False,
+        )
+        chroma = F.interpolate(
+            chroma, size=(roi_size, roi_size), mode="bilinear", align_corners=False
         )
         alpha = F.interpolate(
             alpha, size=(roi_size, roi_size), mode="bilinear", align_corners=False
@@ -188,7 +222,14 @@ class BatchCompositor:
         )
         return (
             F.grid_sample(
-                residual,
+                luminance,
+                grid,
+                mode="bilinear",
+                padding_mode="zeros",
+                align_corners=False,
+            ),
+            F.grid_sample(
+                chroma,
                 grid,
                 mode="bilinear",
                 padding_mode="zeros",
@@ -210,6 +251,69 @@ class BatchCompositor:
             )
             > 0.5,
         )
+
+    def _apply_relative_appearance(
+        self,
+        target_linear: Any,
+        log_luminance_ratio: Any,
+        log_chroma_ratio: Any,
+        effect_strength: Any,
+    ) -> Any:
+        """Anchor donor damage changes to the target's own luminance and color."""
+
+        torch = self.torch
+        policy = self.config["harmonization"]
+        epsilon = float(policy["epsilon"])
+        luminance_low, luminance_high = map(
+            float, policy["luminance_log_ratio_clip"]
+        )
+        chroma_low, chroma_high = map(
+            float, policy["chroma_log_ratio_clip"]
+        )
+        chroma_strength = float(policy["chroma_strength"])
+        weights = target_linear.new_tensor([0.2126, 0.7152, 0.0722])[
+            :, None, None
+        ]
+        target_luminance = (target_linear * weights).sum(
+            dim=0, keepdim=True
+        )
+        target_log_chroma = torch.log(
+            (target_linear + epsilon) / (target_luminance + epsilon)
+        )
+        luminance_effect = log_luminance_ratio.clamp(
+            luminance_low, luminance_high
+        ) * effect_strength
+        chroma_effect = log_chroma_ratio.clamp(
+            chroma_low, chroma_high
+        ) * (effect_strength * chroma_strength)
+        output_luminance = (
+            target_luminance * torch.exp(luminance_effect)
+        ).clamp(0.0, 1.0)
+        normalized_chroma = torch.exp(target_log_chroma + chroma_effect)
+        chroma_luminance = (normalized_chroma * weights).sum(
+            dim=0, keepdim=True
+        ).clamp_min(epsilon)
+        normalized_chroma = normalized_chroma / chroma_luminance
+
+        # Preserve luminance while reducing only excess chroma into RGB gamut.
+        chroma_delta = normalized_chroma - 1.0
+        available = (1.0 - output_luminance) / output_luminance.clamp_min(
+            epsilon
+        )
+        limits = torch.where(
+            chroma_delta > 0.0,
+            available / chroma_delta.clamp_min(epsilon),
+            torch.ones_like(chroma_delta),
+        )
+        gamut_scale = limits.amin(dim=0, keepdim=True).clamp(0.0, 1.0)
+        candidate = output_luminance * (
+            1.0 + gamut_scale * chroma_delta
+        )
+        active = (effect_strength > 0.0) & (
+            (log_luminance_ratio.abs() > 0.0)
+            | (log_chroma_ratio.abs().amax(dim=0, keepdim=True) > 0.0)
+        )
+        return torch.where(active, candidate.clamp(0.0, 1.0), target_linear)
 
     def _apply_observation(self, rgb_linear: Any, recipes: tuple[SampleRecipe, ...]) -> Any:
         torch = self.torch
@@ -286,7 +390,8 @@ class BatchCompositor:
                 device=self.device, dtype=torch.float32
             )
             rgb = rgb.permute(0, 3, 1, 2).contiguous() / 255.0
-            rgb_linear = _srgb_to_linear_torch(rgb)
+            background_linear = _srgb_to_linear_torch(rgb)
+            rgb_linear = background_linear.clone()
             raw_factor = torch.from_numpy(backgrounds["factor_masks"]).to(
                 device=self.device, dtype=torch.bool
             )
@@ -317,7 +422,7 @@ class BatchCompositor:
                         placement = recipe.placements[slot]
                         grouped[int(placement.roi_size)].append((batch_index, placement))
                 for roi_size, entries in grouped.items():
-                    residual, alpha, semantic = self._rotate_bucket(
+                    luminance, chroma, alpha, semantic = self._rotate_bucket(
                         [entry[1].asset_id for entry in entries],
                         [entry[1].rotation_degrees for entry in entries],
                         roi_size,
@@ -353,35 +458,58 @@ class BatchCompositor:
                         opaque = (
                             local_alpha[0] >= threshold
                         ) & local_semantic.any(dim=0)
-                        raw_factor[
-                            batch_index, :, target_y0:target_y1, target_x0:target_x1
-                        ] &= ~opaque[None]
-                        injected[
-                            batch_index, :, target_y0:target_y1, target_x0:target_x1
-                        ] &= ~opaque[None]
-                        raw_total[
-                            batch_index, target_y0:target_y1, target_x0:target_x1
-                        ] &= ~opaque
+                        existing_raw = raw_factor[
+                            batch_index,
+                            :,
+                            target_y0:target_y1,
+                            target_x0:target_x1,
+                        ].any(dim=0)
+                        existing_injected = injected[
+                            batch_index,
+                            :,
+                            target_y0:target_y1,
+                            target_x0:target_x1,
+                        ].any(dim=0)
+                        existing_damage = (
+                            raw_total[
+                                batch_index,
+                                target_y0:target_y1,
+                                target_x0:target_x1,
+                            ]
+                            | existing_raw
+                            | existing_injected
+                        )
                         occlusion[
                             batch_index, target_y0:target_y1, target_x0:target_x1
-                        ] |= opaque
+                        ] |= opaque & existing_damage
                         current = rgb_linear[
                             batch_index, :, target_y0:target_y1, target_x0:target_x1
                         ]
-                        local_residual = residual[
+                        target_base = background_linear[
+                            batch_index, :, target_y0:target_y1, target_x0:target_x1
+                        ]
+                        local_luminance = luminance[
                             local_index,
                             :,
                             source_y0:source_y1,
                             source_x0:source_x1,
                         ]
+                        local_chroma = chroma[
+                            local_index,
+                            :,
+                            source_y0:source_y1,
+                            source_x0:source_x1,
+                        ]
+                        harmonized = self._apply_relative_appearance(
+                            target_base,
+                            local_luminance,
+                            local_chroma,
+                            local_alpha * float(placement.residual_strength),
+                        )
+                        local_effect = harmonized - target_base
                         rgb_linear[
                             batch_index, :, target_y0:target_y1, target_x0:target_x1
-                        ] = (
-                            current
-                            + local_residual
-                            * local_alpha
-                            * float(placement.residual_strength)
-                        ).clamp(0.0, 1.0)
+                        ] = (current + local_effect).clamp(0.0, 1.0)
                         injected[
                             batch_index, :, target_y0:target_y1, target_x0:target_x1
                         ] |= local_semantic

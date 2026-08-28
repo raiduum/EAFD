@@ -3,5 +3,4 @@
 from .constants import FACTORS, OVERALL_MASK
 
 __all__ = ["FACTORS", "OVERALL_MASK"]
-__version__ = "0.1.0"
-
+__version__ = "0.2.0"

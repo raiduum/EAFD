@@ -44,6 +44,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "maximum_assets_per_factor_per_source": 32,
         "overlap_semantic_fraction": 0.10,
     },
+    "harmonization": {
+        "mode": "relative_log_luminance_chroma_v1",
+        "epsilon": 0.0001,
+        "shadow_chroma_floor": 0.03,
+        "luminance_log_ratio_clip": [-2.0, 0.7],
+        "chroma_log_ratio_clip": [-0.7, 0.7],
+        "chroma_strength": 1.0,
+    },
     "synthesis": {
         "device": "cuda",
         "require_cuda": True,
@@ -151,6 +159,33 @@ def validate_config(config: dict[str, Any]) -> None:
             raise ConfigurationError(f"assets.{key} must define all five factors")
         if any(int(value) < 0 for value in assets[key].values()):
             raise ConfigurationError(f"assets.{key} values cannot be negative")
+
+    harmonization = config["harmonization"]
+    if harmonization["mode"] != "relative_log_luminance_chroma_v1":
+        raise ConfigurationError("unsupported color harmonization mode")
+    epsilon = float(harmonization["epsilon"])
+    if not 0.0 < epsilon <= 0.01:
+        raise ConfigurationError("harmonization.epsilon must be in (0, 0.01]")
+    shadow_floor = float(harmonization["shadow_chroma_floor"])
+    if not 0.0 < shadow_floor <= 1.0:
+        raise ConfigurationError(
+            "harmonization.shadow_chroma_floor must be in (0, 1]"
+        )
+    chroma_strength = float(harmonization["chroma_strength"])
+    if not 0.0 <= chroma_strength <= 2.0:
+        raise ConfigurationError(
+            "harmonization.chroma_strength must be in [0, 2]"
+        )
+    luminance_clip = _range(config, "harmonization.luminance_log_ratio_clip")
+    chroma_clip = _range(config, "harmonization.chroma_log_ratio_clip")
+    if not luminance_clip[0] <= 0.0 <= luminance_clip[1]:
+        raise ConfigurationError(
+            "harmonization luminance clip must contain the identity value 0"
+        )
+    if not chroma_clip[0] <= 0.0 <= chroma_clip[1]:
+        raise ConfigurationError(
+            "harmonization chroma clip must contain the identity value 0"
+        )
 
     synthesis = config["synthesis"]
     for key in (

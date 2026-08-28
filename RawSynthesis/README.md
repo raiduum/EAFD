@@ -43,9 +43,9 @@ images. Existing Raw masks are carried through and combined with injected masks.
 
 1. `index`: deterministically pair files and validate binary masks.
 2. `build-assets`: cluster the original black pixels, estimate healthy local
-   context, and store linear-RGB damage residuals, hard semantic planes, and a
-   blend alpha. Overlapping factor masks become multi-factor assets so the same
-   donor appearance is not injected repeatedly.
+   context, and store relative log-luminance/log-chroma damage changes, hard
+   semantic planes, and a blend alpha. Overlapping factor masks become
+   multi-factor assets so the same donor appearance is not injected repeatedly.
 3. `generate`: choose every Raw image as a background, sample deterministic
    recipes, and composite fixed-size batches with PyTorch.
 4. `write`: asynchronously write RGB images, five factor masks, the overall
@@ -55,6 +55,30 @@ The GPU compositor transforms only tight ROI buckets. It does not allocate a
 full output-sized sampling grid for every factor asset. RGB is accumulated in
 linear color; semantic masks remain hard binary planes. Raw, injected, and final
 visible masks are kept separate internally.
+
+## Target-relative color harmonization
+
+The compositor never pastes a donor's absolute RGB, brightness, white balance,
+or saturation. For each damage asset it measures only the change from the
+donor's estimated healthy surface:
+
+```text
+relative luminance = log(damaged luminance / healthy luminance)
+relative chroma     = damaged log-chroma - healthy log-chroma
+```
+
+Those relative changes are reconstructed on the recipient background's own
+linear-RGB luminance and chroma. The recipient therefore remains the color and
+illumination reference, while the real damage morphology and its relative
+darkening or discoloration are retained. Chroma is reduced toward neutral only
+when necessary to prevent gamut clipping, and zero-alpha pixels remain exactly
+the recipient background before observation augmentation.
+
+Brightness, contrast, gamma, white-balance, blur, and noise augmentation is
+applied afterward to the completed image as one global camera observation. It
+therefore cannot create a donor/background color seam. Asset banks created by
+the earlier absolute-residual format must be rebuilt; the harmonized format is
+`eafd.factor_asset_bank.v2`.
 
 ## Installation
 
@@ -122,4 +146,3 @@ mask that contains a valid visual component.
 The model-training input is RGB only. Masks are supervision outputs. Filename,
 temperature, confidence, confirmation, donor identity, and recipes must never be
 fed to the inference model.
-

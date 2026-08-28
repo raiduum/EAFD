@@ -41,6 +41,7 @@ class AssetExtractionTests(unittest.TestCase):
             manifest = index_raw_folder(root, config=config)
             bank = build_asset_bank(manifest, output_root=root / "bank", config=config)
 
+            self.assertEqual(bank["schema_version"], "eafd.factor_asset_bank.v2")
             self.assertGreater(bank["summary"]["asset_count"], 0)
             self.assertEqual(
                 {asset["primary_factor"] for asset in bank["assets"]},
@@ -49,6 +50,14 @@ class AssetExtractionTests(unittest.TestCase):
             record = bank["assets"][0]
             with np.load(root / "bank" / record["path"]) as arrays:
                 semantic = arrays["semantic_masks"]
+                self.assertIn("relative_log_luminance", arrays.files)
+                self.assertIn("relative_log_chroma", arrays.files)
+                self.assertEqual(
+                    arrays["relative_log_luminance"].shape, (64, 64)
+                )
+                self.assertEqual(arrays["relative_log_chroma"].shape, (64, 64, 3))
+                self.assertTrue(np.isfinite(arrays["relative_log_luminance"]).all())
+                self.assertTrue(np.isfinite(arrays["relative_log_chroma"]).all())
                 self.assertGreater(int(semantic[0].sum()), 0)
                 self.assertEqual(int(semantic[1:].sum()), 0)
                 self.assertEqual(semantic.shape, (5, 64, 64))
