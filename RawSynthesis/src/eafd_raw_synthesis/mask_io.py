@@ -8,6 +8,8 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from .errors import InputContractError
+from .records import MaskRecord
+from .utils import sha256_file
 
 
 @dataclass(frozen=True)
@@ -78,6 +80,74 @@ def decode_binary_mask(
     )
 
 
+def load_logical_mask(
+    raw_root: str | Path,
+    record: MaskRecord,
+    *,
+    expected_size: tuple[int, int],
+    config: dict[str, Any],
+) -> np.ndarray:
+    """Load an emitted mask or materialize a manifest-proven omission as zero."""
+    if record.is_emitted:
+        if not record.path:
+            raise InputContractError(
+                f"EMITTED_MASK_WITHOUT_PATH: {record.factor}"
+            )
+        mask_path = Path(raw_root) / record.path
+        if not mask_path.is_file():
+            raise InputContractError(f"EMITTED_MASK_MISSING: {record.path}")
+        if not record.sha256 or sha256_file(mask_path) != record.sha256:
+            raise InputContractError(
+                f"MASK_HASH_MISMATCH_AFTER_INDEX: {record.path}"
+            )
+        return decode_binary_mask(
+            mask_path,
+            expected_size=expected_size,
+            config=config,
+        ).binary
+    if record.status != "omitted_below_0.25" or record.score >= 0.25:
+        raise InputContractError(
+            f"UNPROVEN_MASK_OMISSION: {record.factor} score={record.score} "
+            f"status={record.status}"
+        )
+    return np.zeros((expected_size[1], expected_size[0]), dtype=bool)
+
+
+def load_specimen_roi(
+    path: str | Path,
+    *,
+    expected_size: tuple[int, int],
+    expected_sha256: str | None = None,
+) -> np.ndarray:
+    source = Path(path)
+    if not source.is_file():
+        raise InputContractError(f"SPECIMEN_ROI_MISSING: {source}")
+    if expected_sha256 is not None and sha256_file(source) != expected_sha256:
+        raise InputContractError(
+            f"SPECIMEN_ROI_HASH_MISMATCH_AFTER_INDEX: {source}"
+        )
+    try:
+        with Image.open(source) as opened:
+            image = ImageOps.exif_transpose(opened).convert("L")
+            values = np.asarray(image, dtype=np.uint8)
+    except Exception as exc:
+        raise InputContractError(f"SPECIMEN_ROI_DECODE_FAILED: {source}: {exc}") from exc
+    height, width = values.shape
+    if (width, height) != expected_size:
+        raise InputContractError(
+            f"SPECIMEN_ROI_DIMENSION_MISMATCH: {source.name} is {width}x{height}, "
+            f"expected {expected_size[0]}x{expected_size[1]}"
+        )
+    if not np.all((values == 0) | (values == 255)):
+        raise InputContractError(
+            f"NON_BINARY_SPECIMEN_ROI: {source.name} must contain only 0 and 255"
+        )
+    binary = values == 255
+    if not binary.any():
+        raise InputContractError(f"EMPTY_SPECIMEN_ROI: {source.name}")
+    return np.ascontiguousarray(binary, dtype=bool)
+
+
 def save_binary_mask(
     path: str | Path,
     mask: np.ndarray,
@@ -97,4 +167,3 @@ def save_binary_mask(
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     Image.fromarray(rgb, mode="RGB").save(destination, format="PNG")
-

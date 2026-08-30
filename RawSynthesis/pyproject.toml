@@ -4,12 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "eafd-raw-synthesis"
-version = "0.2.0"
+version = "0.3.0"
 description = "Image-only, mask-derived GPU synthesis pipeline for EAFD"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
   "numpy>=1.24",
+  "opencv-python-headless==4.13.0.92",
   "Pillow>=10.0",
   "PyYAML>=6.0",
   "scipy>=1.11",

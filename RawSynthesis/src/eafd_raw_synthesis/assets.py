@@ -13,12 +13,13 @@ from .color import (
     linear_to_srgb,
     srgb_to_linear,
 )
-from .constants import CONFIDENCE_WEIGHTS, FACTORS, OVERALL_MASK
+from .constants import FACTORS, OVERALL_MASK, SPECIMEN_ROI_POLICY
 from .errors import InputContractError
-from .mask_io import decode_binary_mask
+from .mask_io import load_logical_mask
 from .records import AssetRecord, RawSampleRecord
 from .regions import grouped_regions
-from .utils import read_json, stable_digest, write_json_atomic
+from .specimen_roi import load_production_specimen_roi, specimen_roi_sha256
+from .utils import read_json, sha256_file, stable_digest, write_json_atomic
 
 
 def load_source_rgb(path: str | Path) -> np.ndarray:
@@ -207,8 +208,27 @@ def build_asset_bank(
     config: dict[str, Any],
 ) -> dict[str, Any]:
     manifest = read_json(raw_manifest) if isinstance(raw_manifest, (str, Path)) else raw_manifest
-    if manifest.get("schema_version") != "eafd.raw_manifest.v1":
+    if manifest.get("schema_version") != "eafd.raw_manifest.v2":
         raise InputContractError("unsupported raw manifest schema")
+    if manifest.get("factor_order") != list(FACTORS):
+        raise InputContractError("RAW_FACTOR_ORDER_MISMATCH")
+    if (
+        manifest.get("index_config_fingerprint")
+        != stable_digest(config["index"])
+    ):
+        raise InputContractError("RAW_INDEX_POLICY_MISMATCH")
+    if (
+        manifest.get("scoring_policy") != config["scoring"]
+        or manifest.get("scoring_policy_fingerprint")
+        != stable_digest(config["scoring"])
+    ):
+        raise InputContractError("RAW_SCORING_POLICY_MISMATCH")
+    if (
+        manifest.get("specimen_roi_policy") != SPECIMEN_ROI_POLICY
+        or manifest.get("specimen_roi_policy_fingerprint")
+        != stable_digest(SPECIMEN_ROI_POLICY)
+    ):
+        raise InputContractError("RAW_SPECIMEN_ROI_POLICY_MISMATCH")
     raw_root = Path(manifest["raw_root"])
     destination = Path(output_root).resolve()
     destination.mkdir(parents=True, exist_ok=True)
@@ -227,6 +247,8 @@ def build_asset_bank(
                     "shadow_chroma_floor"
                 ],
             },
+            "scoring": config["scoring"],
+            "specimen_roi": SPECIMEN_ROI_POLICY,
         }
     )
     records: list[AssetRecord] = []
@@ -234,21 +256,57 @@ def build_asset_bank(
 
     for sample_data in manifest["samples"]:
         sample = RawSampleRecord.from_dict(sample_data)
-        image = load_source_rgb(raw_root / sample.image_path)
+        image_path = raw_root / sample.image_path
+        if not image_path.is_file():
+            raise InputContractError(f"RAW_FILE_MISSING: {sample.image_path}")
+        if sha256_file(image_path) != sample.image_sha256:
+            raise InputContractError(
+                f"RAW_HASH_MISMATCH_AFTER_INDEX: {sample.image_path}"
+            )
+        image = load_source_rgb(image_path)
         height, width = image.shape[:2]
         masks: dict[str, np.ndarray] = {}
         for factor in FACTORS:
             record = sample.masks[factor]
-            masks[factor] = decode_binary_mask(
-                raw_root / record.path,
+            masks[factor] = load_logical_mask(
+                raw_root,
+                record,
                 expected_size=(width, height),
                 config=index_config,
-            ).binary
-        overall_mask = decode_binary_mask(
-            raw_root / sample.masks[OVERALL_MASK].path,
+            )
+        overall_mask = load_logical_mask(
+            raw_root,
+            sample.masks[OVERALL_MASK],
             expected_size=(width, height),
             config=index_config,
-        ).binary
+        )
+        if sample.specimen_roi_policy_id != SPECIMEN_ROI_POLICY["policy_id"]:
+            raise InputContractError(
+                f"SPECIMEN_ROI_POLICY_MISMATCH: {sample.sample_id}"
+            )
+        specimen_roi = load_production_specimen_roi(
+            image_path,
+            expected_size=(width, height),
+        )
+        if specimen_roi_sha256(specimen_roi) != sample.specimen_roi_sha256:
+            raise InputContractError(
+                f"SPECIMEN_ROI_HASH_CHANGED_AFTER_INDEX: {sample.sample_id}"
+            )
+        if int(np.count_nonzero(specimen_roi)) != sample.specimen_pixel_count:
+            raise InputContractError(
+                f"SPECIMEN_ROI_AREA_CHANGED_AFTER_INDEX: {sample.sample_id}"
+            )
+        for factor, mask in masks.items():
+            if np.any(mask & ~specimen_roi):
+                raise InputContractError(
+                    f"MASK_OUTSIDE_PRODUCTION_SPECIMEN_ROI: "
+                    f"{sample.sample_id}/{factor}"
+                )
+        if np.any(overall_mask & ~specimen_roi):
+            raise InputContractError(
+                f"MASK_OUTSIDE_PRODUCTION_SPECIMEN_ROI: "
+                f"{sample.sample_id}/{OVERALL_MASK}"
+            )
 
         for primary_factor in FACTORS:
             binary = masks[primary_factor]
@@ -310,7 +368,7 @@ def build_asset_bank(
                         ),
                     )
                 )
-                if primary_factor == "connected_microcracks":
+                if primary_factor == "C":
                     alpha = support.astype(np.float32)
                 else:
                     inner_distance = ndimage.distance_transform_edt(support)
@@ -335,6 +393,10 @@ def build_asset_bank(
                         "primary": primary_factor,
                         "bbox": list(crop_bbox),
                         "semantics": list(semantic_factors),
+                        "semantic_scores": {
+                            factor: sample.masks[factor].score
+                            for factor in semantic_factors
+                        },
                         "config": config_fingerprint,
                     }
                 )
@@ -343,7 +405,8 @@ def build_asset_bank(
                 dedupe.add(signature)
                 asset_id = f"asset_{signature[:20]}"
                 relative_path = Path("assets") / primary_factor / f"{asset_id}.npz"
-                _write_asset_npz(destination / relative_path, arrays)
+                asset_path = destination / relative_path
+                _write_asset_npz(asset_path, arrays)
                 semantic_pixel_counts = {
                     factor: int(np.count_nonzero(semantic_masks[index]))
                     for index, factor in enumerate(FACTORS)
@@ -361,17 +424,25 @@ def build_asset_bank(
                         ),
                         source_sample_id=sample.sample_id,
                         source_mask_path=sample.masks[primary_factor].path,
-                        confidence=sample.masks[primary_factor].confidence,
-                        confidence_weight=CONFIDENCE_WEIGHTS[
-                            sample.masks[primary_factor].confidence
-                        ],
+                        source_level=str(sample.masks[primary_factor].level),
+                        source_score=float(sample.masks[primary_factor].score),
+                        sampling_weight=max(
+                            float(sample.masks[primary_factor].score), 0.25
+                        ),
+                        semantic_factor_scores={
+                            factor: float(sample.masks[factor].score)
+                            for factor in semantic_factors
+                        },
                         path=relative_path.as_posix(),
+                        sha256=sha256_file(asset_path),
                         source_bbox_xyxy=crop_bbox,
                         source_pixel_count=region.pixel_count,
                         source_width=width,
                         source_height=height,
                         normalized_size=normalized_size,
-                        source_area_fraction=region.pixel_count / float(width * height),
+                        source_specimen_area_fraction=(
+                            region.pixel_count / float(sample.specimen_pixel_count)
+                        ),
                         semantic_pixel_counts=semantic_pixel_counts,
                         overlap_fractions={
                             key: float(value) for key, value in overlap.items()
@@ -381,8 +452,11 @@ def build_asset_bank(
 
     records.sort(key=lambda record: record.asset_id)
     asset_manifest = {
-        "schema_version": "eafd.factor_asset_bank.v2",
+        "schema_version": "eafd.factor_asset_bank.v3",
         "raw_dataset_fingerprint": manifest["dataset_fingerprint"],
+        "source_annotation_manifest_sha256": manifest[
+            "annotation_manifest_sha256"
+        ],
         "asset_config_fingerprint": config_fingerprint,
         "factor_order": list(FACTORS),
         "normalized_size": normalized_size,
@@ -393,6 +467,8 @@ def build_asset_bank(
                 harmonization_config["shadow_chroma_floor"]
             ),
         },
+        "source_scoring_policy": dict(config["scoring"]),
+        "source_specimen_roi_policy": dict(SPECIMEN_ROI_POLICY),
         "assets": [record.to_dict() for record in records],
         "summary": {
             "asset_count": len(records),

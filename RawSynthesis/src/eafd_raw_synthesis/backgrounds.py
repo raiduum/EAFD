@@ -6,12 +6,14 @@ from typing import Any, Iterable
 
 import numpy as np
 from PIL import Image
-from scipy import ndimage
 
 from .assets import load_source_rgb
-from .constants import FACTORS, OVERALL_MASK
-from .mask_io import decode_binary_mask
+from .constants import FACTORS, OVERALL_MASK, SPECIMEN_ROI_POLICY
+from .mask_io import load_logical_mask
 from .records import RawSampleRecord
+from .errors import InputContractError
+from .specimen_roi import load_production_specimen_roi, specimen_roi_sha256
+from .utils import sha256_file
 
 
 def _cover_geometry(
@@ -50,50 +52,6 @@ def _resize_mask_cover(mask: np.ndarray, target_size: tuple[int, int]) -> np.nda
     )
 
 
-def _largest_component(binary: np.ndarray) -> np.ndarray:
-    labels, count = ndimage.label(
-        binary, structure=np.ones((3, 3), dtype=np.uint8)
-    )
-    if not count:
-        return np.zeros_like(binary, dtype=bool)
-    counts = np.bincount(labels.reshape(-1))
-    counts[0] = 0
-    return labels == int(np.argmax(counts))
-
-
-def estimate_surface_mask(rgb: np.ndarray) -> np.ndarray:
-    """Estimate the specimen support; fall back to a conservative center ellipse."""
-    height, width = rgb.shape[:2]
-    border = max(2, int(round(min(height, width) * 0.025)))
-    border_pixels = np.concatenate(
-        (
-            rgb[:border].reshape(-1, 3),
-            rgb[-border:].reshape(-1, 3),
-            rgb[:, :border].reshape(-1, 3),
-            rgb[:, -border:].reshape(-1, 3),
-        ),
-        axis=0,
-    ).astype(np.float32)
-    background = np.median(border_pixels, axis=0)
-    distance = np.linalg.norm(rgb.astype(np.float32) - background, axis=2)
-    threshold = max(14.0, float(np.percentile(distance, 58.0)))
-    candidate = distance > threshold
-    candidate = ndimage.binary_closing(
-        candidate,
-        structure=np.ones((7, 7), dtype=bool),
-        iterations=2,
-    )
-    candidate = ndimage.binary_fill_holes(_largest_component(candidate))
-    fraction = float(np.mean(candidate))
-    if 0.28 <= fraction <= 0.94:
-        return np.ascontiguousarray(candidate, dtype=bool)
-    yy, xx = np.ogrid[:height, :width]
-    cx, cy = (width - 1) / 2.0, (height - 1) / 2.0
-    rx, ry = width * 0.46, height * 0.46
-    ellipse = ((xx - cx) / max(rx, 1.0)) ** 2 + ((yy - cy) / max(ry, 1.0)) ** 2 <= 1.0
-    return np.ascontiguousarray(ellipse, dtype=bool)
-
-
 class BackgroundStore:
     def __init__(
         self,
@@ -114,29 +72,75 @@ class BackgroundStore:
 
     def _load(self, sample_id: str) -> dict[str, Any]:
         sample = self.samples[sample_id]
-        source_rgb = load_source_rgb(self.raw_root / sample.image_path)
+        source_path = self.raw_root / sample.image_path
+        if not source_path.is_file():
+            raise InputContractError(f"RAW_FILE_MISSING: {sample.image_path}")
+        if sha256_file(source_path) != sample.image_sha256:
+            raise InputContractError(
+                f"RAW_HASH_MISMATCH_AFTER_INDEX: {sample.image_path}"
+            )
+        source_rgb = load_source_rgb(source_path)
         rgb = _resize_rgb_cover(source_rgb, self.target_size)
-        factor_masks = []
+        source_factor_masks = []
         for factor in FACTORS:
-            decoded = decode_binary_mask(
-                self.raw_root / sample.masks[factor].path,
+            decoded = load_logical_mask(
+                self.raw_root,
+                sample.masks[factor],
                 expected_size=(sample.image_width, sample.image_height),
                 config=self.index_config,
-            ).binary
-            factor_masks.append(_resize_mask_cover(decoded, self.target_size))
-        overall = decode_binary_mask(
-            self.raw_root / sample.masks[OVERALL_MASK].path,
+            )
+            source_factor_masks.append(decoded)
+        overall = load_logical_mask(
+            self.raw_root,
+            sample.masks[OVERALL_MASK],
             expected_size=(sample.image_width, sample.image_height),
             config=self.index_config,
-        ).binary
+        )
+        if sample.specimen_roi_policy_id != SPECIMEN_ROI_POLICY["policy_id"]:
+            raise InputContractError(
+                f"SPECIMEN_ROI_POLICY_MISMATCH: {sample.sample_id}"
+            )
+        specimen_roi = load_production_specimen_roi(
+            source_path,
+            expected_size=(sample.image_width, sample.image_height),
+        )
+        if specimen_roi_sha256(specimen_roi) != sample.specimen_roi_sha256:
+            raise InputContractError(
+                f"SPECIMEN_ROI_HASH_CHANGED_AFTER_INDEX: {sample.sample_id}"
+            )
+        if int(np.count_nonzero(specimen_roi)) != sample.specimen_pixel_count:
+            raise InputContractError(
+                f"SPECIMEN_ROI_AREA_CHANGED_AFTER_INDEX: {sample.sample_id}"
+            )
+        for factor, mask in zip(FACTORS, source_factor_masks, strict=True):
+            if np.any(mask & ~specimen_roi):
+                raise InputContractError(
+                    f"MASK_OUTSIDE_PRODUCTION_SPECIMEN_ROI: "
+                    f"{sample.sample_id}/{factor}"
+                )
+        if np.any(overall & ~specimen_roi):
+            raise InputContractError(
+                f"MASK_OUTSIDE_PRODUCTION_SPECIMEN_ROI: "
+                f"{sample.sample_id}/{OVERALL_MASK}"
+            )
+        factor_masks = [
+            _resize_mask_cover(mask, self.target_size)
+            for mask in source_factor_masks
+        ]
         return {
             "sample_id": sample.sample_id,
             "rgb": np.ascontiguousarray(rgb, dtype=np.uint8),
             "factor_masks": np.ascontiguousarray(np.stack(factor_masks), dtype=bool),
+            "factor_scores": np.asarray(
+                [sample.masks[factor].score for factor in FACTORS],
+                dtype=np.float64,
+            ),
             "overall_mask": np.ascontiguousarray(
                 _resize_mask_cover(overall, self.target_size), dtype=bool
             ),
-            "surface_mask": estimate_surface_mask(rgb),
+            "surface_mask": np.ascontiguousarray(
+                _resize_mask_cover(specimen_roi, self.target_size), dtype=bool
+            ),
             "verified_clean": sample.source_role == "clean",
         }
 
@@ -157,10 +161,10 @@ class BackgroundStore:
             "sample_ids": [item["sample_id"] for item in items],
             "rgb": np.stack([item["rgb"] for item in items]),
             "factor_masks": np.stack([item["factor_masks"] for item in items]),
+            "factor_scores": np.stack([item["factor_scores"] for item in items]),
             "overall_mask": np.stack([item["overall_mask"] for item in items]),
             "surface_mask": np.stack([item["surface_mask"] for item in items]),
             "verified_clean": np.asarray(
                 [item["verified_clean"] for item in items], dtype=bool
             ),
         }
-

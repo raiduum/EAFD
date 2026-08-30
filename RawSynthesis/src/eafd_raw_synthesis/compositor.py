@@ -8,9 +8,12 @@ from typing import Any, Iterable
 
 import numpy as np
 
+from .constants import FACTORS
+from .evidence import evaluate_connected_microcrack
 from .errors import BackendUnavailableError, InputContractError
 from .recipe import SampleRecipe, derive_seed
 from .records import AssetRecord
+from .utils import sha256_file
 
 
 def _torch() -> Any:
@@ -33,6 +36,21 @@ def resolve_device(config: dict[str, Any]) -> Any:
             )
         requested = "cpu"
     return torch.device(requested)
+
+
+def _gated_c_contributor_score(
+    visible_mask: np.ndarray,
+    source_score: float,
+    *,
+    policy: dict[str, Any],
+    reference_shape: tuple[int, int],
+) -> float:
+    geometry = evaluate_connected_microcrack(
+        visible_mask,
+        policy,
+        reference_shape=reference_shape,
+    )
+    return float(source_score) if geometry["passed"] else 0.0
 
 
 def _srgb_to_linear_torch(value: Any) -> Any:
@@ -62,8 +80,32 @@ class AssetTensorStore:
         *,
         cache_items: int,
     ) -> None:
-        self.root = Path(asset_root)
-        self.assets = {asset.asset_id: asset for asset in assets}
+        self.root = Path(asset_root).resolve()
+        records = tuple(assets)
+        self.assets = {asset.asset_id: asset for asset in records}
+        if len(self.assets) != len(records):
+            raise InputContractError("DUPLICATE_ASSET_ID")
+        for record in records:
+            resolved = (self.root / record.path).resolve()
+            if Path(record.path).is_absolute() or not resolved.is_relative_to(self.root):
+                raise InputContractError(f"UNSAFE_ASSET_PATH: {record.path}")
+            asset_sha256 = str(record.sha256 or "")
+            if (
+                len(asset_sha256) != 64
+                or any(
+                    character not in "0123456789abcdef"
+                    for character in asset_sha256
+                )
+            ):
+                raise InputContractError(f"INVALID_ASSET_SHA256: {record.asset_id}")
+            if (
+                record.primary_factor not in FACTORS
+                or record.primary_factor not in record.semantic_factors
+                or not set(record.semantic_factors).issubset(FACTORS)
+            ):
+                raise InputContractError(
+                    f"INVALID_ASSET_FACTOR_CONTRACT: {record.asset_id}"
+                )
         self.cache_items = max(1, int(cache_items))
         self.cache: OrderedDict[
             str,
@@ -74,7 +116,12 @@ class AssetTensorStore:
         self, asset_id: str
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         record = self.assets[asset_id]
-        with np.load(self.root / record.path, allow_pickle=False) as payload:
+        asset_path = self.root / record.path
+        if not asset_path.is_file():
+            raise InputContractError(f"ASSET_FILE_MISSING: {record.path}")
+        if sha256_file(asset_path) != record.sha256:
+            raise InputContractError(f"ASSET_HASH_MISMATCH: {record.path}")
+        with np.load(asset_path, allow_pickle=False) as payload:
             required = {
                 "relative_log_luminance",
                 "relative_log_chroma",
@@ -94,7 +141,29 @@ class AssetTensorStore:
             )
             chroma = np.asarray(payload["relative_log_chroma"], dtype=np.float32)
             alpha = np.asarray(payload["soft_alpha"], dtype=np.float32)
-            semantic = np.asarray(payload["semantic_masks"], dtype=np.uint8)
+            semantic_raw = np.asarray(payload["semantic_masks"])
+            semantic = np.asarray(semantic_raw, dtype=np.uint8)
+        size = int(record.normalized_size)
+        expected_shapes = {
+            "relative_log_luminance": ((size, size), luminance.shape),
+            "relative_log_chroma": ((size, size, 3), chroma.shape),
+            "soft_alpha": ((size, size), alpha.shape),
+            "semantic_masks": ((len(FACTORS), size, size), semantic.shape),
+        }
+        for name, (expected, actual) in expected_shapes.items():
+            if actual != expected:
+                raise InputContractError(
+                    f"ASSET_SHAPE_MISMATCH: {record.path}/{name}: "
+                    f"{actual} != {expected}"
+                )
+        if not (
+            np.isfinite(luminance).all()
+            and np.isfinite(chroma).all()
+            and np.isfinite(alpha).all()
+        ):
+            raise InputContractError(f"ASSET_NONFINITE_VALUES: {record.path}")
+        if not np.all((semantic_raw == 0) | (semantic_raw == 1)):
+            raise InputContractError(f"ASSET_NONBINARY_SEMANTIC_MASK: {record.path}")
         return (
             np.ascontiguousarray(luminance[None]),
             np.ascontiguousarray(chroma.transpose(2, 0, 1)),
@@ -143,10 +212,12 @@ class CompositeBatch:
     injected_factor_visible: Any
     combined_factor_masks: Any
     raw_total_visible: Any
-    final_total_mask: Any
+    candidate_total_mask: Any
     surface_mask: Any
     occlusion_mask: Any
     verified_clean: Any
+    source_factor_scores: Any
+    visible_source_factor_scores: Any
 
     def cpu_numpy(self) -> dict[str, Any]:
         return {
@@ -155,10 +226,12 @@ class CompositeBatch:
             "injected_factor_visible": self.injected_factor_visible.detach().cpu().numpy(),
             "combined_factor_masks": self.combined_factor_masks.detach().cpu().numpy(),
             "raw_total_visible": self.raw_total_visible.detach().cpu().numpy(),
-            "final_total_mask": self.final_total_mask.detach().cpu().numpy(),
+            "candidate_total_mask": self.candidate_total_mask.detach().cpu().numpy(),
             "surface_mask": self.surface_mask.detach().cpu().numpy(),
             "occlusion_mask": self.occlusion_mask.detach().cpu().numpy(),
             "verified_clean": self.verified_clean.detach().cpu().numpy(),
+            "source_factor_scores": self.source_factor_scores.detach().cpu().numpy(),
+            "visible_source_factor_scores": self.visible_source_factor_scores.detach().cpu().numpy(),
         }
 
 
@@ -177,6 +250,7 @@ class BatchCompositor:
         self.asset_store = asset_store
         self.config = config
         self.device = resolve_device(config) if device is None else device
+        self._background_c_score_cache: dict[str, float] = {}
 
     def _rotate_bucket(
         self,
@@ -404,11 +478,32 @@ class BatchCompositor:
             verified_clean = torch.from_numpy(backgrounds["verified_clean"]).to(
                 device=self.device, dtype=torch.bool
             )
+            source_factor_scores = torch.from_numpy(
+                backgrounds["factor_scores"]
+            ).to(device=self.device, dtype=torch.float64)
+            visible_source_factor_scores = source_factor_scores.clone()
             raw_factor &= surface[:, None]
             raw_total &= surface
             injected = torch.zeros_like(raw_factor)
             occlusion = torch.zeros_like(raw_total)
             height, width = rgb_linear.shape[-2:]
+            c_geometry_policy = self.config["scoring"]["c_geometry"]
+            output_reference_shape = (height, width)
+            for batch_index, sample_id in enumerate(backgrounds["sample_ids"]):
+                if sample_id not in self._background_c_score_cache:
+                    background_c = raw_factor[batch_index, 0]
+                    gated_background_c_score = _gated_c_contributor_score(
+                        background_c.detach().cpu().numpy(),
+                        float(source_factor_scores[batch_index, 0].item()),
+                        policy=c_geometry_policy,
+                        reference_shape=output_reference_shape,
+                    )
+                    self._background_c_score_cache[
+                        sample_id
+                    ] = gated_background_c_score
+                visible_source_factor_scores[batch_index, 0] = (
+                    self._background_c_score_cache[sample_id]
+                )
             maximum_slots = max(
                 (len(recipe.placements) for recipe in recipes_tuple), default=0
             )
@@ -455,6 +550,31 @@ class BatchCompositor:
                             source_y0:source_y1,
                             source_x0:source_x1,
                         ] & target_surface[None]
+                        for factor_index, factor in enumerate(FACTORS):
+                            if bool(local_semantic[factor_index].any()):
+                                source_score = float(
+                                    placement.semantic_factor_scores.get(factor, 0.0)
+                                )
+                                if factor == "C":
+                                    source_score = _gated_c_contributor_score(
+                                        local_semantic[factor_index]
+                                        .detach()
+                                        .cpu()
+                                        .numpy(),
+                                        source_score,
+                                        policy=c_geometry_policy,
+                                        reference_shape=output_reference_shape,
+                                    )
+                                    if source_score == 0.0:
+                                        continue
+                                visible_source_factor_scores[
+                                    batch_index, factor_index
+                                ] = torch.maximum(
+                                    visible_source_factor_scores[
+                                        batch_index, factor_index
+                                    ],
+                                    visible_source_factor_scores.new_tensor(source_score),
+                                )
                         opaque = (
                             local_alpha[0] >= threshold
                         ) & local_semantic.any(dim=0)
@@ -515,8 +635,9 @@ class BatchCompositor:
                         ] |= local_semantic
 
             combined = raw_factor | injected
-            injected_total = injected.any(dim=1)
-            final_total = raw_total | injected_total | combined.any(dim=1)
+            # This is the pre-threshold candidate union. The scoring stage builds
+            # the final EAFD mask from retained factor planes only.
+            candidate_total = combined.any(dim=1)
             output_rgb = self._apply_observation(rgb_linear, recipes_tuple)
             return CompositeBatch(
                 recipes=recipes_tuple,
@@ -525,8 +646,10 @@ class BatchCompositor:
                 injected_factor_visible=injected,
                 combined_factor_masks=combined,
                 raw_total_visible=raw_total,
-                final_total_mask=final_total,
+                candidate_total_mask=candidate_total,
                 surface_mask=surface,
                 occlusion_mask=occlusion,
                 verified_clean=verified_clean,
+                source_factor_scores=source_factor_scores,
+                visible_source_factor_scores=visible_source_factor_scores,
             )

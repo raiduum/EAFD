@@ -24,6 +24,7 @@ def _parser() -> argparse.ArgumentParser:
 
     index = subparsers.add_parser("index", help="Validate and index the flat raw folder")
     index.add_argument("--raw-dir", type=Path, required=True)
+    index.add_argument("--annotation-manifest", type=Path)
     index.add_argument("--manifest", type=Path, required=True)
 
     assets = subparsers.add_parser("build-assets", help="Build the real factor asset bank")
@@ -32,6 +33,7 @@ def _parser() -> argparse.ArgumentParser:
 
     prepare = subparsers.add_parser("prepare", help="Index raw data and build assets")
     prepare.add_argument("--raw-dir", type=Path, required=True)
+    prepare.add_argument("--annotation-manifest", type=Path)
     prepare.add_argument("--work-dir", type=Path, required=True)
 
     generate = subparsers.add_parser("generate", help="Run GPU batch synthesis")
@@ -43,6 +45,7 @@ def _parser() -> argparse.ArgumentParser:
 
     run = subparsers.add_parser("run", help="Prepare and generate in one command")
     run.add_argument("--raw-dir", type=Path, required=True)
+    run.add_argument("--annotation-manifest", type=Path)
     run.add_argument("--work-dir", type=Path, required=True)
     run.add_argument("--output", type=Path, required=True)
     run.add_argument("--start-index", type=int, default=0)
@@ -67,7 +70,10 @@ def main(argv: list[str] | None = None) -> int:
     config = _config(arguments)
     if arguments.command == "index":
         result = index_raw_folder(
-            arguments.raw_dir, config=config, manifest_path=arguments.manifest
+            arguments.raw_dir,
+            config=config,
+            manifest_path=arguments.manifest,
+            annotation_manifest_path=arguments.annotation_manifest,
         )
         output = result["summary"]
     elif arguments.command == "build-assets":
@@ -79,7 +85,10 @@ def main(argv: list[str] | None = None) -> int:
         output = result["summary"]
     elif arguments.command == "prepare":
         raw, assets = prepare_raw_data(
-            arguments.raw_dir, arguments.work_dir, config=config
+            arguments.raw_dir,
+            arguments.work_dir,
+            config=config,
+            annotation_manifest_path=arguments.annotation_manifest,
         )
         output = {"raw": raw["summary"], "assets": assets["summary"]}
     elif arguments.command == "generate":
@@ -93,7 +102,10 @@ def main(argv: list[str] | None = None) -> int:
         )
     elif arguments.command == "run":
         raw, _ = prepare_raw_data(
-            arguments.raw_dir, arguments.work_dir, config=config
+            arguments.raw_dir,
+            arguments.work_dir,
+            config=config,
+            annotation_manifest_path=arguments.annotation_manifest,
         )
         output = generate_dataset(
             raw,
@@ -108,3 +120,6 @@ def main(argv: list[str] | None = None) -> int:
     print(json.dumps(output, ensure_ascii=False, indent=2, sort_keys=True))
     return 0
 
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

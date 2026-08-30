@@ -1,26 +1,32 @@
 from __future__ import annotations
 
 import copy
+import math
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from .constants import FACTORS
+from .constants import (
+    AGGREGATE_COEFFICIENTS,
+    AREA_KNOTS,
+    C_GEOMETRY_POLICY,
+    FACTORS,
+)
 from .errors import ConfigurationError
 
 
 DEFAULT_CONFIG: dict[str, Any] = {
-    "version": 1,
+    "version": 2,
     "seed": 20260825,
     "index": {
-        "strict_complete": True,
+        "annotation_manifest_filename": "EAFD_all_mask_manifest.json",
         "require_rgb_masks": True,
         "strict_binary": True,
         "black_max": 32,
         "white_min": 223,
         "max_ambiguous_fraction": 0.0,
-        "overall_union_missing_tolerance": 0.01,
+        "area_score_validation_tolerance": 0.0005,
     },
     "assets": {
         "normalized_size": 256,
@@ -28,18 +34,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "context_margin_min_pixels": 12,
         "feather_pixels": 2.0,
         "grouping_gap_pixels": {
-            "paste_film_continuity_loss": 8,
-            "plate_layer_delamination": 6,
-            "granulation_powdering": 8,
-            "connected_microcracks": 1,
-            "irregular_surface_loss": 6,
+            "C": 1,
+            "F": 8,
+            "G": 8,
+            "D": 6,
         },
         "minimum_pixels": {
-            "paste_film_continuity_loss": 32,
-            "plate_layer_delamination": 24,
-            "granulation_powdering": 32,
-            "connected_microcracks": 8,
-            "irregular_surface_loss": 24,
+            "C": 8,
+            "F": 32,
+            "G": 32,
+            "D": 24,
         },
         "maximum_assets_per_factor_per_source": 32,
         "overlap_semantic_fraction": 0.10,
@@ -61,14 +65,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "samples_per_background": 100,
         "max_injected_assets": 4,
         "avoid_self_donor": True,
-        "recipe_probabilities": {
-            "definite": 0.55,
-            "possible": 0.40,
-            "observation_only": 0.05,
-        },
-        "definite_crack_count": [1, 2],
-        "definite_companion_count": [1, 2],
-        "possible_factor_count": [1, 3],
+        "recipe_probabilities": {"inject": 0.95, "no_injection": 0.05},
+        "injected_asset_count": [1, 4],
         "placement_scale_fraction": [0.16, 0.46],
         "rotation_degrees": [-35.0, 35.0],
         "residual_strength": [0.75, 1.25],
@@ -76,7 +74,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "asset_cache_items": 512,
         "roi_buckets": [128, 192, 256, 384, 512],
         "occlusion_alpha_threshold": 0.90,
-        "max_recipe_retries": 8,
         "writer_workers": 4,
         "output_image_format": "png",
         "output_mask_polarity": "black_foreground",
@@ -89,13 +86,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "gaussian_noise_std": [0.0, 0.018],
         "blur_probability": 0.20,
     },
-    "evidence": {
-        "policy_id": "connected_microcrack_gate_v1",
-        "connectivity": 8,
-        "min_component_pixels_at_1024": 24,
-        "min_component_pixels_floor": 8,
-        "min_component_span_fraction_diagonal": 0.025,
-        "min_components": 1,
+    "scoring": {
+        "policy_id": "eafd_four_factor_score_v1",
+        "area_knots": {key: list(value) for key, value in AREA_KNOTS.items()},
+        "aggregate_coefficients": dict(AGGREGATE_COEFFICIENTS),
+        "d_subset_f_policy": "promote_F_to_L_when_D_retained",
+        "c_geometry": dict(C_GEOMETRY_POLICY),
     },
 }
 
@@ -134,9 +130,21 @@ def _range(config: dict[str, Any], path: str) -> tuple[float, float]:
     return low, high
 
 
+def _positive_integer(value: Any, path: str) -> int:
+    if isinstance(value, bool):
+        raise ConfigurationError(f"{path} must be a positive integer")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ConfigurationError(f"{path} must be a positive integer") from exc
+    if not math.isfinite(number) or not number.is_integer() or number < 1:
+        raise ConfigurationError(f"{path} must be a positive integer")
+    return int(number)
+
+
 def validate_config(config: dict[str, Any]) -> None:
-    if int(config.get("version", -1)) != 1:
-        raise ConfigurationError("only configuration version 1 is supported")
+    if int(config.get("version", -1)) != 2:
+        raise ConfigurationError("only configuration version 2 is supported")
 
     index = config["index"]
     black_max = int(index["black_max"])
@@ -150,13 +158,18 @@ def validate_config(config: dict[str, Any]) -> None:
         raise ConfigurationError(
             "strict_binary requires max_ambiguous_fraction=0; use repair mode explicitly"
         )
+    area_tolerance = float(index["area_score_validation_tolerance"])
+    if not 0.0 <= area_tolerance <= 0.001:
+        raise ConfigurationError(
+            "area_score_validation_tolerance must be in [0, 0.001]"
+        )
 
     assets = config["assets"]
     if int(assets["normalized_size"]) < 32:
         raise ConfigurationError("assets.normalized_size must be at least 32")
     for key in ("grouping_gap_pixels", "minimum_pixels"):
         if set(assets[key]) != set(FACTORS):
-            raise ConfigurationError(f"assets.{key} must define all five factors")
+            raise ConfigurationError(f"assets.{key} must define C/F/G/D")
         if any(int(value) < 0 for value in assets[key].values()):
             raise ConfigurationError(f"assets.{key} values cannot be negative")
 
@@ -204,17 +217,21 @@ def validate_config(config: dict[str, Any]) -> None:
     if not 0.0 <= threshold <= 1.0:
         raise ConfigurationError("occlusion_alpha_threshold must be in [0, 1]")
     probabilities = synthesis["recipe_probabilities"]
-    if set(probabilities) != {"definite", "possible", "observation_only"}:
+    if set(probabilities) != {"inject", "no_injection"}:
         raise ConfigurationError("recipe_probabilities keys are invalid")
     if any(float(value) < 0 for value in probabilities.values()):
         raise ConfigurationError("recipe probabilities cannot be negative")
     if abs(sum(float(value) for value in probabilities.values()) - 1.0) > 1e-6:
         raise ConfigurationError("recipe probabilities must sum to 1")
-    if synthesis["output_mask_polarity"] not in {
-        "black_foreground",
-        "white_foreground",
-    }:
-        raise ConfigurationError("unsupported output mask polarity")
+    injected_low, injected_high = _range(config, "synthesis.injected_asset_count")
+    if injected_low < 1 or injected_high > int(synthesis["max_injected_assets"]):
+        raise ConfigurationError(
+            "injected_asset_count must be within [1, max_injected_assets]"
+        )
+    if synthesis["output_mask_polarity"] != "black_foreground":
+        raise ConfigurationError(
+            "the EAFD mask contract requires black_foreground output"
+        )
     for path in (
         "synthesis.placement_scale_fraction",
         "synthesis.rotation_degrees",
@@ -228,8 +245,46 @@ def validate_config(config: dict[str, Any]) -> None:
     ):
         _range(config, path)
 
-    evidence = config["evidence"]
-    if evidence.get("policy_id") != "connected_microcrack_gate_v1":
-        raise ConfigurationError("unsupported connected-microcrack evidence policy")
-    if int(evidence["connectivity"]) != 8:
-        raise ConfigurationError("connected microcracks require 8-connectivity")
+    scoring = config["scoring"]
+    if scoring.get("policy_id") != "eafd_four_factor_score_v1":
+        raise ConfigurationError("unsupported four-factor scoring policy")
+    if scoring.get("area_knots") != {
+        key: list(value) for key, value in AREA_KNOTS.items()
+    }:
+        raise ConfigurationError("scoring.area_knots must match the production policy")
+    if scoring.get("aggregate_coefficients") != AGGREGATE_COEFFICIENTS:
+        raise ConfigurationError(
+            "scoring.aggregate_coefficients must match the production policy"
+        )
+    if scoring.get("d_subset_f_policy") != "promote_F_to_L_when_D_retained":
+        raise ConfigurationError("unsupported D subset F scoring policy")
+    c_geometry = scoring["c_geometry"]
+    if c_geometry.get("policy_id") != "C_source_max_after_geometry_gate_v1":
+        raise ConfigurationError("unsupported synthetic C score policy")
+    connectivity = _positive_integer(
+        c_geometry.get("connectivity"), "scoring.c_geometry.connectivity"
+    )
+    if connectivity != 8:
+        raise ConfigurationError("C geometry requires 8-connectivity")
+    for key in (
+        "min_component_pixels_at_1024",
+        "min_component_pixels_floor",
+        "min_components",
+    ):
+        _positive_integer(c_geometry.get(key), f"scoring.c_geometry.{key}")
+    try:
+        minimum_span = float(c_geometry.get("min_component_span_fraction_diagonal"))
+    except (TypeError, ValueError) as exc:
+        raise ConfigurationError(
+            "scoring.c_geometry.min_component_span_fraction_diagonal "
+            "must be in [0, 1]"
+        ) from exc
+    if not math.isfinite(minimum_span) or not 0.0 <= minimum_span <= 1.0:
+        raise ConfigurationError(
+            "scoring.c_geometry.min_component_span_fraction_diagonal "
+            "must be in [0, 1]"
+        )
+    if c_geometry != C_GEOMETRY_POLICY:
+        raise ConfigurationError(
+            "scoring.c_geometry must match the production C policy exactly"
+        )

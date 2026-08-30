@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,12 +14,13 @@ from eafd_raw_synthesis.color import (
     linear_luminance,
 )
 from eafd_raw_synthesis.config import load_config, validate_config
-from eafd_raw_synthesis.constants import FACTORS
+from eafd_raw_synthesis.constants import FACTORS, SPECIMEN_ROI_POLICY
 from eafd_raw_synthesis.compositor import AssetTensorStore, BatchCompositor
 from eafd_raw_synthesis.errors import ConfigurationError, InputContractError
 from eafd_raw_synthesis.pipeline import _validate_asset_manifest
 from eafd_raw_synthesis.recipe import PlacementRecipe, SampleRecipe
 from eafd_raw_synthesis.records import AssetRecord
+from eafd_raw_synthesis.utils import stable_digest
 
 try:
     import torch
@@ -167,11 +169,25 @@ class HarmonizationConfigurationTests(unittest.TestCase):
 
     def test_asset_bank_color_encoding_and_raw_identity_must_match(self) -> None:
         config = load_config()
-        raw = {"dataset_fingerprint": "raw-a"}
-        asset = {
-            "schema_version": "eafd.factor_asset_bank.v2",
-            "raw_dataset_fingerprint": "raw-a",
+        raw = {
+            "dataset_fingerprint": "raw-a",
+            "annotation_manifest_sha256": "annotation-a",
             "factor_order": list(FACTORS),
+            "index_config_fingerprint": stable_digest(config["index"]),
+            "scoring_policy": copy.deepcopy(config["scoring"]),
+            "scoring_policy_fingerprint": stable_digest(config["scoring"]),
+            "specimen_roi_policy": copy.deepcopy(SPECIMEN_ROI_POLICY),
+            "specimen_roi_policy_fingerprint": stable_digest(
+                SPECIMEN_ROI_POLICY
+            ),
+        }
+        asset = {
+            "schema_version": "eafd.factor_asset_bank.v3",
+            "raw_dataset_fingerprint": "raw-a",
+            "source_annotation_manifest_sha256": "annotation-a",
+            "factor_order": list(FACTORS),
+            "source_scoring_policy": copy.deepcopy(config["scoring"]),
+            "source_specimen_roi_policy": copy.deepcopy(SPECIMEN_ROI_POLICY),
             "appearance_encoding": {
                 "mode": config["harmonization"]["mode"],
                 "epsilon": config["harmonization"]["epsilon"],
@@ -261,15 +277,18 @@ class TorchColorHarmonizationTests(unittest.TestCase):
                 asset_kind="factor_patch",
                 source_sample_id="donor",
                 source_mask_path="mask.png",
-                confidence="High",
-                confidence_weight=1.0,
+                source_level="H",
+                source_score=0.8,
+                sampling_weight=0.8,
+                semantic_factor_scores={FACTORS[0]: 0.8},
                 path="asset.npz",
+                sha256=hashlib.sha256(asset_path.read_bytes()).hexdigest(),
                 source_bbox_xyxy=(0, 0, 8, 8),
                 source_pixel_count=64,
                 source_width=8,
                 source_height=8,
                 normalized_size=8,
-                source_area_fraction=1.0,
+                source_specimen_area_fraction=1.0,
                 semantic_pixel_counts={FACTORS[0]: 64},
                 overlap_fractions={FACTORS[0]: 1.0},
             )
@@ -288,6 +307,7 @@ class TorchColorHarmonizationTests(unittest.TestCase):
                 "sample_ids": ["background"],
                 "rgb": np.full((1, 16, 16, 3), 160, dtype=np.uint8),
                 "factor_masks": raw_factor,
+                "factor_scores": np.asarray([[0.8, 0.0, 0.0, 0.0]], dtype=np.float64),
                 "overall_mask": raw_total,
                 "surface_mask": np.ones((1, 16, 16), dtype=bool),
                 "verified_clean": np.asarray([False], dtype=bool),
@@ -296,7 +316,7 @@ class TorchColorHarmonizationTests(unittest.TestCase):
                 synthetic_id="syn",
                 synthetic_index=0,
                 background_sample_id="background",
-                requested_evidence_level="possible",
+                synthesis_mode="inject",
                 recipe_seed=1,
                 attempt=0,
                 placements=(
@@ -304,6 +324,7 @@ class TorchColorHarmonizationTests(unittest.TestCase):
                         asset_id="asset",
                         donor_sample_id="donor",
                         semantic_factors=(FACTORS[0],),
+                        semantic_factor_scores={FACTORS[0]: 0.8},
                         center_x_fraction=0.5,
                         center_y_fraction=0.5,
                         roi_size=8,
