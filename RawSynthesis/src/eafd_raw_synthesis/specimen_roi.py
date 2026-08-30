@@ -1,0 +1,145 @@
+from __future__ import annotations
+
+import hashlib
+import struct
+from pathlib import Path
+
+import cv2
+import numpy as np
+from scipy.ndimage import median_filter
+
+from .constants import SPECIMEN_ROI_POLICY
+from .errors import InputContractError
+
+
+def _resize_for_model(image_bgr: np.ndarray) -> np.ndarray:
+    """Match the production annotation model's deterministic resize."""
+    height, width = image_bgr.shape[:2]
+    maximum_side = int(SPECIMEN_ROI_POLICY["max_side"])
+    scale = min(1.0, maximum_side / max(height, width))
+    if scale == 1.0:
+        return image_bgr.copy()
+    return cv2.resize(
+        image_bgr,
+        (
+            max(1, round(width * scale)),
+            max(1, round(height * scale)),
+        ),
+        interpolation=cv2.INTER_AREA,
+    )
+
+
+def production_specimen_roi(image_bgr: np.ndarray) -> np.ndarray:
+    """Return the exact production nominal specimen ROI as a boolean array.
+
+    This is the fixed geometry used by the annotation pipeline: locate the
+    radial boundary on the 512-pixel working image, fit its smooth ellipse,
+    fill the ellipse, and resize it to the source dimensions with nearest-
+    neighbour interpolation.
+    """
+    expected_opencv_version = str(SPECIMEN_ROI_POLICY["opencv_version"])
+    if cv2.__version__ != expected_opencv_version:
+        raise InputContractError(
+            "SPECIMEN_ROI_OPENCV_VERSION_MISMATCH: "
+            f"{cv2.__version__} != {expected_opencv_version}"
+        )
+
+    image = np.asarray(image_bgr)
+    if image.ndim != 3 or image.shape[2] != 3 or image.size == 0:
+        raise InputContractError("SPECIMEN_ROI_SOURCE_MUST_BE_BGR")
+    raw_height, raw_width = image.shape[:2]
+    work = _resize_for_model(np.ascontiguousarray(image, dtype=np.uint8))
+    height, width = work.shape[:2]
+    diameter = min(height, width)
+    if diameter < 8:
+        raise InputContractError("SPECIMEN_ROI_SOURCE_TOO_SMALL")
+
+    center_x = float(SPECIMEN_ROI_POLICY["center_x_fraction"]) * width
+    center_y = float(SPECIMEN_ROI_POLICY["center_y_fraction"]) * height
+    gray = cv2.GaussianBlur(
+        cv2.cvtColor(work, cv2.COLOR_BGR2GRAY).astype(np.float32),
+        (0, 0),
+        sigmaX=float(SPECIMEN_ROI_POLICY["gaussian_sigma"]),
+    )
+    angle_count = int(SPECIMEN_ROI_POLICY["angle_count"])
+    radial_count = int(SPECIMEN_ROI_POLICY["radial_count"])
+    angles = np.linspace(0.0, 2.0 * np.pi, angle_count, endpoint=False)
+    radii = np.linspace(
+        float(SPECIMEN_ROI_POLICY["minimum_radius_fraction"]) * diameter,
+        float(SPECIMEN_ROI_POLICY["maximum_radius_fraction"]) * diameter,
+        radial_count,
+    )
+    map_x = center_x + np.cos(angles)[:, None] * radii[None, :]
+    map_y = center_y + np.sin(angles)[:, None] * radii[None, :]
+    profile = cv2.remap(
+        gray,
+        map_x.astype(np.float32),
+        map_y.astype(np.float32),
+        cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REFLECT,
+    )
+    outward_gradient = profile[:, 2:] - profile[:, :-2]
+    expected_radius_penalty = (
+        float(SPECIMEN_ROI_POLICY["radius_penalty_weight"])
+        * np.abs(
+            radii[1:-1]
+            - float(SPECIMEN_ROI_POLICY["expected_radius_fraction"]) * diameter
+        )[None, :]
+        / (
+            float(SPECIMEN_ROI_POLICY["radius_penalty_scale_fraction"])
+            * diameter
+        )
+    )
+    radial_score = outward_gradient - expected_radius_penalty
+    actual_radius = radii[np.argmax(radial_score, axis=1) + 1]
+    wrapped = np.concatenate((actual_radius, actual_radius, actual_radius))
+    actual_radius = median_filter(
+        wrapped,
+        size=int(SPECIMEN_ROI_POLICY["median_filter_size"]),
+    )[angle_count : 2 * angle_count]
+    points = np.column_stack(
+        (
+            center_x + np.cos(angles) * actual_radius,
+            center_y + np.sin(angles) * actual_radius,
+        )
+    ).astype(np.float32)
+    fitted_ellipse = cv2.fitEllipse(points.reshape(-1, 1, 2))
+    nominal = np.zeros((height, width), np.uint8)
+    cv2.ellipse(nominal, fitted_ellipse, 255, -1)
+    if (width, height) != (raw_width, raw_height):
+        nominal = cv2.resize(
+            nominal,
+            (raw_width, raw_height),
+            interpolation=cv2.INTER_NEAREST,
+        )
+    return np.ascontiguousarray(nominal > 0, dtype=bool)
+
+
+def load_production_specimen_roi(
+    image_path: str | Path,
+    *,
+    expected_size: tuple[int, int] | None = None,
+) -> np.ndarray:
+    """Decode an immutable RGB source and regenerate its production ROI."""
+    path = Path(image_path)
+    image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    if image is None:
+        raise InputContractError(f"SPECIMEN_ROI_SOURCE_DECODE_FAILED: {path}")
+    if expected_size is not None and (image.shape[1], image.shape[0]) != expected_size:
+        raise InputContractError(
+            f"SPECIMEN_ROI_SOURCE_SIZE_MISMATCH: {path}: "
+            f"{(image.shape[1], image.shape[0])} != {expected_size}"
+        )
+    return production_specimen_roi(image)
+
+
+def specimen_roi_sha256(mask: np.ndarray) -> str:
+    """Hash a canonical ROI representation, including policy and dimensions."""
+    binary = np.ascontiguousarray(np.asarray(mask, dtype=bool))
+    if binary.ndim != 2:
+        raise InputContractError("SPECIMEN_ROI_MUST_BE_2D")
+    digest = hashlib.sha256()
+    digest.update(str(SPECIMEN_ROI_POLICY["policy_id"]).encode("utf-8"))
+    digest.update(struct.pack(">II", binary.shape[0], binary.shape[1]))
+    digest.update(np.packbits(binary, bitorder="big").tobytes())
+    return digest.hexdigest()

@@ -6,7 +6,7 @@ from typing import Any, Iterable
 
 import numpy as np
 
-from .constants import NONCRACK_FACTORS
+from .constants import FACTORS
 from .errors import InputContractError
 from .records import AssetRecord, RawSampleRecord
 
@@ -21,6 +21,7 @@ class PlacementRecipe:
     asset_id: str
     donor_sample_id: str
     semantic_factors: tuple[str, ...]
+    semantic_factor_scores: dict[str, float]
     center_x_fraction: float
     center_y_fraction: float
     roi_size: int
@@ -39,7 +40,7 @@ class SampleRecipe:
     synthetic_id: str
     synthetic_index: int
     background_sample_id: str
-    requested_evidence_level: str
+    synthesis_mode: str
     recipe_seed: int
     attempt: int
     placements: tuple[PlacementRecipe, ...]
@@ -73,14 +74,13 @@ class RecipeSampler:
         self.observation_config = config["observation"]
         self.assets_by_id = {asset.asset_id: asset for asset in self.assets}
         self.assets_by_factor = {
-            factor: tuple(asset for asset in self.assets if factor in asset.semantic_factors)
-            for factor in ("connected_microcracks", *NONCRACK_FACTORS)
+            factor: tuple(
+                asset for asset in self.assets if factor in asset.semantic_factors
+            )
+            for factor in FACTORS
         }
-        self.noncrack_only_assets = tuple(
-            asset
-            for asset in self.assets
-            if "connected_microcracks" not in asset.semantic_factors
-            and any(factor in asset.semantic_factors for factor in NONCRACK_FACTORS)
+        self.available_factors = tuple(
+            factor for factor in FACTORS if self.assets_by_factor[factor]
         )
 
     @property
@@ -117,36 +117,48 @@ class RecipeSampler:
         if not pool:
             raise InputContractError("no eligible factor asset satisfies this recipe")
         weights = np.asarray(
-            [max(asset.confidence_weight, 1e-6) for asset in pool], dtype=np.float64
+            [max(asset.sampling_weight, 1e-6) for asset in pool], dtype=np.float64
         )
         weights /= weights.sum()
         return pool[int(rng.choice(len(pool), p=weights))]
 
-    def _requested_level(self, rng: np.random.Generator) -> str:
+    def _synthesis_mode(self, rng: np.random.Generator) -> str:
         probabilities = self.synthesis["recipe_probabilities"]
-        labels = ("definite", "possible", "observation_only")
+        labels = ("inject", "no_injection")
         weights = np.asarray([float(probabilities[label]) for label in labels])
         return str(rng.choice(labels, p=weights))
 
     def _select_assets(
         self,
         rng: np.random.Generator,
-        requested_level: str,
+        mode: str,
         background_sample_id: str,
     ) -> list[AssetRecord]:
-        maximum = int(self.synthesis["max_injected_assets"])
-        if requested_level == "observation_only":
+        if mode == "no_injection":
             return []
+        if mode != "inject":
+            raise InputContractError(f"unsupported synthesis mode: {mode}")
+        if not self.available_factors:
+            raise InputContractError("inject mode requires at least one factor asset")
+        count = self._integer_range(rng, self.synthesis["injected_asset_count"])
         selected: list[AssetRecord] = []
         used_assets: set[str] = set()
         used_donors: set[str] = set()
-
-        def add(candidates: Iterable[AssetRecord]) -> None:
-            if len(selected) >= maximum:
-                return
+        for _ in range(count):
+            eligible_factors = [
+                factor
+                for factor in self.available_factors
+                if any(
+                    asset.asset_id not in used_assets
+                    for asset in self.assets_by_factor[factor]
+                )
+            ]
+            if not eligible_factors:
+                break
+            factor = str(rng.choice(eligible_factors))
             asset = self._choose_weighted(
                 rng,
-                candidates,
+                self.assets_by_factor[factor],
                 background_sample_id=background_sample_id,
                 used_asset_ids=used_assets,
                 used_donor_ids=used_donors,
@@ -154,40 +166,6 @@ class RecipeSampler:
             selected.append(asset)
             used_assets.add(asset.asset_id)
             used_donors.add(asset.source_sample_id)
-
-        if requested_level == "definite":
-            crack_assets = self.assets_by_factor["connected_microcracks"]
-            if not crack_assets:
-                raise InputContractError(
-                    "definite synthesis requires at least one connected-microcrack asset"
-                )
-            crack_count = min(
-                maximum,
-                self._integer_range(rng, self.synthesis["definite_crack_count"]),
-            )
-            for _ in range(crack_count):
-                add(crack_assets)
-            companion_count = min(
-                maximum - len(selected),
-                self._integer_range(
-                    rng, self.synthesis["definite_companion_count"]
-                ),
-            )
-            for _ in range(companion_count):
-                add(self.noncrack_only_assets)
-        elif requested_level == "possible":
-            if not self.noncrack_only_assets:
-                raise InputContractError(
-                    "possible synthesis requires a non-crack factor asset"
-                )
-            count = min(
-                maximum,
-                self._integer_range(rng, self.synthesis["possible_factor_count"]),
-            )
-            for _ in range(count):
-                add(self.noncrack_only_assets)
-        else:
-            raise InputContractError(f"unsupported requested level: {requested_level}")
         return selected
 
     def _bucket_size(self, desired: float) -> int:
@@ -196,7 +174,9 @@ class RecipeSampler:
             int(self.synthesis["output_width"]),
         )
         buckets = [
-            int(value) for value in self.synthesis["roi_buckets"] if int(value) <= output_limit
+            int(value)
+            for value in self.synthesis["roi_buckets"]
+            if int(value) <= output_limit
         ]
         if not buckets:
             return output_limit
@@ -207,7 +187,7 @@ class RecipeSampler:
         synthetic_index: int,
         *,
         attempt: int = 0,
-        requested_level_override: str | None = None,
+        synthesis_mode_override: str | None = None,
     ) -> SampleRecipe:
         if not 0 <= synthetic_index < self.total_samples:
             raise IndexError("synthetic index is outside the configured run")
@@ -216,17 +196,13 @@ class RecipeSampler:
         rng = np.random.default_rng(seed)
         per_background = int(self.synthesis["samples_per_background"])
         background = self.samples[synthetic_index // per_background]
-        requested = (
-            requested_level_override
-            if requested_level_override is not None
-            else self._requested_level(rng)
+        mode = (
+            synthesis_mode_override
+            if synthesis_mode_override is not None
+            else self._synthesis_mode(rng)
         )
-        if requested not in {"definite", "possible", "observation_only"}:
-            raise InputContractError(f"invalid requested-level override: {requested}")
-        assets = self._select_assets(rng, requested, background.sample_id)
-        min_scale, max_scale = map(
-            float, self.synthesis["placement_scale_fraction"]
-        )
+        assets = self._select_assets(rng, mode, background.sample_id)
+        min_scale, max_scale = map(float, self.synthesis["placement_scale_fraction"])
         min_center, max_center = map(float, self.synthesis["center_fraction"])
         min_rotation, max_rotation = map(float, self.synthesis["rotation_degrees"])
         min_strength, max_strength = map(float, self.synthesis["residual_strength"])
@@ -239,6 +215,7 @@ class RecipeSampler:
                 asset_id=asset.asset_id,
                 donor_sample_id=asset.source_sample_id,
                 semantic_factors=asset.semantic_factors,
+                semantic_factor_scores=dict(asset.semantic_factor_scores),
                 center_x_fraction=float(rng.uniform(min_center, max_center)),
                 center_y_fraction=float(rng.uniform(min_center, max_center)),
                 roi_size=self._bucket_size(
@@ -254,18 +231,10 @@ class RecipeSampler:
             "brightness": float(rng.uniform(*self.observation_config["brightness"])),
             "contrast": float(rng.uniform(*self.observation_config["contrast"])),
             "gamma": float(rng.uniform(*self.observation_config["gamma"])),
-            "white_balance_r": float(
-                rng.uniform(*self.observation_config["white_balance"])
-            ),
-            "white_balance_g": float(
-                rng.uniform(*self.observation_config["white_balance"])
-            ),
-            "white_balance_b": float(
-                rng.uniform(*self.observation_config["white_balance"])
-            ),
-            "noise_std": float(
-                rng.uniform(*self.observation_config["gaussian_noise_std"])
-            ),
+            "white_balance_r": float(rng.uniform(*self.observation_config["white_balance"])),
+            "white_balance_g": float(rng.uniform(*self.observation_config["white_balance"])),
+            "white_balance_b": float(rng.uniform(*self.observation_config["white_balance"])),
+            "noise_std": float(rng.uniform(*self.observation_config["gaussian_noise_std"])),
             "apply_blur": bool(
                 rng.random() < float(self.observation_config["blur_probability"])
             ),
@@ -274,7 +243,7 @@ class RecipeSampler:
             synthetic_id=synthetic_id,
             synthetic_index=synthetic_index,
             background_sample_id=background.sample_id,
-            requested_evidence_level=requested,
+            synthesis_mode=mode,
             recipe_seed=seed,
             attempt=attempt,
             placements=placements,

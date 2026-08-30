@@ -1,0 +1,148 @@
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from eafd_raw_synthesis.constants import FACTORS
+from eafd_raw_synthesis.errors import RawSynthesisError
+from eafd_raw_synthesis.writer import AsyncRunWriter
+
+
+class WriterContractTests(unittest.TestCase):
+    def _assert_write_fails(
+        self,
+        *,
+        masks: np.ndarray,
+        levels: dict[str, str | None],
+        total_mask: np.ndarray,
+        total_level: str | None,
+        message: str,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            writer = AsyncRunWriter(
+                Path(directory) / "run",
+                workers=1,
+                image_format="png",
+                mask_polarity="black_foreground",
+            )
+            writer.submit(
+                record={"synthetic_id": "syn_invalid"},
+                rgb=np.full((*total_mask.shape, 3), 0.5, dtype=np.float32),
+                factor_masks=masks,
+                factor_levels=levels,
+                total_mask=total_mask,
+                total_level=total_level,
+            )
+            with self.assertRaisesRegex(RawSynthesisError, message):
+                writer.close({"schema_version": "test"})
+
+    def test_only_retained_levelled_masks_are_written(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "run"
+            masks = np.zeros((4, 16, 16), dtype=bool)
+            masks[1, 2:12, 3:13] = True
+            levels = {"C": None, "F": "L", "G": None, "D": None}
+            writer = AsyncRunWriter(
+                output,
+                workers=1,
+                image_format="png",
+                mask_polarity="black_foreground",
+            )
+            writer.submit(
+                record={"synthetic_id": "syn_test"},
+                rgb=np.full((16, 16, 3), 0.5, dtype=np.float32),
+                factor_masks=masks,
+                factor_levels=levels,
+                total_mask=masks.any(axis=0),
+                total_level="L",
+            )
+            writer.close({"schema_version": "test"})
+            files = {path.name for path in (output / "masks").iterdir()}
+            self.assertEqual(files, {"syn_test_F_L.png", "syn_test_EAFD_L.png"})
+            record = json.loads(
+                (output / "synthetic_manifest.jsonl").read_text().strip()
+            )
+            self.assertEqual(record["mask_status"]["C"], "omitted_below_0.25")
+            self.assertEqual(record["mask_status"]["F"], "emitted")
+            self.assertEqual(set(record["mask_paths"]), {"F", "EAFD"})
+
+    def test_only_h_m_l_levels_are_accepted(self) -> None:
+        masks = np.zeros((4, 16, 16), dtype=bool)
+        masks[1, 2:12, 3:13] = True
+        levels = {"C": None, "F": "High", "G": None, "D": None}
+        self._assert_write_fails(
+            masks=masks,
+            levels=levels,
+            total_mask=masks.any(axis=0),
+            total_level="L",
+            message="invalid F level",
+        )
+        levels["F"] = "L"
+        self._assert_write_fails(
+            masks=masks,
+            levels=levels,
+            total_mask=masks.any(axis=0),
+            total_level="High",
+            message="invalid EAFD level",
+        )
+
+    def test_retained_factor_and_eafd_masks_must_be_nonempty(self) -> None:
+        masks = np.zeros((4, 16, 16), dtype=bool)
+        self._assert_write_fails(
+            masks=masks,
+            levels={"C": "L", "F": None, "G": None, "D": None},
+            total_mask=masks.any(axis=0),
+            total_level=None,
+            message="retained C mask is empty",
+        )
+        self._assert_write_fails(
+            masks=masks,
+            levels={factor: None for factor in FACTORS},
+            total_mask=masks.any(axis=0),
+            total_level="L",
+            message="retained EAFD mask is empty",
+        )
+
+    def test_omitted_factor_mask_must_be_empty(self) -> None:
+        masks = np.zeros((4, 16, 16), dtype=bool)
+        masks[2, 4:8, 4:8] = True
+        self._assert_write_fails(
+            masks=masks,
+            levels={factor: None for factor in FACTORS},
+            total_mask=masks.any(axis=0),
+            total_level="L",
+            message="subthreshold G mask is nonempty",
+        )
+
+    def test_eafd_must_be_exact_factor_union(self) -> None:
+        masks = np.zeros((4, 16, 16), dtype=bool)
+        masks[1, 2:12, 3:13] = True
+        wrong_total = masks.any(axis=0)
+        wrong_total[0, 0] = True
+        self._assert_write_fails(
+            masks=masks,
+            levels={"C": None, "F": "L", "G": None, "D": None},
+            total_mask=wrong_total,
+            total_level="L",
+            message="EAFD is not the exact factor union",
+        )
+
+    def test_d_must_be_a_subset_of_f(self) -> None:
+        masks = np.zeros((4, 16, 16), dtype=bool)
+        masks[1, 2:6, 2:6] = True
+        masks[3, 8:12, 8:12] = True
+        self._assert_write_fails(
+            masks=masks,
+            levels={"C": None, "F": "L", "G": None, "D": "L"},
+            total_mask=masks.any(axis=0),
+            total_level="L",
+            message="D is not a subset of F",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

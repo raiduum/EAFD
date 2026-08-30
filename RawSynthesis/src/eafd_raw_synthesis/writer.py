@@ -10,7 +10,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
-from .constants import FACTORS, OVERALL_MASK
+from .constants import FACTORS, LEVELS, OVERALL_MASK
 from .errors import RawSynthesisError
 from .mask_io import save_binary_mask
 from .utils import sha256_file, write_json_atomic
@@ -51,8 +51,64 @@ class AsyncRunWriter:
         synthetic_id: str,
         rgb: np.ndarray,
         factor_masks: np.ndarray,
+        factor_levels: dict[str, str | None],
         total_mask: np.ndarray,
+        total_level: str | None,
     ) -> dict[str, Any]:
+        masks = np.asarray(factor_masks, dtype=bool)
+        total = np.asarray(total_mask, dtype=bool)
+        if masks.ndim != 3 or masks.shape[0] != len(FACTORS):
+            raise RawSynthesisError(
+                f"factor masks must have shape (4, H, W): {synthetic_id}"
+            )
+        if total.ndim != 2 or masks.shape[1:] != total.shape:
+            raise RawSynthesisError(
+                f"factor and EAFD mask dimensions differ: {synthetic_id}"
+            )
+        rgb_values = np.asarray(rgb)
+        if (
+            rgb_values.ndim != 3
+            or rgb_values.shape[2] != 3
+            or rgb_values.shape[:2] != total.shape
+        ):
+            raise RawSynthesisError(
+                f"RGB and mask dimensions differ: {synthetic_id}"
+            )
+        if set(factor_levels) != set(FACTORS):
+            raise RawSynthesisError(
+                f"factor levels must define exactly C/F/G/D: {synthetic_id}"
+            )
+        for index, factor in enumerate(FACTORS):
+            level = factor_levels[factor]
+            if level is not None and level not in LEVELS:
+                raise RawSynthesisError(
+                    f"invalid {factor} level {level!r}: {synthetic_id}"
+                )
+            nonempty = bool(masks[index].any())
+            if level is None and nonempty:
+                raise RawSynthesisError(
+                    f"subthreshold {factor} mask is nonempty: {synthetic_id}"
+                )
+            if level is not None and not nonempty:
+                raise RawSynthesisError(
+                    f"retained {factor} mask is empty: {synthetic_id}"
+                )
+        if total_level is not None and total_level not in LEVELS:
+            raise RawSynthesisError(
+                f"invalid EAFD level {total_level!r}: {synthetic_id}"
+            )
+        if np.any(masks[3] & ~masks[1]):
+            raise RawSynthesisError(f"D is not a subset of F: {synthetic_id}")
+        exact_union = masks.any(axis=0)
+        if not np.array_equal(exact_union, total):
+            raise RawSynthesisError(f"EAFD is not the exact factor union: {synthetic_id}")
+        if total_level is None and exact_union.any():
+            raise RawSynthesisError(
+                f"subthreshold EAFD mask is nonempty: {synthetic_id}"
+            )
+        if total_level is not None and not exact_union.any():
+            raise RawSynthesisError(f"retained EAFD mask is empty: {synthetic_id}")
+
         extension = "jpg" if self.image_format in {"jpg", "jpeg"} else "png"
         image_relative = Path("images") / f"{synthetic_id}.{extension}"
         image_path = self.temporary / image_relative
@@ -64,28 +120,41 @@ class AsyncRunWriter:
             image.save(image_path, format="PNG", compress_level=3)
         mask_paths: dict[str, str] = {}
         mask_hashes: dict[str, str] = {}
+        mask_status: dict[str, str] = {}
         for index, factor in enumerate(FACTORS):
-            relative = Path("masks") / f"{synthetic_id}_{factor}.png"
+            level = factor_levels[factor]
+            if level is None:
+                mask_status[factor] = "omitted_below_0.25"
+                continue
+            relative = Path("masks") / f"{synthetic_id}_{factor}_{level}.png"
             save_binary_mask(
                 self.temporary / relative,
-                factor_masks[index],
+                masks[index],
                 polarity=self.mask_polarity,
             )
             mask_paths[factor] = relative.as_posix()
             mask_hashes[factor] = sha256_file(self.temporary / relative)
-        total_relative = Path("masks") / f"{synthetic_id}_{OVERALL_MASK}.png"
-        save_binary_mask(
-            self.temporary / total_relative,
-            total_mask,
-            polarity=self.mask_polarity,
-        )
-        mask_paths[OVERALL_MASK] = total_relative.as_posix()
-        mask_hashes[OVERALL_MASK] = sha256_file(self.temporary / total_relative)
+            mask_status[factor] = "emitted"
+        if total_level is None:
+            mask_status[OVERALL_MASK] = "omitted_below_0.25"
+        else:
+            total_relative = (
+                Path("masks") / f"{synthetic_id}_{OVERALL_MASK}_{total_level}.png"
+            )
+            save_binary_mask(
+                self.temporary / total_relative,
+                total,
+                polarity=self.mask_polarity,
+            )
+            mask_paths[OVERALL_MASK] = total_relative.as_posix()
+            mask_hashes[OVERALL_MASK] = sha256_file(self.temporary / total_relative)
+            mask_status[OVERALL_MASK] = "emitted"
         return {
             "image_path": image_relative.as_posix(),
             "image_sha256": sha256_file(image_path),
             "mask_paths": mask_paths,
             "mask_sha256": mask_hashes,
+            "mask_status": mask_status,
         }
 
     def _drain_one(self) -> None:
@@ -104,14 +173,18 @@ class AsyncRunWriter:
         record: dict[str, Any],
         rgb: np.ndarray,
         factor_masks: np.ndarray,
+        factor_levels: dict[str, str | None],
         total_mask: np.ndarray,
+        total_level: str | None,
     ) -> None:
         future = self.executor.submit(
             self._write_files,
             record["synthetic_id"],
             np.array(rgb, copy=True),
             np.array(factor_masks, copy=True),
+            dict(factor_levels),
             np.array(total_mask, copy=True),
+            total_level,
         )
         self.pending.append((future, record))
         if len(self.pending) >= self.maximum_pending:
@@ -131,11 +204,14 @@ class AsyncRunWriter:
             self.temporary.replace(self.destination)
             return self.destination
         except Exception:
-            self.executor.shutdown(wait=False, cancel_futures=True)
-            if not self.manifest_handle.closed:
-                self.manifest_handle.close()
-            failed = self.temporary.with_name(f"{self.temporary.name}.failed")
-            if self.temporary.exists() and not failed.exists():
-                self.temporary.replace(failed)
+            self.abort()
             raise
 
+    def abort(self) -> None:
+        """Close resources and preserve an incomplete run for diagnosis."""
+        self.executor.shutdown(wait=True, cancel_futures=True)
+        if not self.manifest_handle.closed:
+            self.manifest_handle.close()
+        failed = self.temporary.with_name(f"{self.temporary.name}.failed")
+        if self.temporary.exists() and not failed.exists():
+            self.temporary.replace(failed)

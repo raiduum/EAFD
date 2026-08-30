@@ -1,32 +1,59 @@
 from __future__ import annotations
 
+import math
+import json
 import re
-from pathlib import Path
+from collections import defaultdict
+from pathlib import Path, PurePath
 from typing import Any
 
 import numpy as np
 from PIL import Image, ImageOps
 from scipy import ndimage
 
-from .constants import ALL_MASK_TYPES, FACTORS, IMAGE_EXTENSIONS, OVERALL_MASK
+from .constants import (
+    ALL_MASK_TYPES,
+    FACTORS,
+    IMAGE_EXTENSIONS,
+    OVERALL_MASK,
+    SPECIMEN_ROI_POLICY,
+)
 from .errors import InputContractError
-from .evidence import evaluate_connected_microcrack
-from .mask_io import decode_binary_mask
+from .evidence import (
+    aggregate_score,
+    area_score,
+    evaluate_connected_microcrack,
+    score_level,
+)
+from .mask_io import decode_binary_mask, load_specimen_roi
 from .records import MaskRecord, ParsedName, RawSampleRecord
-from .regions import grouped_regions
-from .utils import relative_posix, sha256_file, stable_digest, write_json_atomic
+from .specimen_roi import load_production_specimen_roi, specimen_roi_sha256
+from .utils import read_json, relative_posix, sha256_file, stable_digest, write_json_atomic
 
 
 _SAMPLE = r"(?P<sample>-?\d+_\d+_\d+)"
-_FACTOR = "|".join(re.escape(value) for value in ALL_MASK_TYPES)
+_FACTOR = "|".join(ALL_MASK_TYPES)
 _MASK_RE = re.compile(
-    rf"^{_SAMPLE}_(?P<factor>{_FACTOR})_"
-    r"(?P<confidence>Low|Medium|High)"
-    r"(?:_(?P<confirmation>Not_Confirmed|Confirmed))?$",
-    re.IGNORECASE,
+    rf"^{_SAMPLE}_(?P<factor>{_FACTOR})_(?P<level>H|M|L)$"
 )
 _ORIGINAL_RE = re.compile(rf"^{_SAMPLE}$")
 _COPY_RE = re.compile(r"^(?P<base>.*)\((?P<copy>\d+)\)$")
+_LEGACY_TOKENS = (
+    "paste_film_continuity_loss",
+    "plate_layer_delamination",
+    "granulation_powdering",
+    "connected_microcracks",
+    "irregular_surface_loss",
+    "early_frost_damage_area",
+)
+_UNIFORM_PROVENANCE_KEYS = (
+    "run_id",
+    "method",
+    "algorithm_version",
+    "label_provenance_policy",
+    "pipeline_contract_sha256",
+    "model_policy_sha256",
+)
 
 
 def parse_flat_filename(path: str | Path) -> ParsedName:
@@ -34,36 +61,25 @@ def parse_flat_filename(path: str | Path) -> ParsedName:
     if source.suffix.lower() not in IMAGE_EXTENSIONS:
         raise InputContractError(f"UNSUPPORTED_EXTENSION: {source.name}")
     logical_stem = source.stem
-    copy_index: int | None = None
-    copy_match = _COPY_RE.fullmatch(logical_stem)
-    if copy_match:
-        logical_stem = copy_match.group("base")
-        copy_index = int(copy_match.group("copy"))
-
     mask_match = _MASK_RE.fullmatch(logical_stem)
     if mask_match:
         sample_id = mask_match.group("sample")
         temperature, condition, specimen = (int(part) for part in sample_id.split("_"))
-        factor = mask_match.group("factor").lower()
-        confirmation = mask_match.group("confirmation")
-        if confirmation is not None:
-            confirmation = confirmation.lower()
-        if factor != OVERALL_MASK and confirmation is not None:
-            raise InputContractError(
-                f"CONFIRMATION_ON_FACTOR_MASK: {source.name}; confirmation is overall-only"
-            )
         return ParsedName(
             role="mask",
             sample_id=sample_id,
             temperature_c=temperature,
             condition_token=condition,
             specimen_token=specimen,
-            factor=factor,
-            confidence=mask_match.group("confidence").lower(),
-            confirmation=confirmation,
-            copy_index=copy_index,
+            factor=mask_match.group("factor"),
+            level=mask_match.group("level"),
         )
 
+    copy_index: int | None = None
+    copy_match = _COPY_RE.fullmatch(logical_stem)
+    if copy_match:
+        logical_stem = copy_match.group("base")
+        copy_index = int(copy_match.group("copy"))
     original_match = _ORIGINAL_RE.fullmatch(logical_stem)
     if original_match:
         sample_id = original_match.group("sample")
@@ -79,6 +95,13 @@ def parse_flat_filename(path: str | Path) -> ParsedName:
     raise InputContractError(f"UNRECOGNIZED_FILENAME: {source.name}")
 
 
+def _safe_filename(value: Any, field: str) -> str:
+    name = str(value or "")
+    if not name or PurePath(name).name != name or "/" in name or "\\" in name:
+        raise InputContractError(f"UNSAFE_{field.upper()}: {name!r}")
+    return name
+
+
 def _image_metadata(path: Path) -> tuple[int, int, str]:
     try:
         with Image.open(path) as opened:
@@ -90,33 +113,160 @@ def _image_metadata(path: Path) -> tuple[int, int, str]:
     return width, height, mode
 
 
-def _valid_components(
-    factor: str,
-    binary: np.ndarray,
-    config: dict[str, Any],
-) -> int:
-    if not binary.any():
-        return 0
-    if factor == "connected_microcracks":
-        return int(
-            evaluate_connected_microcrack(binary, config["evidence"])[
-                "qualifying_component_count"
-            ]
+def _manifest_path(
+    root: Path, config: dict[str, Any], annotation_manifest_path: str | Path | None
+) -> Path:
+    if annotation_manifest_path is not None:
+        path = Path(annotation_manifest_path).resolve()
+    else:
+        path = root / str(
+            config["index"].get(
+                "annotation_manifest_filename", "EAFD_all_mask_manifest.json"
+            )
         )
-    if factor == OVERALL_MASK:
-        _, count = ndimage.label(
-            binary, structure=np.ones((3, 3), dtype=np.uint8)
+        if not path.is_file():
+            alternatives = sorted(root.glob("EAFD_*_mask_manifest.json"))
+            if len(alternatives) == 1:
+                path = alternatives[0]
+            elif len(alternatives) > 1:
+                raise InputContractError(
+                    "AMBIGUOUS_ANNOTATION_MANIFEST: pass --annotation-manifest"
+                )
+    if not path.is_file():
+        raise InputContractError(
+            "ANNOTATION_MANIFEST_REQUIRED: pass --annotation-manifest or place "
+            f"EAFD_all_mask_manifest.json in {root}"
         )
-        return int(count)
-    return len(
-        grouped_regions(
-            binary,
-            grouping_gap_pixels=int(
-                config["assets"]["grouping_gap_pixels"][factor]
-            ),
-            minimum_pixels=int(config["assets"]["minimum_pixels"][factor]),
+    return path
+
+
+def _expected_level(score: float) -> str | None:
+    if not math.isfinite(score) or not 0.0 <= score <= 1.0:
+        raise InputContractError(f"INVALID_SCORE: {score!r}")
+    return score_level(score)
+
+
+def _specimen_pixel_count(rows: list[dict[str, Any]]) -> int | None:
+    estimates: list[int] = []
+    for row in rows:
+        for count_key, ratio_key in (
+            ("emitted_black_pixel_count", "emitted_black_pixel_ratio_specimen"),
+            ("candidate_black_pixel_count", "candidate_black_pixel_ratio_specimen"),
+        ):
+            count = int(row.get(count_key, 0) or 0)
+            ratio = float(row.get(ratio_key, 0.0) or 0.0)
+            if count > 0 and ratio > 0.0:
+                estimates.append(int(round(count / ratio)))
+    if not estimates:
+        return None
+    if max(estimates) - min(estimates) > 1:
+        raise InputContractError("INCONSISTENT_SPECIMEN_DENOMINATOR")
+    return int(round(sum(estimates) / len(estimates)))
+
+
+def _validate_attested_dino_roi(
+    root: Path,
+    rows: list[dict[str, Any]],
+    *,
+    expected_size: tuple[int, int],
+    expected_raw_sha256: str,
+) -> tuple[str, str]:
+    """Validate the DINO QA artifact without using it as production geometry."""
+    paths: set[str] = set()
+    hashes: set[str] = set()
+    for row in rows:
+        try:
+            dependency = json.loads(str(row["dependency_attestation_json"]))
+            dino = dependency["dino"]
+            paths.add(str(dino["specimen_roi_path"]))
+            hashes.add(str(dino["specimen_roi_sha256"]))
+            if (
+                str(dino["raw_sha256"]) != expected_raw_sha256
+                or int(dino["width"]) != expected_size[0]
+                or int(dino["height"]) != expected_size[1]
+            ):
+                raise InputContractError("DINO_DEPENDENCY_ATTESTATION_MISMATCH")
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise InputContractError(
+                f"DINO_DEPENDENCY_ATTESTATION_MISSING: "
+                f"{row.get('raw_filename', '')}"
+            ) from exc
+    if len(paths) != 1 or len(hashes) != 1:
+        raise InputContractError("NON_UNIFORM_SPECIMEN_ROI_ATTESTATION")
+    attested_path = Path(next(iter(paths)))
+    roi_path = attested_path
+    if (
+        not roi_path.is_file()
+        or not roi_path.resolve().is_relative_to(root.resolve())
+    ) and ".eafd_batch" in attested_path.parts:
+        index = attested_path.parts.index(".eafd_batch")
+        roi_path = root.joinpath(*attested_path.parts[index:])
+    if (
+        not roi_path.is_file()
+        or not roi_path.resolve().is_relative_to(root.resolve())
+    ):
+        raise InputContractError(
+            f"DINO_QA_SPECIMEN_ROI_MISSING: {attested_path}"
         )
+    expected_hash = next(iter(hashes))
+    actual_hash = sha256_file(roi_path)
+    if actual_hash != expected_hash:
+        raise InputContractError(f"DINO_QA_SPECIMEN_ROI_HASH_MISMATCH: {roi_path}")
+    # Decode strictly to prove the sealed dependency artifact is still valid.
+    # Its pixels are QA-only and must never define or clip synthesis geometry.
+    load_specimen_roi(roi_path, expected_size=expected_size)
+    path_value = (
+        relative_posix(roi_path, root)
+        if roi_path.resolve().is_relative_to(root.resolve())
+        else roi_path.resolve().as_posix()
     )
+    return path_value, actual_hash
+
+
+def _uniform_dependency_attestation(
+    rows: list[dict[str, Any]], raw_filename: str
+) -> dict[str, Any]:
+    attestations: list[dict[str, Any]] = []
+    for row in rows:
+        try:
+            parsed = json.loads(str(row["dependency_attestation_json"]))
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise InputContractError(
+                f"DEPENDENCY_ATTESTATION_MISSING: {raw_filename}"
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise InputContractError(
+                f"DEPENDENCY_ATTESTATION_INVALID: {raw_filename}"
+            )
+        attestations.append(parsed)
+    digests = {stable_digest(attestation) for attestation in attestations}
+    if len(digests) != 1:
+        raise InputContractError(
+            f"NON_UNIFORM_DEPENDENCY_ATTESTATION: {raw_filename}"
+        )
+    return attestations[0]
+
+
+def _validate_uniform_provenance(rows: list[dict[str, Any]]) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for key in _UNIFORM_PROVENANCE_KEYS:
+        values = {str(row.get(key, "")) for row in rows}
+        if len(values) != 1:
+            raise InputContractError(f"NON_UNIFORM_PROVENANCE: {key}")
+        result[key] = next(iter(values))
+    for required in ("run_id", "method", "algorithm_version", "model_policy_sha256"):
+        if not result[required]:
+            raise InputContractError(f"MISSING_PROVENANCE: {required}")
+    if not result["method"].startswith("automatic"):
+        raise InputContractError("NON_AUTOMATIC_PROVENANCE")
+    policy = result["label_provenance_policy"]
+    if policy and policy != "uniform_automatic_no_reviewed_output_override":
+        raise InputContractError(
+            f"UNSUPPORTED_LABEL_PROVENANCE_POLICY: {policy}"
+        )
+    if any(str(row.get("reference_source_sha256", "")) for row in rows):
+        raise InputContractError("REVIEWED_OVERRIDE_NOT_ALLOWED")
+    return result
 
 
 def index_raw_folder(
@@ -124,196 +274,446 @@ def index_raw_folder(
     *,
     config: dict[str, Any],
     manifest_path: str | Path | None = None,
+    annotation_manifest_path: str | Path | None = None,
 ) -> dict[str, Any]:
     root = Path(raw_root).resolve()
     if not root.is_dir():
         raise InputContractError(f"raw root is not a directory: {root}")
-    grouped: dict[str, dict[str, Any]] = {}
-    errors: list[str] = []
-    candidates = sorted(
-        (
-            path
-            for path in root.iterdir()
-            if path.is_file()
-            and not path.name.startswith(".")
-            and path.suffix.lower() in IMAGE_EXTENSIONS
-        ),
-        key=lambda path: path.name.casefold(),
-    )
-    for path in candidates:
-        try:
-            parsed = parse_flat_filename(path)
-        except InputContractError as exc:
-            errors.append(str(exc))
-            continue
-        group = grouped.setdefault(
-            parsed.sample_id, {"original": None, "masks": {}}
-        )
-        if parsed.role == "original":
-            if group["original"] is not None:
-                errors.append(
-                    f"DUPLICATE_SOURCE: {parsed.sample_id}: "
-                    f"{group['original'][0].name}, {path.name}"
-                )
-            else:
-                group["original"] = (path, parsed)
-        else:
-            assert parsed.factor is not None
-            if parsed.factor in group["masks"]:
-                previous = group["masks"][parsed.factor][0]
-                errors.append(
-                    f"DUPLICATE_MASK: {parsed.sample_id}/{parsed.factor}: "
-                    f"{previous.name}, {path.name}"
-                )
-            else:
-                group["masks"][parsed.factor] = (path, parsed)
+    annotation_path = _manifest_path(root, config, annotation_manifest_path)
+    rows = read_json(annotation_path)
+    if not isinstance(rows, list) or not rows:
+        raise InputContractError("ANNOTATION_MANIFEST_MUST_BE_NONEMPTY_ARRAY")
+    if not all(isinstance(row, dict) for row in rows):
+        raise InputContractError("ANNOTATION_MANIFEST_ROWS_MUST_BE_OBJECTS")
+    provenance = _validate_uniform_provenance(rows)
 
-    for sample_id, group in grouped.items():
-        if group["original"] is None:
-            errors.append(f"MISSING_SOURCE: {sample_id}")
-        missing = sorted(set(ALL_MASK_TYPES) - set(group["masks"]))
-        if missing and bool(config["index"]["strict_complete"]):
-            errors.append(f"MISSING_MASK: {sample_id}: {', '.join(missing)}")
-    if errors:
-        raise InputContractError("\n".join(sorted(errors)))
+    grouped: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+    for row in rows:
+        raw_filename = _safe_filename(row.get("raw_filename"), "raw_filename")
+        factor = str(row.get("factor", ""))
+        if factor not in ALL_MASK_TYPES:
+            raise InputContractError(f"INVALID_FACTOR: {raw_filename}: {factor!r}")
+        if factor in grouped[raw_filename]:
+            raise InputContractError(f"DUPLICATE_ANNOTATION_ROW: {raw_filename}/{factor}")
+        grouped[raw_filename][factor] = row
 
+    expected_files: set[str] = set(grouped)
+    expected_masks: set[str] = set()
     samples: list[RawSampleRecord] = []
-    file_fingerprint_rows: list[dict[str, str]] = []
-    for sample_id in sorted(grouped):
-        group = grouped[sample_id]
-        if group["original"] is None:
-            continue
-        image_path, parsed_image = group["original"]
+    sample_ids: set[str] = set()
+    fingerprint_rows: list[dict[str, str]] = [
+        {
+            "path": relative_posix(annotation_path, root)
+            if annotation_path.is_relative_to(root)
+            else annotation_path.as_posix(),
+            "sha256": sha256_file(annotation_path),
+        }
+    ]
+    for raw_filename in sorted(grouped, key=str.casefold):
+        factor_rows = grouped[raw_filename]
+        if set(factor_rows) != set(ALL_MASK_TYPES):
+            missing = sorted(set(ALL_MASK_TYPES) - set(factor_rows))
+            extra = sorted(set(factor_rows) - set(ALL_MASK_TYPES))
+            raise InputContractError(
+                f"INCOMPLETE_ANNOTATION_ROWS: {raw_filename}: missing={missing}, extra={extra}"
+            )
+        image_path = root / raw_filename
+        if not image_path.is_file():
+            raise InputContractError(f"MISSING_SOURCE: {raw_filename}")
+        parsed_image = parse_flat_filename(image_path)
+        if parsed_image.role != "original":
+            raise InputContractError(f"RAW_FILENAME_IS_NOT_ORIGINAL: {raw_filename}")
+        if parsed_image.sample_id in sample_ids:
+            raise InputContractError(
+                f"DUPLICATE_SOURCE: {parsed_image.sample_id}"
+            )
+        sample_ids.add(parsed_image.sample_id)
         image_width, image_height, image_mode = _image_metadata(image_path)
         image_hash = sha256_file(image_path)
-        file_fingerprint_rows.append(
-            {"path": relative_posix(image_path, root), "sha256": image_hash}
+        fingerprint_rows.append({"path": raw_filename, "sha256": image_hash})
+        sample_rows = list(factor_rows.values())
+        dependency_attestation = _uniform_dependency_attestation(
+            sample_rows, raw_filename
+        )
+        try:
+            deepcrack = dependency_attestation["deepcrack"]
+            attested_c_score = float(deepcrack["score"])
+            attested_c_raw_sha256 = str(deepcrack["raw_sha256"])
+            attested_c_width = int(deepcrack["width"])
+            attested_c_height = int(deepcrack["height"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise InputContractError(
+                f"C_DEPENDENCY_ATTESTATION_INVALID: {raw_filename}"
+            ) from exc
+        if (
+            not math.isfinite(attested_c_score)
+            or not 0.0 <= attested_c_score <= 1.0
+            or attested_c_raw_sha256 != image_hash
+            or attested_c_width != image_width
+            or attested_c_height != image_height
+        ):
+            raise InputContractError(
+                f"C_DEPENDENCY_ATTESTATION_MISMATCH: {raw_filename}"
+            )
+        dino_roi_path, dino_roi_hash = _validate_attested_dino_roi(
+            root,
+            sample_rows,
+            expected_size=(image_width, image_height),
+            expected_raw_sha256=image_hash,
+        )
+        specimen_roi = load_production_specimen_roi(
+            image_path,
+            expected_size=(image_width, image_height),
+        )
+        specimen_roi_hash = specimen_roi_sha256(specimen_roi)
+        inferred_pixels = _specimen_pixel_count(sample_rows)
+        specimen_pixels = int(np.count_nonzero(specimen_roi))
+        if specimen_pixels <= 0:
+            raise InputContractError(
+                f"PRODUCTION_SPECIMEN_ROI_EMPTY: {raw_filename}"
+            )
+        if inferred_pixels is not None and inferred_pixels != specimen_pixels:
+            raise InputContractError(
+                f"SPECIMEN_DENOMINATOR_ROI_MISMATCH: {raw_filename}: "
+                f"manifest={inferred_pixels}, production_roi={specimen_pixels}"
+            )
+        fingerprint_rows.append(
+            {"path": f"dino_qa:{dino_roi_path}", "sha256": dino_roi_hash}
+        )
+        fingerprint_rows.append(
+            {
+                "path": (
+                    f"derived_roi:{raw_filename}:"
+                    f"{SPECIMEN_ROI_POLICY['policy_id']}"
+                ),
+                "sha256": specimen_roi_hash,
+            }
         )
         decoded: dict[str, np.ndarray] = {}
         mask_records: dict[str, MaskRecord] = {}
+        candidate_specimen_fractions: dict[str, float] = {}
+
         for factor in ALL_MASK_TYPES:
-            if factor not in group["masks"]:
-                continue
-            mask_path, parsed_mask = group["masks"][factor]
-            mask = decode_binary_mask(
-                mask_path,
-                expected_size=(image_width, image_height),
-                config=config["index"],
+            row = factor_rows[factor]
+            score = float(row.get("score"))
+            if factor == "C" and not math.isclose(
+                score, attested_c_score, rel_tol=0.0, abs_tol=1e-12
+            ):
+                raise InputContractError(
+                    f"C_SCORE_ATTESTATION_MISMATCH: {raw_filename}"
+                )
+            expected_level = _expected_level(score)
+            level_value = str(row.get("level", "") or "")
+            level = level_value or None
+            status = str(row.get("status", ""))
+            for key, expected in (
+                ("raw_width", image_width),
+                ("raw_height", image_height),
+            ):
+                if int(row.get(key, -1)) != expected:
+                    raise InputContractError(
+                        f"MANIFEST_DIMENSION_MISMATCH: {raw_filename}/{factor}/{key}"
+                    )
+            if str(row.get("raw_source_sha256", "")) != image_hash:
+                raise InputContractError(
+                    f"RAW_HASH_MISMATCH: {raw_filename}/{factor}"
+                )
+
+            is_emitted = expected_level is not None
+            mask_name = str(row.get("mask_filename", "") or "")
+            mask_hash = str(row.get("mask_sha256", "") or "")
+            candidate_count = int(row.get("candidate_black_pixel_count", 0) or 0)
+            candidate_fraction = float(
+                row.get("candidate_black_pixel_ratio_specimen", 0.0) or 0.0
             )
-            decoded[factor] = mask.binary
-            black_count = int(np.count_nonzero(mask.binary))
-            _, component_count = ndimage.label(
-                mask.binary,
-                structure=np.ones((3, 3), dtype=np.uint8),
+            if (
+                candidate_count < 0
+                or not math.isfinite(candidate_fraction)
+                or not 0.0 <= candidate_fraction <= 1.0
+                or not math.isclose(
+                    candidate_fraction,
+                    candidate_count / float(specimen_pixels),
+                    rel_tol=0.0,
+                    abs_tol=1.0 / specimen_pixels,
+                )
+            ):
+                raise InputContractError(
+                    f"CANDIDATE_SPECIMEN_RATIO_MISMATCH: {raw_filename}/{factor}"
+                )
+            # The integer count and production specimen ROI define the physical
+            # area ratio. The manifest float is retained only as a consistency
+            # check so rounding cannot move a sample across H/M/L boundaries.
+            candidate_specimen_fractions[factor] = (
+                candidate_count / float(specimen_pixels)
             )
-            valid_count = _valid_components(factor, mask.binary, config)
-            state = (
-                "empty"
-                if black_count == 0
-                else "valid"
-                if valid_count > 0
-                else "nonempty_no_valid_component"
+            if is_emitted:
+                if level != expected_level:
+                    raise InputContractError(
+                        f"LEVEL_SCORE_MISMATCH: {raw_filename}/{factor}: {score} -> {level!r}"
+                    )
+                if status != "staged":
+                    raise InputContractError(
+                        f"INVALID_RETAINED_STATUS: {raw_filename}/{factor}: {status!r}"
+                    )
+                expected_name = f"{parsed_image.sample_id}_{factor}_{level}.png"
+                if _safe_filename(mask_name, "mask_filename") != expected_name:
+                    raise InputContractError(
+                        f"MASK_FILENAME_MISMATCH: {raw_filename}/{factor}: {mask_name!r}"
+                    )
+                mask_path = root / mask_name
+                if not mask_path.is_file():
+                    raise InputContractError(f"MISSING_RETAINED_MASK: {mask_name}")
+                expected_masks.add(mask_name)
+                decoded_mask = decode_binary_mask(
+                    mask_path,
+                    expected_size=(image_width, image_height),
+                    config=config["index"],
+                )
+                binary = decoded_mask.binary
+                actual_hash = sha256_file(mask_path)
+                if actual_hash != mask_hash:
+                    raise InputContractError(f"MASK_HASH_MISMATCH: {mask_name}")
+                black_count = int(np.count_nonzero(binary))
+                if black_count == 0:
+                    raise InputContractError(f"RETAINED_MASK_EMPTY: {mask_name}")
+                if black_count != int(row.get("emitted_black_pixel_count", -1)):
+                    raise InputContractError(f"MASK_PIXEL_COUNT_MISMATCH: {mask_name}")
+                if black_count != candidate_count:
+                    raise InputContractError(
+                        f"CANDIDATE_EMITTED_COUNT_MISMATCH: {raw_filename}/{factor}"
+                    )
+                path_value: str | None = mask_name
+                sha_value: str | None = actual_hash
+                mode: str | None = decoded_mask.mode
+                ambiguous = decoded_mask.ambiguous_pixel_count
+                fingerprint_rows.append({"path": mask_name, "sha256": actual_hash})
+            else:
+                if level is not None or status != "omitted_below_0.25":
+                    raise InputContractError(
+                        f"OMISSION_CONTRACT_MISMATCH: {raw_filename}/{factor}"
+                    )
+                if mask_name or mask_hash:
+                    raise InputContractError(
+                        f"OMITTED_MASK_HAS_FILE_METADATA: {raw_filename}/{factor}"
+                    )
+                if (
+                    int(row.get("emitted_black_pixel_count", 0) or 0) != 0
+                    or float(
+                        row.get("emitted_black_pixel_ratio_specimen", 0.0) or 0.0
+                    )
+                    != 0.0
+                ):
+                    raise InputContractError(
+                        f"OMITTED_MASK_HAS_EMITTED_PIXELS: {raw_filename}/{factor}"
+                    )
+                for candidate_level in ("H", "M", "L"):
+                    stale = root / (
+                        f"{parsed_image.sample_id}_{factor}_{candidate_level}.png"
+                    )
+                    if stale.exists():
+                        raise InputContractError(f"OMITTED_MASK_FILE_EXISTS: {stale.name}")
+                binary = np.zeros((image_height, image_width), dtype=bool)
+                black_count = 0
+                path_value = None
+                sha_value = None
+                mode = None
+                ambiguous = 0
+
+            decoded[factor] = binary
+            if black_count:
+                _, component_count = ndimage.label(
+                    binary, structure=np.ones((3, 3), dtype=np.uint8)
+                )
+                component_count = int(component_count)
+            else:
+                component_count = 0
+            declared_components = int(
+                row.get("emitted_connected_component_count", 0) or 0
             )
-            mask_hash = sha256_file(mask_path)
-            file_fingerprint_rows.append(
-                {"path": relative_posix(mask_path, root), "sha256": mask_hash}
+            if component_count != declared_components:
+                raise InputContractError(
+                    f"MASK_COMPONENT_COUNT_MISMATCH: {raw_filename}/{factor}"
+                )
+            if factor == "C" and black_count:
+                crack_geometry = evaluate_connected_microcrack(
+                    binary, config["scoring"]["c_geometry"]
+                )
+                valid_component_count = int(
+                    crack_geometry["qualifying_component_count"]
+                )
+                if not crack_geometry["passed"]:
+                    raise InputContractError(
+                        f"C_GEOMETRY_INVALID: {raw_filename}"
+                    )
+            else:
+                valid_component_count = component_count
+            declared_specimen_fraction = float(
+                row.get("emitted_black_pixel_ratio_specimen", 0.0) or 0.0
             )
+            if not math.isfinite(declared_specimen_fraction) or not math.isclose(
+                declared_specimen_fraction,
+                black_count / float(specimen_pixels),
+                rel_tol=0.0,
+                abs_tol=1.0 / specimen_pixels,
+            ):
+                raise InputContractError(
+                    f"SPECIMEN_RATIO_MISMATCH: {raw_filename}/{factor}"
+                )
+            within_specimen_count = int(np.count_nonzero(binary & specimen_roi))
+            outside_specimen_count = black_count - within_specimen_count
+            if outside_specimen_count:
+                raise InputContractError(
+                    f"MASK_OUTSIDE_PRODUCTION_SPECIMEN_ROI: "
+                    f"{raw_filename}/{factor}: {outside_specimen_count}"
+                )
             mask_records[factor] = MaskRecord(
                 factor=factor,
-                path=relative_posix(mask_path, root),
-                sha256=mask_hash,
-                width=mask.width,
-                height=mask.height,
-                mode=mask.mode,
-                confidence=str(parsed_mask.confidence),
-                confirmation=parsed_mask.confirmation,
+                path=path_value,
+                sha256=sha_value,
+                width=image_width,
+                height=image_height,
+                mode=mode,
+                score=score,
+                level=level,
+                status=status,
+                is_emitted=is_emitted,
                 black_pixel_count=black_count,
-                black_fraction=black_count / float(image_width * image_height),
-                ambiguous_pixel_count=mask.ambiguous_pixel_count,
-                connected_component_count=int(component_count),
-                valid_component_count=valid_count,
+                black_pixel_count_within_specimen=within_specimen_count,
+                outside_specimen_pixel_count=outside_specimen_count,
+                black_fraction_image=black_count / float(image_width * image_height),
+                black_fraction_specimen=declared_specimen_fraction,
+                ambiguous_pixel_count=ambiguous,
+                connected_component_count=component_count,
+                valid_component_count=valid_component_count,
                 is_empty=black_count == 0,
-                state=state,
+                state="valid" if black_count else "omitted_below_0.25",
             )
 
-        annotation_complete = set(mask_records) == set(ALL_MASK_TYPES)
-        warnings: list[str] = []
-        any_black = any(record.black_pixel_count > 0 for record in mask_records.values())
-        source_role = "clean" if annotation_complete and not any_black else "damaged"
-        if annotation_complete:
-            factor_union = np.logical_or.reduce([decoded[name] for name in FACTORS])
-            overall = decoded[OVERALL_MASK]
-            if factor_union.any() and not overall.any():
-                raise InputContractError(
-                    f"FACTOR_WITH_EMPTY_OVERALL: {sample_id}"
-                )
-            if overall.any() and not factor_union.any():
-                warnings.append("OVERALL_WITHOUT_FACTOR_ATTRIBUTION")
-            if factor_union.any() and overall.any():
-                expanded_overall = ndimage.binary_dilation(
-                    overall,
-                    structure=np.ones((3, 3), dtype=bool),
-                    iterations=1,
-                )
-                outside = int(np.count_nonzero(factor_union & ~expanded_overall))
-                outside_fraction = outside / float(np.count_nonzero(factor_union))
-                if outside_fraction > float(
-                    config["index"]["overall_union_missing_tolerance"]
-                ):
-                    warnings.append(
-                        f"FACTOR_OUTSIDE_OVERALL:{outside_fraction:.6f}"
-                    )
-            overall_record = mask_records[OVERALL_MASK]
-            crack_record = mask_records["connected_microcracks"]
-            if (
-                overall_record.confirmation == "confirmed"
-                and crack_record.valid_component_count == 0
+        for factor in ("F", "G", "D"):
+            expected_score = area_score(candidate_specimen_fractions[factor], factor)
+            promoted_f_for_d = (
+                factor == "F"
+                and mask_records["D"].is_emitted
+                and expected_score < 0.25
+                and math.isclose(mask_records["F"].score, 0.25, abs_tol=1e-12)
+            )
+            if not promoted_f_for_d and not math.isclose(
+                mask_records[factor].score,
+                expected_score,
+                rel_tol=0.0,
+                abs_tol=float(config["index"]["area_score_validation_tolerance"]),
             ):
-                warnings.append("CONFIRMED_WITHOUT_VALID_CRACK")
-        else:
-            warnings.append("INCOMPLETE_ANNOTATION")
-
+                raise InputContractError(
+                    f"FACTOR_AREA_SCORE_MISMATCH: {raw_filename}/{factor}"
+                )
+            if (
+                not promoted_f_for_d
+                and score_level(expected_score) != mask_records[factor].level
+            ):
+                raise InputContractError(
+                    f"FACTOR_AREA_LEVEL_MISMATCH: {raw_filename}/{factor}: "
+                    f"area_score={expected_score} -> "
+                    f"{score_level(expected_score)!r}, declared="
+                    f"{mask_records[factor].level!r}"
+                )
+        expected_eafd_score = aggregate_score(
+            {factor: mask_records[factor].score for factor in FACTORS}
+        )
+        if not math.isclose(
+            mask_records[OVERALL_MASK].score,
+            expected_eafd_score,
+            rel_tol=0.0,
+            abs_tol=1e-12,
+        ):
+            raise InputContractError(f"EAFD_SCORE_MISMATCH: {raw_filename}")
+        factor_union = np.logical_or.reduce([decoded[factor] for factor in FACTORS])
+        if not np.array_equal(factor_union, decoded[OVERALL_MASK]):
+            raise InputContractError(f"EAFD_NOT_EXACT_FACTOR_UNION: {raw_filename}")
+        if np.any(decoded["D"] & ~decoded["F"]):
+            raise InputContractError(f"D_NOT_SUBSET_OF_F: {raw_filename}")
+        source_role = (
+            "damaged" if mask_records[OVERALL_MASK].is_emitted else "clean"
+        )
         samples.append(
             RawSampleRecord(
-                sample_id=sample_id,
+                sample_id=parsed_image.sample_id,
                 temperature_c=parsed_image.temperature_c,
                 condition_token=parsed_image.condition_token,
                 specimen_token=parsed_image.specimen_token,
-                image_path=relative_posix(image_path, root),
+                image_path=raw_filename,
                 image_sha256=image_hash,
                 image_width=image_width,
                 image_height=image_height,
                 image_mode=image_mode,
+                specimen_roi_policy_id=str(SPECIMEN_ROI_POLICY["policy_id"]),
+                specimen_roi_sha256=specimen_roi_hash,
+                specimen_pixel_count=specimen_pixels,
                 source_copy_index=parsed_image.copy_index,
                 masks=mask_records,
                 source_role=source_role,
-                annotation_complete=annotation_complete,
-                warnings=tuple(sorted(warnings)),
+                annotation_complete=True,
+                warnings=(),
             )
         )
 
+    physical_images = {
+        path.name
+        for path in root.iterdir()
+        if path.is_file()
+        and not path.name.startswith(".")
+        and path.suffix.lower() in IMAGE_EXTENSIONS
+    }
+    legacy = sorted(
+        name for name in physical_images if any(token in name for token in _LEGACY_TOKENS)
+    )
+    if legacy:
+        raise InputContractError("LEGACY_MASK_FILES_PRESENT: " + ", ".join(legacy))
+    unindexed = sorted(physical_images - expected_files - expected_masks)
+    for name in unindexed:
+        try:
+            parsed = parse_flat_filename(name)
+        except InputContractError:
+            continue
+        if parsed.role == "original":
+            raise InputContractError(f"UNMANIFESTED_SOURCE: {name}")
+        raise InputContractError(f"UNINDEXED_MASK_FILE: {name}")
+
+    scoring_policy = dict(config["scoring"])
     manifest = {
-        "schema_version": "eafd.raw_manifest.v1",
-        "dataset_fingerprint": stable_digest(sorted(file_fingerprint_rows, key=lambda x: x["path"])),
+        "schema_version": "eafd.raw_manifest.v2",
+        "dataset_fingerprint": stable_digest(
+            {
+                "files": sorted(fingerprint_rows, key=lambda item: item["path"]),
+                "factor_order": list(FACTORS),
+                "scoring_policy": scoring_policy,
+                "specimen_roi_policy": SPECIMEN_ROI_POLICY,
+            }
+        ),
         "index_config_fingerprint": stable_digest(config["index"]),
+        "scoring_policy": scoring_policy,
+        "scoring_policy_fingerprint": stable_digest(scoring_policy),
+        "specimen_roi_policy": dict(SPECIMEN_ROI_POLICY),
+        "specimen_roi_policy_fingerprint": stable_digest(SPECIMEN_ROI_POLICY),
         "raw_root": root.as_posix(),
+        "annotation_manifest_path": annotation_path.as_posix(),
+        "annotation_manifest_sha256": sha256_file(annotation_path),
+        "annotation_provenance": provenance,
         "factor_order": list(FACTORS),
         "overall_mask": OVERALL_MASK,
         "samples": [sample.to_dict() for sample in samples],
         "summary": {
             "sample_count": len(samples),
-            "clean_background_count": sum(
-                sample.source_role == "clean" for sample in samples
+            "clean_background_count": sum(sample.source_role == "clean" for sample in samples),
+            "damaged_background_count": sum(sample.source_role == "damaged" for sample in samples),
+            "emitted_mask_count": sum(
+                record.is_emitted for sample in samples for record in sample.masks.values()
             ),
-            "damaged_background_count": sum(
-                sample.source_role == "damaged" for sample in samples
+            "omitted_mask_count": sum(
+                not record.is_emitted for sample in samples for record in sample.masks.values()
             ),
+            "unindexed_image_files": unindexed,
             "donor_asset_factor_counts": {
-                factor: sum(
-                    sample.masks.get(factor) is not None
-                    and sample.masks[factor].valid_component_count > 0
-                    for sample in samples
-                )
+                factor: sum(sample.masks[factor].is_emitted for sample in samples)
                 for factor in FACTORS
             },
         },
@@ -321,4 +721,3 @@ def index_raw_folder(
     if manifest_path is not None:
         write_json_atomic(manifest_path, manifest)
     return manifest
-

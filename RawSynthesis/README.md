@@ -1,148 +1,190 @@
-# EAFD RawSynthesis
+# EAFD Raw Synthesis
 
-`RawSynthesis` is a new, independent image-only synthesis pipeline. It does not
-call or modify the legacy procedural generator in `Dataset/`. It learns no
-labels from temperature, filenames, or experiment metadata. Those fields are
-used only to pair files and preserve provenance.
+`eafd-raw-synth` builds deterministic synthetic RGB data from the current EAFD
+four-factor masks. Version 0.3 is a breaking contract update: legacy five-factor
+names, annotation-confidence labels, confirmation suffixes, and the
+`definite/possible` C gate are not supported.
 
-## Input contract
+## Authoritative input contract
 
-Put every source photograph and all six RGB masks in one flat directory. A
-complete sample contains one source image, five factor masks, and one overall
-early-freeze-damage mask:
+Every raw directory must contain an authoritative mask manifest. Use
+`EAFD_all_mask_manifest.json` by default or pass another file with
+`--annotation-manifest`. The manifest, not filename discovery, is the label
+authority. When the default name is absent, one unique
+`EAFD_*_mask_manifest.json` file is auto-discovered (including the Ambiguous
+dataset manifest). It must contain exactly five logical rows per original:
 
-```text
--5_9_20(2).jpg
--5_9_20_paste_film_continuity_loss_Medium.png
--5_9_20_plate_layer_delamination_Low.png
--5_9_20_granulation_powdering_Medium.png
--5_9_20_connected_microcracks_Medium.png
--5_9_20_irregular_surface_loss_Medium.png
--5_9_20_early_frost_damage_area_Medium_Confirmed.png
-```
+| Code | Meaning |
+|---|---|
+| `C` | connected microcracks |
+| `F` | paste/film continuity loss |
+| `G` | granulation and powdering |
+| `D` | delamination and irregular surface loss |
+| `EAFD` | exact union of retained `C/F/G/D` masks |
 
-The trailing upload collision marker, such as `(1)` or `(2)`, is removed only
-from the canonical sample ID and retained as provenance. `Low`, `Medium`, and
-`High` are annotation confidence, not damage severity. `Confirmed` and
-`Not_Confirmed` are valid only on the overall mask.
-
-Masks are strict RGB binary images:
-
-- damage foreground: RGB `(0, 0, 0)`;
-- background: RGB `(255, 255, 255)`;
-- source and all masks must have identical dimensions after EXIF orientation;
-- missing is never interpreted as empty;
-- a present all-white mask is empty and creates no factor asset.
-
-An image is a verified clean background only when all six supplied masks are
-empty. Temperature is not used for this decision. Every technically valid Raw
-image is also eligible as a synthesis background, including already damaged
-images. Existing Raw masks are carried through and combined with injected masks.
-
-## Pipeline
-
-1. `index`: deterministically pair files and validate binary masks.
-2. `build-assets`: cluster the original black pixels, estimate healthy local
-   context, and store relative log-luminance/log-chroma damage changes, hard
-   semantic planes, and a blend alpha. Overlapping factor masks become
-   multi-factor assets so the same donor appearance is not injected repeatedly.
-3. `generate`: choose every Raw image as a background, sample deterministic
-   recipes, and composite fixed-size batches with PyTorch.
-4. `write`: asynchronously write RGB images, five factor masks, the overall
-   mask, replay recipes, provenance, and evidence results.
-
-The GPU compositor transforms only tight ROI buckets. It does not allocate a
-full output-sized sampling grid for every factor asset. RGB is accumulated in
-linear color; semantic masks remain hard binary planes. Raw, injected, and final
-visible masks are kept separate internally.
-
-## Target-relative color harmonization
-
-The compositor never pastes a donor's absolute RGB, brightness, white balance,
-or saturation. For each damage asset it measures only the change from the
-donor's estimated healthy surface:
+Example retained files:
 
 ```text
-relative luminance = log(damaged luminance / healthy luminance)
-relative chroma     = damaged log-chroma - healthy log-chroma
+-5_9_20.jpg
+-5_9_20_C_M.png
+-5_9_20_F_H.png
+-5_9_20_G_M.png
+-5_9_20_D_L.png
+-5_9_20_EAFD_H.png
+EAFD_all_mask_manifest.json
 ```
 
-Those relative changes are reconstructed on the recipient background's own
-linear-RGB luminance and chroma. The recipient therefore remains the color and
-illumination reference, while the real damage morphology and its relative
-darkening or discoloration are retained. Chroma is reduced toward neutral only
-when necessary to prevent gamut clipping, and zero-alpha pixels remain exactly
-the recipient background before observation augmentation.
+Levels are score bands, not annotation confidence:
 
-Brightness, contrast, gamma, white-balance, blur, and noise augmentation is
-applied afterward to the completed image as one global camera observation. It
-therefore cannot create a donor/background color seam. Asset banks created by
-the earlier absolute-residual format must be rebuilt; the harmonized format is
-`eafd.factor_asset_bank.v2`.
+```text
+score >= 0.75             H
+0.50 <= score < 0.75     M
+0.25 <= score < 0.50     L
+score < 0.25              omitted_below_0.25 (no physical mask file)
+```
+
+The indexer only materializes a zero mask when the authoritative manifest proves
+that the row is `omitted_below_0.25`. A missing retained file is an error.
+
+Indexing verifies raw/mask hashes and dimensions, strict RGB black/white masks,
+integer-count-derived score bands, uniform automatic provenance and dependency
+attestations, detector-attested C scores, `D` as a subset of `F`, and
+pixel-exact `EAFD == C | F | G | D`. Legacy mask files are rejected.
+Unmanifested original images and stale current-contract masks are also fatal;
+unrelated diagnostic images remain listed as warnings.
+The DINO specimen ROI path and SHA sealed in each row's dependency attestation
+are still required and verified, but that file is a QA-only model artifact and
+is never used as synthesis geometry. The authoritative specimen surface is
+regenerated from the immutable RGB with the fixed production nominal-envelope
+policy (`production_nominal_radial_ellipse_v1`): radial boundary detection on a
+512-pixel working image, ellipse fitting, and nearest-neighbour restoration to
+the raw dimensions. The contract pins OpenCV 4.13.0 (package build 4.13.0.92)
+so this geometry remains pixel-reproducible across installations. Its canonical
+digest and pixel count are sealed in the raw
+manifest and rechecked whenever the sample is consumed. The production ROI
+must exactly reproduce the manifest's specimen-area denominator, and every
+stored factor/EAFD pixel must be inside it. A mismatch is fatal; the tool never
+expands, clips, or otherwise edits authoritative label geometry to make it fit.
+
+## Scoring contract
+
+For `F/G/D`, synthetic scores are recalculated from the final visible mask area
+divided by the regenerated production nominal ROI area, using the production
+knots:
+
+```text
+F: 0.18, 0.42, 0.525, 0.65
+G: 0.18, 0.425, 0.53, 0.65
+D: 0.07, 0.235, 0.34, 0.45
+```
+
+Because retained `D` geometry must remain inside `F`, a retained D plane also
+promotes its containing F plane to the minimum L score when area scoring alone
+would otherwise omit F.
+
+`C` is detector-derived and cannot be reconstructed from area alone. The
+synthetic policy preserves the maximum contributing source C score only when a
+valid connected C geometry remains visible (`C_source_max_after_geometry_gate_v1`).
+C is strong positive evidence but is never a mandatory gate; H/M/L can be
+produced from `F/G/D` without C.
+
+Scores below 0.25 are zeroed before aggregation:
+
+```text
+logit(P) = -1.28
+           + 2.92 C + 1.85 F + 0.80 G + 1.44 D
+           + 0.80 (C * F) + 0.80 (C * G)
+P = sigmoid(logit(P))
+```
+
+The resulting `P` uses the same H/M/L/omission thresholds. Output `EAFD` is
+always rebuilt as the exact union of the retained factor masks; it is not a
+separate high-confidence subset.
 
 ## Installation
 
-Install the PyTorch build that matches the server CUDA version first, then:
-
 ```bash
 cd RawSynthesis
-python -m pip install -e .
+python -m pip install -e '.[gpu,test]'
 ```
 
-For a CPU-only functional check, install a CPU PyTorch build and pass
-`--device cpu`. Production configuration requires CUDA by default.
+Use the Torch build appropriate for the target CUDA environment. CPU mode is
+available for validation and small smoke tests.
 
 ## Commands
 
-Inspect and index a flat folder:
+Validate and index:
 
 ```bash
-eafd-raw-synth --config configs/default.yaml index \
-  --raw-dir /data/eafd/raw_flat \
-  --manifest /data/eafd/work/raw_manifest.json
+eafd-raw-synth --device cpu index \
+  --raw-dir /data/Frozen \
+  --annotation-manifest /data/Frozen/EAFD_all_mask_manifest.json \
+  --manifest /work/raw_manifest.json
 ```
 
-Build reusable visual factor assets:
+Index and build the four-plane asset bank:
 
 ```bash
-eafd-raw-synth --config configs/default.yaml build-assets \
-  --manifest /data/eafd/work/raw_manifest.json \
-  --output /data/eafd/work/asset_bank
+eafd-raw-synth prepare \
+  --raw-dir /data/Frozen \
+  --annotation-manifest /data/Frozen/EAFD_all_mask_manifest.json \
+  --work-dir /work/eafd
 ```
 
-Generate the complete configured training set:
+Generate a range:
 
 ```bash
-eafd-raw-synth --config configs/default.yaml generate \
-  --manifest /data/eafd/work/raw_manifest.json \
-  --asset-bank /data/eafd/work/asset_bank \
-  --output /data/eafd/generated/run_001
+eafd-raw-synth generate \
+  --manifest /work/eafd/raw_manifest.json \
+  --asset-bank /work/eafd/asset_bank \
+  --output /output/run_001 \
+  --start-index 0 --count 1000
 ```
 
-Or run all stages:
+Or run preparation and generation together:
 
 ```bash
-eafd-raw-synth --config configs/default.yaml run \
-  --raw-dir /data/eafd/raw_flat \
-  --work-dir /data/eafd/work/run_001 \
-  --output /data/eafd/generated/run_001
+eafd-raw-synth run \
+  --raw-dir /data/Frozen \
+  --annotation-manifest /data/Frozen/EAFD_all_mask_manifest.json \
+  --work-dir /work/eafd \
+  --output /output/run_001
 ```
 
-The default count is `number of Raw images × samples_per_background`, so every
-Raw image is used equally as a synthesis recipient. The factor bank uses every
-mask that contains a valid visual component.
+`inject` recipes select one or more real C/F/G/D assets without imposing a C
+companion rule. `no_injection` changes only observation conditions; it does not
+force a clean label when the background is already damaged. All final labels
+are derived after compositing.
 
-## Evidence contract
+## Output and schema versions
 
-- `definite` recipes inject one or two connected-microcrack assets and at least
-  one non-crack companion;
-- `possible` recipes use non-crack factors without injecting a crack;
-- a requested definite result is retried if the final visible crack fails the
-  connected-component gate or its companion disappears;
-- a failed definite result is written for review, never silently downgraded;
-- final validation and test data are expected to be new real photographs and
-  are not part of this synthesis pipeline.
+Only retained masks are written:
 
-The model-training input is RGB only. Masks are supervision outputs. Filename,
-temperature, confidence, confirmation, donor identity, and recipes must never be
-fed to the inference model.
+```text
+images/syn_<dataset>_<index>.png
+masks/syn_<dataset>_<index>_C_M.png
+masks/syn_<dataset>_<index>_F_H.png
+masks/syn_<dataset>_<index>_EAFD_H.png
+synthetic_manifest.jsonl
+run_summary.json
+```
+
+Current incompatible schemas are:
+
+```text
+eafd.raw_manifest.v2
+eafd.factor_asset_bank.v3
+eafd.synthetic_record.v2
+eafd.synthesis_run_summary.v2
+```
+
+Asset banks and raw manifests from earlier versions must be rebuilt. Synthetic records preserve
+factor scores and levels, EAFD score and level, source-score snapshots,
+specimen pixel count, scoring policy IDs, recipes, and file hashes for replay
+and audit. The run summary also stores the full effective configuration, seed,
+and its stable fingerprint. Raw manifests also seal the exact index, scoring,
+production specimen-ROI, and C-geometry policies. Raw RGB, retained masks,
+DINO QA dependency artifacts, and NPZ factor assets are hash-checked again when
+they are consumed; the production ROI is regenerated and its canonical digest
+is rechecked. Post-index mutation therefore fails instead of silently changing
+a run.

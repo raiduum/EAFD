@@ -12,23 +12,27 @@ class ParsedName:
     condition_token: int
     specimen_token: int
     factor: str | None = None
-    confidence: str | None = None
-    confirmation: str | None = None
+    level: str | None = None
     copy_index: int | None = None
 
 
 @dataclass(frozen=True)
 class MaskRecord:
     factor: str
-    path: str
-    sha256: str
+    path: str | None
+    sha256: str | None
     width: int
     height: int
-    mode: str
-    confidence: str
-    confirmation: str | None
+    mode: str | None
+    score: float
+    level: str | None
+    status: str
+    is_emitted: bool
     black_pixel_count: int
-    black_fraction: float
+    black_pixel_count_within_specimen: int
+    outside_specimen_pixel_count: int
+    black_fraction_image: float
+    black_fraction_specimen: float
     ambiguous_pixel_count: int
     connected_component_count: int
     valid_component_count: int
@@ -50,6 +54,9 @@ class RawSampleRecord:
     image_width: int
     image_height: int
     image_mode: str
+    specimen_roi_policy_id: str
+    specimen_roi_sha256: str
+    specimen_pixel_count: int
     source_copy_index: int | None
     masks: dict[str, MaskRecord]
     source_role: str
@@ -83,15 +90,18 @@ class AssetRecord:
     asset_kind: str
     source_sample_id: str
     source_mask_path: str
-    confidence: str
-    confidence_weight: float
+    source_level: str
+    source_score: float
+    sampling_weight: float
+    semantic_factor_scores: dict[str, float]
     path: str
+    sha256: str
     source_bbox_xyxy: tuple[int, int, int, int]
     source_pixel_count: int
     source_width: int
     source_height: int
     normalized_size: int
-    source_area_fraction: float
+    source_specimen_area_fraction: float
     semantic_pixel_counts: dict[str, int]
     overlap_fractions: dict[str, float]
 
