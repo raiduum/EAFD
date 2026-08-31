@@ -146,13 +146,13 @@ class CrossDatasetPipelineTests(unittest.TestCase):
                 (root / "out" / "synthetic_manifest.jsonl").read_text()
             )
 
-            self.assertEqual(summary["schema_version"], "eafd.synthesis_run_summary.v3")
+            self.assertEqual(summary["schema_version"], "eafd.synthesis_run_summary.v4")
             self.assertEqual(
                 summary["background_manifest_schema_version"],
                 "eafd.background_manifest.v1",
             )
             self.assertEqual(len(summary["donor_banks"]), 1)
-            self.assertEqual(record["schema_version"], "eafd.synthetic_record.v3")
+            self.assertEqual(record["schema_version"], "eafd.synthetic_record.v4")
             self.assertEqual(record["background_sample_id"], "20_0_1")
             self.assertTrue(record["source_declared_clean"])
             self.assertEqual(
@@ -168,6 +168,116 @@ class CrossDatasetPipelineTests(unittest.TestCase):
                 summary["donor_banks"][0]["bank_fingerprint"],
             )
             self.assertEqual(len(placement["donor_image_sha256"]), 64)
+
+    def test_luminance_toggle_preserves_sampled_masks_and_scores(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            enabled = _config()
+            auxiliary = enabled["harmonization"][
+                "local_luminance_auxiliary"
+            ]
+            auxiliary["reinforce_probability_by_level"] = {
+                "L": 0.999,
+                "M": 0.999,
+                "H": 0.999,
+            }
+            auxiliary["reinforce_delta_lstar_by_level"] = {
+                "L": [1.0, 1.0],
+                "M": [1.0, 1.0],
+                "H": [1.0, 1.0],
+            }
+            auxiliary["local_severity_gamma"] = [1.0, 1.0]
+            disabled = copy.deepcopy(enabled)
+            disabled["harmonization"]["local_luminance_auxiliary"][
+                "enabled"
+            ] = False
+            validate_config(enabled)
+            validate_config(disabled)
+
+            donor_bank = _donor(
+                root / "Frozen",
+                sample_id="-5_0_1",
+                factor="F",
+                width=64,
+                config=enabled,
+            )
+            normal = root / "Normal"
+            normal.mkdir()
+            write_rgb(normal / "20_0_1.png", width=72, height=64)
+            background_work = root / "background_work"
+            prepare_background_manifest(normal, background_work)
+            manifest_path = background_work / "background_manifest.json"
+
+            enabled_summary = generate_dataset(
+                manifest_path,
+                donor_bank,
+                root / "out_enabled",
+                config=enabled,
+                count=1,
+            )
+            disabled_summary = generate_dataset(
+                manifest_path,
+                donor_bank,
+                root / "out_disabled",
+                config=disabled,
+                count=1,
+            )
+            enabled_record = json.loads(
+                (root / "out_enabled" / "synthetic_manifest.jsonl").read_text()
+            )
+            disabled_record = json.loads(
+                (root / "out_disabled" / "synthetic_manifest.jsonl").read_text()
+            )
+
+            self.assertNotEqual(
+                enabled_summary["synthesis_namespace_fingerprint"],
+                disabled_summary["synthesis_namespace_fingerprint"],
+            )
+            self.assertEqual(
+                enabled_summary["sampling_namespace_fingerprint"],
+                disabled_summary["sampling_namespace_fingerprint"],
+            )
+            for key in (
+                "background_sample_id",
+                "factor_scores",
+                "factor_levels",
+                "factor_pixel_counts",
+                "injected_factor_pixel_counts",
+                "final_total_pixel_count",
+                "eafd_score",
+                "eafd_level",
+                "mask_status",
+            ):
+                self.assertEqual(enabled_record[key], disabled_record[key])
+            self.assertEqual(
+                enabled_record["recipe"]["placements"],
+                disabled_record["recipe"]["placements"],
+            )
+            self.assertEqual(
+                enabled_record["recipe"]["observation"],
+                disabled_record["recipe"]["observation"],
+            )
+            self.assertEqual(
+                enabled_record["recipe"]["observation_noise_seed"],
+                disabled_record["recipe"]["observation_noise_seed"],
+            )
+            for factor, enabled_path in enabled_record["mask_paths"].items():
+                disabled_path = disabled_record["mask_paths"][factor]
+                self.assertEqual(
+                    (root / "out_enabled" / enabled_path).read_bytes(),
+                    (root / "out_disabled" / disabled_path).read_bytes(),
+                )
+            self.assertTrue(
+                enabled_record["appearance_augmentation"]["local_luminance"][
+                    "selected_for_reinforcement"
+                ]
+            )
+            self.assertEqual(
+                disabled_record["appearance_augmentation"]["local_luminance"][
+                    "resolution_reason"
+                ],
+                "policy_disabled",
+            )
 
     def test_multiple_donor_bank_order_is_semantically_irrelevant(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

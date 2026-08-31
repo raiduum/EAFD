@@ -55,6 +55,22 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "luminance_log_ratio_clip": [-2.0, 0.7],
         "chroma_log_ratio_clip": [-0.7, 0.7],
         "chroma_strength": 1.0,
+        "local_luminance_auxiliary": {
+            "policy_id": "stochastic_severity_conditioned_lstar_v1",
+            "enabled": True,
+            "reinforce_probability_by_level": {
+                "L": 0.20,
+                "M": 0.35,
+                "H": 0.50,
+            },
+            "reinforce_delta_lstar_by_level": {
+                "L": [0.25, 1.50],
+                "M": [0.50, 3.00],
+                "H": [1.00, 4.50],
+            },
+            "local_severity_gamma": [0.80, 1.20],
+            "total_darkening_headroom_delta_lstar": 4.50,
+        },
     },
     "synthesis": {
         "device": "cuda",
@@ -198,6 +214,81 @@ def validate_config(config: dict[str, Any]) -> None:
     if not chroma_clip[0] <= 0.0 <= chroma_clip[1]:
         raise ConfigurationError(
             "harmonization chroma clip must contain the identity value 0"
+        )
+
+    auxiliary = harmonization["local_luminance_auxiliary"]
+    expected_auxiliary_keys = {
+        "policy_id",
+        "enabled",
+        "reinforce_probability_by_level",
+        "reinforce_delta_lstar_by_level",
+        "local_severity_gamma",
+        "total_darkening_headroom_delta_lstar",
+    }
+    if set(auxiliary) != expected_auxiliary_keys:
+        raise ConfigurationError(
+            "harmonization.local_luminance_auxiliary keys are invalid"
+        )
+    if auxiliary["policy_id"] != "stochastic_severity_conditioned_lstar_v1":
+        raise ConfigurationError("unsupported local luminance auxiliary policy")
+    if not isinstance(auxiliary["enabled"], bool):
+        raise ConfigurationError(
+            "harmonization.local_luminance_auxiliary.enabled must be boolean"
+        )
+    level_order = ("L", "M", "H")
+    probabilities_by_level = auxiliary["reinforce_probability_by_level"]
+    delta_by_level = auxiliary["reinforce_delta_lstar_by_level"]
+    if set(probabilities_by_level) != set(level_order):
+        raise ConfigurationError(
+            "local luminance reinforce probabilities must define L/M/H"
+        )
+    if set(delta_by_level) != set(level_order):
+        raise ConfigurationError(
+            "local luminance delta ranges must define L/M/H"
+        )
+    probabilities = [
+        float(probabilities_by_level[level]) for level in level_order
+    ]
+    if any(not 0.0 <= value < 1.0 for value in probabilities):
+        raise ConfigurationError(
+            "local luminance reinforce probabilities must be in [0, 1)"
+        )
+    if probabilities != sorted(probabilities):
+        raise ConfigurationError(
+            "local luminance reinforce probabilities must not decrease from L to H"
+        )
+    headroom = float(auxiliary["total_darkening_headroom_delta_lstar"])
+    if not 0.0 < headroom <= 5.0:
+        raise ConfigurationError(
+            "local luminance total darkening headroom must be in (0, 5] L*"
+        )
+    delta_ranges: list[tuple[float, float]] = []
+    for level in level_order:
+        value = delta_by_level[level]
+        if not isinstance(value, list) or len(value) != 2:
+            raise ConfigurationError(
+                f"local luminance delta range for {level} must contain two values"
+            )
+        low, high = float(value[0]), float(value[1])
+        if not 0.0 <= low <= high <= headroom:
+            raise ConfigurationError(
+                f"local luminance delta range for {level} must be within headroom"
+            )
+        delta_ranges.append((low, high))
+    if [value[0] for value in delta_ranges] != sorted(
+        value[0] for value in delta_ranges
+    ) or [value[1] for value in delta_ranges] != sorted(
+        value[1] for value in delta_ranges
+    ):
+        raise ConfigurationError(
+            "local luminance delta ranges must not decrease from L to H"
+        )
+    gamma_low, gamma_high = _range(
+        config, "harmonization.local_luminance_auxiliary.local_severity_gamma"
+    )
+    if not 0.5 <= gamma_low <= gamma_high <= 2.0:
+        raise ConfigurationError(
+            "local luminance severity gamma must be within [0.5, 2]"
         )
 
     synthesis = config["synthesis"]

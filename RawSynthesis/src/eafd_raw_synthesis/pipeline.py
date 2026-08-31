@@ -221,10 +221,50 @@ def _recipe_config_fingerprint(config: dict[str, Any]) -> str:
     }
     return stable_digest(
         {
-            "contract": "eafd.recipe_config.v1",
+            "contract": "eafd.recipe_config.v2",
             "config_version": config["version"],
             "seed": config["seed"],
             "harmonization": config["harmonization"],
+            "synthesis": synthesis,
+            "observation": config["observation"],
+            "scoring": config["scoring"],
+        }
+    )
+
+
+def _composition_recipe_config_fingerprint(config: dict[str, Any]) -> str:
+    """Hash controls that affect donor choice, geometry, masks, and observation.
+
+    The local luminance auxiliary is intentionally excluded: toggling that
+    post-score appearance-only policy must not shift the sampled C/F/G/D
+    geometry for the corresponding synthetic index.
+    """
+
+    execution_only = {
+        "device",
+        "require_cuda",
+        "batch_size",
+        "asset_cache_items",
+        "writer_workers",
+        "output_image_format",
+        "output_mask_polarity",
+    }
+    synthesis = {
+        key: value
+        for key, value in config["synthesis"].items()
+        if key not in execution_only
+    }
+    harmonization = {
+        key: value
+        for key, value in config["harmonization"].items()
+        if key != "local_luminance_auxiliary"
+    }
+    return stable_digest(
+        {
+            "contract": "eafd.composition_recipe_config.v1",
+            "config_version": config["version"],
+            "seed": config["seed"],
+            "harmonization": harmonization,
             "synthesis": synthesis,
             "observation": config["observation"],
             "scoring": config["scoring"],
@@ -355,7 +395,22 @@ def _compose_batch(
         [recipe.background_sample_id for recipe in recipes]
     )
     composite = compositor.compose(background_batch, recipes)
-    return composite.cpu_numpy()
+    outputs = composite.cpu_numpy()
+    scoring_results = tuple(
+        _evaluate_result(
+            {key: value[index] for key, value in outputs.items()},
+            recipe=recipe,
+            config=compositor.config,
+        )
+        for index, recipe in enumerate(recipes)
+    )
+    rgb, luminance_metadata = compositor.finalize(
+        composite, scoring_results
+    )
+    outputs["rgb"] = rgb.detach().cpu().permute(0, 2, 3, 1).numpy()
+    outputs["scoring"] = scoring_results
+    outputs["local_luminance_auxiliary"] = luminance_metadata
+    return outputs
 
 
 def _load_background_contract(
@@ -437,18 +492,32 @@ def generate_dataset(
     )
     background_dataset_fingerprint = str(background["dataset_fingerprint"])
     recipe_config_fingerprint = _recipe_config_fingerprint(config)
+    composition_recipe_config_fingerprint = (
+        _composition_recipe_config_fingerprint(config)
+    )
     synthesis_namespace_fingerprint = stable_digest(
         {
-            "contract": "eafd.synthesis_namespace.v2",
+            "contract": "eafd.synthesis_namespace.v3",
             "background_dataset_fingerprint": background_dataset_fingerprint,
             "donor_bank_set_fingerprint": donor_bank_set_fingerprint,
             "recipe_config_fingerprint": recipe_config_fingerprint,
+        }
+    )
+    sampling_namespace_fingerprint = stable_digest(
+        {
+            "contract": "eafd.composition_sampling_namespace.v1",
+            "background_dataset_fingerprint": background_dataset_fingerprint,
+            "donor_bank_set_fingerprint": donor_bank_set_fingerprint,
+            "composition_recipe_config_fingerprint": (
+                composition_recipe_config_fingerprint
+            ),
         }
     )
     sampler = RecipeSampler(
         samples,
         assets,
         dataset_fingerprint=synthesis_namespace_fingerprint,
+        sampling_fingerprint=sampling_namespace_fingerprint,
         background_dataset_fingerprint=background_dataset_fingerprint,
         config=config,
     )
@@ -487,6 +556,14 @@ def generate_dataset(
     writer: AsyncRunWriter | None = None
     level_counts: Counter[str] = Counter()
     donor_usage_by_bank_factor: Counter[tuple[str, str]] = Counter()
+    luminance_mode_counts: Counter[str] = Counter()
+    luminance_support_pixels = 0
+    luminance_added_delta_sum = 0.0
+    luminance_added_delta_max = 0.0
+    luminance_headroom_limited_pixels = 0
+    luminance_selected_reinforcement_count = 0
+    luminance_effect_applied_count = 0
+    luminance_active_pixels = 0
     batch_size = int(config["synthesis"]["batch_size"])
 
     for batch_start in range(start_index, stop, batch_size):
@@ -503,19 +580,36 @@ def generate_dataset(
         for position, synthetic_index in enumerate(indices):
             recipe = recipes[position]
             result = {key: value[position] for key, value in outputs.items()}
-            try:
-                scoring = _evaluate_result(
-                    result,
-                    recipe=recipe,
-                    config=config,
-                )
-            except BaseException:
-                if writer is not None:
-                    writer.abort()
-                raise
+            scoring = result["scoring"]
             gated_visible_contributor_scores = result[
                 "visible_source_factor_scores"
             ]
+            luminance_metadata = result["local_luminance_auxiliary"]
+            luminance_mode_counts[
+                str(luminance_metadata["resolved_mode"])
+            ] += 1
+            luminance_selected_reinforcement_count += int(
+                bool(luminance_metadata["selected_for_reinforcement"])
+            )
+            luminance_effect_applied_count += int(
+                bool(luminance_metadata["effect_applied"])
+            )
+            luminance_active_pixels += int(
+                luminance_metadata["active_pixel_count"]
+            )
+            support_pixels = int(luminance_metadata["support_pixel_count"])
+            luminance_support_pixels += support_pixels
+            luminance_added_delta_sum += (
+                float(luminance_metadata["realized_added_delta_lstar_mean"])
+                * support_pixels
+            )
+            luminance_added_delta_max = max(
+                luminance_added_delta_max,
+                float(luminance_metadata["realized_added_delta_lstar_max"]),
+            )
+            luminance_headroom_limited_pixels += int(
+                luminance_metadata["headroom_limited_pixel_count"]
+            )
             eafd_level = scoring["eafd_level"]
             level_counts[eafd_level or "omitted_below_0.25"] += 1
             factor_counts = {
@@ -534,7 +628,7 @@ def generate_dataset(
                         (placement.donor_bank_id, factor)
                     ] += 1
             record = {
-                "schema_version": "eafd.synthetic_record.v3",
+                "schema_version": "eafd.synthetic_record.v4",
                 "synthetic_id": recipe.synthetic_id,
                 "synthetic_index": synthetic_index,
                 "background_sample_id": recipe.background_sample_id,
@@ -590,6 +684,11 @@ def generate_dataset(
                 "final_total_pixel_count": int(
                     np.count_nonzero(scoring["eafd_mask"])
                 ),
+                "appearance_augmentation": {
+                    "local_luminance": result[
+                        "local_luminance_auxiliary"
+                    ]
+                },
                 "recipe": recipe.to_dict(),
             }
             if writer is None:
@@ -613,7 +712,7 @@ def generate_dataset(
                 raise
 
     summary = {
-        "schema_version": "eafd.synthesis_run_summary.v3",
+        "schema_version": "eafd.synthesis_run_summary.v4",
         "background_manifest_schema_version": background["schema_version"],
         "background_manifest_sha256": background_manifest_sha256,
         "background_dataset_fingerprint": background_dataset_fingerprint,
@@ -626,7 +725,11 @@ def generate_dataset(
         "synthesis_namespace_fingerprint": (
             synthesis_namespace_fingerprint
         ),
+        "sampling_namespace_fingerprint": sampling_namespace_fingerprint,
         "recipe_config_fingerprint": recipe_config_fingerprint,
+        "composition_recipe_config_fingerprint": (
+            composition_recipe_config_fingerprint
+        ),
         "donor_usage_by_bank_factor": {
             bank["bank_fingerprint"]: {
                 factor: donor_usage_by_bank_factor[
@@ -644,6 +747,29 @@ def generate_dataset(
         "run_config": config,
         "eafd_level_counts": dict(sorted(level_counts.items())),
         "scoring_policy": dict(config["scoring"]),
+        "local_luminance_auxiliary": {
+            "policy": dict(
+                config["harmonization"]["local_luminance_auxiliary"]
+            ),
+            "resolved_mode_counts": dict(
+                sorted(luminance_mode_counts.items())
+            ),
+            "selected_for_reinforcement_count": (
+                luminance_selected_reinforcement_count
+            ),
+            "effect_applied_count": luminance_effect_applied_count,
+            "active_pixel_count": luminance_active_pixels,
+            "support_pixel_count": luminance_support_pixels,
+            "realized_added_delta_lstar_max": luminance_added_delta_max,
+            "realized_added_delta_lstar_mean_over_support": (
+                luminance_added_delta_sum / luminance_support_pixels
+                if luminance_support_pixels
+                else 0.0
+            ),
+            "headroom_limited_pixel_count": (
+                luminance_headroom_limited_pixels
+            ),
+        },
         "device": str(compositor.device),
         "batch_size": batch_size,
         "harmonization": dict(config["harmonization"]),

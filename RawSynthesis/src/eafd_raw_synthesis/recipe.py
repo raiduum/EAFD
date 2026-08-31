@@ -57,6 +57,11 @@ class SampleRecipe:
     attempt: int
     placements: tuple[PlacementRecipe, ...]
     observation: dict[str, float | bool]
+    observation_noise_seed: int = 0
+    local_luminance_auxiliary_seed: int = 0
+    local_luminance_selector_unit: float = 1.0
+    local_luminance_magnitude_unit: float = 0.0
+    local_luminance_gamma_unit: float = 0.5
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -65,7 +70,7 @@ class SampleRecipe:
 
 
 class RecipeSampler:
-    """Pure CPU recipe selection keyed only by stable synthetic IDs."""
+    """Pure CPU recipe selection keyed only by stable sampling IDs."""
 
     def __init__(
         self,
@@ -73,6 +78,7 @@ class RecipeSampler:
         assets: Iterable[AssetRecord],
         *,
         dataset_fingerprint: str,
+        sampling_fingerprint: str | None = None,
         background_dataset_fingerprint: str | None = None,
         config: dict[str, Any],
     ) -> None:
@@ -84,6 +90,9 @@ class RecipeSampler:
             sample.sample_id: str(sample.image_sha256) for sample in self.samples
         }
         self.dataset_prefix = dataset_fingerprint[:12]
+        self.sampling_prefix = (
+            sampling_fingerprint or dataset_fingerprint
+        )[:12]
         self.background_dataset_fingerprint = (
             background_dataset_fingerprint or dataset_fingerprint
         )
@@ -108,6 +117,9 @@ class RecipeSampler:
 
     def _synthetic_id(self, index: int) -> str:
         return f"syn_{self.dataset_prefix}_{index:09d}"
+
+    def _sampling_id(self, index: int) -> str:
+        return f"syn_{self.sampling_prefix}_{index:09d}"
 
     @staticmethod
     def _integer_range(rng: np.random.Generator, value: list[int]) -> int:
@@ -270,7 +282,8 @@ class RecipeSampler:
         if not 0 <= synthetic_index < self.total_samples:
             raise IndexError("synthetic index is outside the configured run")
         synthetic_id = self._synthetic_id(synthetic_index)
-        seed = derive_seed(self.run_seed, synthetic_id, "recipe", attempt)
+        sampling_id = self._sampling_id(synthetic_index)
+        seed = derive_seed(self.run_seed, sampling_id, "recipe", attempt)
         rng = np.random.default_rng(seed)
         per_background = int(self.synthesis["samples_per_background"])
         background = self.samples[synthetic_index // per_background]
@@ -321,6 +334,22 @@ class RecipeSampler:
                 rng.random() < float(self.observation_config["blur_probability"])
             ),
         }
+        auxiliary_seed = derive_seed(
+            self.run_seed,
+            sampling_id,
+            "local_luminance_auxiliary",
+            attempt,
+        )
+        observation_noise_seed = derive_seed(
+            self.run_seed,
+            sampling_id,
+            "observation_noise",
+            attempt,
+        )
+        auxiliary_rng = np.random.default_rng(auxiliary_seed)
+        selector_unit, magnitude_unit, gamma_unit = map(
+            float, auxiliary_rng.random(3)
+        )
         return SampleRecipe(
             synthetic_id=synthetic_id,
             synthetic_index=synthetic_index,
@@ -330,4 +359,9 @@ class RecipeSampler:
             attempt=attempt,
             placements=placements,
             observation=observation,
+            observation_noise_seed=observation_noise_seed,
+            local_luminance_auxiliary_seed=auxiliary_seed,
+            local_luminance_selector_unit=selector_unit,
+            local_luminance_magnitude_unit=magnitude_unit,
+            local_luminance_gamma_unit=gamma_unit,
         )

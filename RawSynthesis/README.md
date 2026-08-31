@@ -1,9 +1,10 @@
 # EAFD Raw Synthesis
 
 `eafd-raw-synth` builds deterministic synthetic RGB data from the current EAFD
-four-factor masks. Version 0.4 separates clean recipient backgrounds from
+four-factor masks. Version 0.5 separates clean recipient backgrounds from
 annotated damage donors, supports one or more independently prepared donor
-banks, and records both provenance chains in every run. Legacy five-factor
+banks, adds a bounded stochastic local-luminance auxiliary, and records both
+provenance chains in every run. Legacy five-factor
 names, annotation-confidence labels, confirmation suffixes, and the
 `definite/possible` C gate are not supported.
 
@@ -224,6 +225,45 @@ companion rule. `no_injection` changes only observation conditions; it does not
 force a clean label when the background is already damaged. All final labels
 are derived after compositing.
 
+## Local luminance auxiliary signal
+
+The donor's measured relative luminance/chroma remains the primary appearance
+source. A separate, bounded auxiliary policy can additionally darken a subset
+of synthetic EAFD regions in CIE L*. It is an appearance augmentation only: it
+never creates a factor, changes C/F/G/D scores, changes H/M/L, or participates
+in the EAFD union.
+
+The operation order is fixed:
+
+```text
+donor appearance -> final mask/score retention -> local L* auxiliary ->
+global brightness/contrast/gamma/white-balance/noise/blur
+```
+
+Only the exact final retained **injected** factor support is eligible. The local
+severity field combines final factor scores with the factor-specific soft
+alpha, so overlapping/high-score independent damage receives a stronger
+request. Because D is contractually contained in F, F/D evidence is merged by
+maximum before overlap is evaluated and is never counted twice. Donor
+darkening already present is measured against the recipient background, and
+additional darkening is limited so total pre-observation darkening never gains
+more than 4.5 L* from this policy. The global observation stage remains last,
+so illumination can attenuate or hide the cue.
+
+Defaults deliberately retain counterexamples: only 20% of L, 35% of M, and 50%
+of H outputs are selected for reinforcement. Selected caps are sampled from
+overlapping bounded ranges (`L: 0.25-1.50`, `M: 0.50-3.00`,
+`H: 1.00-4.50 L*`). Selection, magnitude, and local-gamma unit draws use a
+dedicated deterministic recipe seed and are recorded together with realized
+effect statistics. Filenames, temperature, exposure time, and dataset folder
+names are not inputs. Existing donor banks remain compatible because the
+policy is a post-composite operation. The full policy remains part of the
+output/provenance namespace, while a separate composition-sampling namespace
+excludes this appearance-only policy. Consequently, enabled/disabled A/B runs
+have distinct output identities but retain the same donor choices, geometry,
+observation parameters and realized Gaussian-noise draws, masks, and scores for
+each corresponding index.
+
 ## Output and schema versions
 
 Only retained masks are written:
@@ -243,17 +283,19 @@ Current incompatible schemas are:
 eafd.raw_manifest.v3
 eafd.background_manifest.v1
 eafd.factor_asset_bank.v4
-eafd.synthetic_record.v3
-eafd.synthesis_run_summary.v3
+eafd.synthetic_record.v4
+eafd.synthesis_run_summary.v4
 ```
 
 Asset banks from earlier versions must be rebuilt; authoritative annotation
 manifests and masks do not need to be relabeled. Synthetic records preserve
 factor scores and levels, EAFD score and level, source-score snapshots,
-specimen pixel count, scoring policy IDs, recipes, and file hashes for replay
-and audit. Each placement identifies its donor dataset, bank, source image, and
-source asset. The run summary stores the background manifest, ordered donor-bank
-set, full effective configuration, seed, and stable synthesis namespace. Raw
+specimen pixel count, scoring policy IDs, local-luminance selection and realized
+L* statistics, recipes, and file hashes for replay and audit. Each placement
+identifies its donor dataset, bank, source image, and source asset. The run
+summary stores the background manifest, ordered donor-bank set, full effective
+configuration, seed, local-luminance aggregate statistics, and stable synthesis
+namespace. Raw
 RGB, retained masks, sealed production ROI artifacts, DINO QA dependency
 artifacts, and NPZ factor assets are hash-checked again when consumed.
 Post-prepare mutation therefore fails instead of silently changing a run.

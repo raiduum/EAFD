@@ -143,6 +143,59 @@ class RecipeTests(unittest.TestCase):
         self.assertTrue(
             all(placement.semantic_factor_scores for placement in first.placements)
         )
+        self.assertGreater(first.local_luminance_auxiliary_seed, 0)
+        self.assertGreater(first.observation_noise_seed, 0)
+        for value in (
+            first.local_luminance_selector_unit,
+            first.local_luminance_magnitude_unit,
+            first.local_luminance_gamma_unit,
+        ):
+            self.assertGreaterEqual(value, 0.0)
+            self.assertLess(value, 1.0)
+
+    def test_fixed_sampling_namespace_is_invariant_to_luminance_policy(self) -> None:
+        enabled = load_config()
+        enabled["synthesis"]["samples_per_background"] = 1
+        enabled["synthesis"]["injected_asset_count"] = [1, 1]
+        disabled = copy.deepcopy(enabled)
+        disabled["harmonization"]["local_luminance_auxiliary"][
+            "enabled"
+        ] = False
+        samples = (self._sample("20_1_1"),)
+        assets = (self._asset("paste", "F", "0_1_9"),)
+        sampling_fingerprint = "c" * 64
+        enabled_recipe = RecipeSampler(
+            samples,
+            assets,
+            dataset_fingerprint="a" * 64,
+            sampling_fingerprint=sampling_fingerprint,
+            config=enabled,
+        ).sample(0, synthesis_mode_override="inject")
+        disabled_recipe = RecipeSampler(
+            samples,
+            assets,
+            dataset_fingerprint="b" * 64,
+            sampling_fingerprint=sampling_fingerprint,
+            config=disabled,
+        ).sample(0, synthesis_mode_override="inject")
+        self.assertNotEqual(
+            enabled_recipe.synthetic_id, disabled_recipe.synthetic_id
+        )
+        self.assertEqual(enabled_recipe.recipe_seed, disabled_recipe.recipe_seed)
+        self.assertEqual(enabled_recipe.placements, disabled_recipe.placements)
+        self.assertEqual(enabled_recipe.observation, disabled_recipe.observation)
+        self.assertEqual(
+            enabled_recipe.observation_noise_seed,
+            disabled_recipe.observation_noise_seed,
+        )
+        self.assertEqual(
+            enabled_recipe.local_luminance_auxiliary_seed,
+            disabled_recipe.local_luminance_auxiliary_seed,
+        )
+        self.assertEqual(
+            enabled_recipe.local_luminance_selector_unit,
+            disabled_recipe.local_luminance_selector_unit,
+        )
 
     def test_no_injection_mode_has_no_placements(self) -> None:
         config = load_config()
