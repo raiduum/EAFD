@@ -57,8 +57,9 @@ are still required and verified, but that file is a QA-only model artifact and
 is never used as synthesis geometry. The authoritative specimen surface is a
 full-resolution production ROI artifact sealed in every row's dependency
 attestation with its relative path, file hash, canonical geometry hash, pixel
-count, source hash, dimensions, and fixed policy ID
-(`production_nominal_radial_ellipse_v1`). It is generated once in the annotation
+count, source hash, dimensions, fixed policy ID
+(`production_nominal_radial_ellipse_v1`), policy fingerprint, and
+producer-runtime fingerprint. It is generated once in the annotation
 environment by radial boundary detection, ellipse fitting, and nearest-neighbour
 restoration. Consumers never rerun that floating-point geometry because its
 rasterization may differ across CPU architectures. The artifact and all of its
@@ -115,8 +116,15 @@ available for validation and small smoke tests.
 ## Commands
 
 For an older four-factor annotation manifest that predates portable ROI seals,
-run this once in the original annotation environment and use the output
-manifest afterward:
+run this exactly once in the original annotation environment and use the output
+manifest afterward. The source manifest must contain the original pipeline
+runtime and ROI-generator source attestations. The generated geometry must also
+match the independently sealed DINO QA ROI pixel-for-pixel; four known legacy
+localization exceptions are instead bound to their raw-image hash and expected
+canonical geometry hash. The command refuses a runtime/source mismatch, a
+same-area-but-different geometry, an existing seal, an existing output manifest,
+or an existing artifact directory. This prevents a Linux/x86 rerun from
+silently replacing geometry first produced on macOS/ARM (and vice versa):
 
 ```bash
 eafd-raw-synth seal-rois \
@@ -127,14 +135,19 @@ eafd-raw-synth seal-rois \
 
 This writes small authoritative artifacts below
 `.eafd_batch/production_nominal_roi_v1/`. The output manifest is explicit, so
-the command never silently overwrites its input.
+the command never silently overwrites its input. Artifacts are staged in an
+exclusive temporary directory and published only after the complete batch
+passes. The artifact directory must be a new direct child of `.eafd_batch` and
+the output manifest must be a new `.json` file outside `.eafd_batch`. Keep the
+hidden `.eafd_batch` directory with the raw folder when moving the dataset to
+another machine.
 
 Validate and index:
 
 ```bash
 eafd-raw-synth --device cpu index \
   --raw-dir /data/Frozen \
-  --annotation-manifest /data/Frozen/EAFD_all_mask_manifest.json \
+  --annotation-manifest /data/Frozen/EAFD_all_mask_manifest.portable.json \
   --manifest /work/raw_manifest.json
 ```
 
@@ -143,7 +156,7 @@ Index and build the four-plane asset bank:
 ```bash
 eafd-raw-synth prepare \
   --raw-dir /data/Frozen \
-  --annotation-manifest /data/Frozen/EAFD_all_mask_manifest.json \
+  --annotation-manifest /data/Frozen/EAFD_all_mask_manifest.portable.json \
   --work-dir /work/eafd
 ```
 
@@ -162,7 +175,7 @@ Or run preparation and generation together:
 ```bash
 eafd-raw-synth run \
   --raw-dir /data/Frozen \
-  --annotation-manifest /data/Frozen/EAFD_all_mask_manifest.json \
+  --annotation-manifest /data/Frozen/EAFD_all_mask_manifest.portable.json \
   --work-dir /work/eafd \
   --output /output/run_001
 ```

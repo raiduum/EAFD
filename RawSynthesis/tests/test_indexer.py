@@ -104,6 +104,34 @@ class IndexTests(unittest.TestCase):
             self.assertEqual(sample["masks"]["F"]["outside_specimen_pixel_count"], 0)
             self.assertEqual(sample["warnings"], [])
 
+    def test_windows_dependency_path_relocates_on_posix(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            write_complete_sample(root, "20_4_21")
+            original_roi = root / "20_4_21_specimen_roi.png"
+            relocated_roi = (
+                root
+                / ".eafd_batch"
+                / "dino_qa"
+                / "20_4_21_specimen_roi.png"
+            )
+            relocated_roi.parent.mkdir(parents=True, exist_ok=True)
+            original_roi.replace(relocated_roi)
+            manifest_path = root / "EAFD_all_mask_manifest.json"
+            rows = json.loads(manifest_path.read_text())
+            for row in rows:
+                dependency = json.loads(row["dependency_attestation_json"])
+                dependency["dino"]["specimen_roi_path"] = (
+                    r"C:\old\raw\.eafd_batch\dino_qa\20_4_21_specimen_roi.png"
+                )
+                row["dependency_attestation_json"] = json.dumps(
+                    dependency, sort_keys=True
+                )
+            manifest_path.write_text(json.dumps(rows))
+
+            manifest = index_raw_folder(root, config=self.config)
+            self.assertEqual(manifest["summary"]["sample_count"], 1)
+
     def test_nonempty_factor_is_damaged_and_donor(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -153,6 +181,68 @@ class IndexTests(unittest.TestCase):
             manifest_path.write_text(json.dumps(rows))
             with self.assertRaisesRegex(
                 InputContractError, "NON_UNIFORM_DEPENDENCY_ATTESTATION"
+            ):
+                index_raw_folder(root, config=self.config)
+
+    def test_production_roi_generator_provenance_is_required(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            write_complete_sample(root, "20_4_21")
+            manifest_path = root / "EAFD_all_mask_manifest.json"
+            rows = json.loads(manifest_path.read_text())
+            for row in rows:
+                dependency = json.loads(row["dependency_attestation_json"])
+                dependency["production_roi"].pop(
+                    "producer_runtime_fingerprint"
+                )
+                row["dependency_attestation_json"] = json.dumps(
+                    dependency, sort_keys=True
+                )
+            manifest_path.write_text(json.dumps(rows))
+            with self.assertRaisesRegex(
+                InputContractError, "PRODUCTION_ROI_ATTESTATION_MISSING"
+            ):
+                index_raw_folder(root, config=self.config)
+
+    def test_production_roi_policy_fingerprint_is_verified(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            write_complete_sample(root, "20_4_21")
+            manifest_path = root / "EAFD_all_mask_manifest.json"
+            rows = json.loads(manifest_path.read_text())
+            for row in rows:
+                dependency = json.loads(row["dependency_attestation_json"])
+                dependency["production_roi"]["generator_policy_fingerprint"] = (
+                    "0" * 64
+                )
+                row["dependency_attestation_json"] = json.dumps(
+                    dependency, sort_keys=True
+                )
+            manifest_path.write_text(json.dumps(rows))
+            with self.assertRaisesRegex(
+                InputContractError, "PRODUCTION_ROI_ATTESTATION_MISMATCH"
+            ):
+                index_raw_folder(root, config=self.config)
+
+    def test_production_roi_runtime_must_match_annotation_pipeline(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            write_complete_sample(root, "20_4_21")
+            manifest_path = root / "EAFD_all_mask_manifest.json"
+            rows = json.loads(manifest_path.read_text())
+            for row in rows:
+                dependency = json.loads(row["dependency_attestation_json"])
+                runtime = dependency["production_roi"]["producer_runtime"]
+                runtime["machine"] = "forged-architecture"
+                dependency["production_roi"]["producer_runtime_fingerprint"] = (
+                    stable_digest(runtime)
+                )
+                row["dependency_attestation_json"] = json.dumps(
+                    dependency, sort_keys=True
+                )
+            manifest_path.write_text(json.dumps(rows))
+            with self.assertRaisesRegex(
+                InputContractError, "PRODUCTION_ROI_ATTESTATION_MISMATCH"
             ):
                 index_raw_folder(root, config=self.config)
 

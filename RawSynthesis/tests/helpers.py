@@ -8,12 +8,19 @@ import numpy as np
 from PIL import Image
 from scipy import ndimage
 
-from eafd_raw_synthesis.constants import FACTORS, OVERALL_MASK
+from eafd_raw_synthesis.constants import (
+    FACTORS,
+    OVERALL_MASK,
+    SPECIMEN_ROI_ANNOTATION_SOURCE_SHA256,
+    SPECIMEN_ROI_POLICY,
+)
 from eafd_raw_synthesis.evidence import aggregate_score, area_score, score_level
 from eafd_raw_synthesis.specimen_roi import (
     load_production_specimen_roi,
+    production_roi_runtime,
     specimen_roi_sha256,
 )
+from eafd_raw_synthesis.utils import stable_digest
 
 
 def _sha256(path: Path) -> str:
@@ -51,9 +58,7 @@ def write_complete_sample(
     )
     specimen_pixels = int(production_roi.sum())
     roi_path = root / f"{sample_id}_specimen_roi.png"
-    Image.fromarray(np.full((height, width), 255, dtype=np.uint8), mode="L").save(
-        roi_path
-    )
+    Image.fromarray(production_roi.astype(np.uint8) * 255, mode="L").save(roi_path)
     production_roi_path = root / ".eafd_batch" / "production_nominal_roi_v1" / (
         f"{Path(raw_filename).stem}.png"
     )
@@ -86,8 +91,27 @@ def write_complete_sample(
                 "specimen_roi_path": roi_path.resolve().as_posix(),
                 "specimen_roi_sha256": _sha256(roi_path),
             },
+            "pipeline": {
+                "artifacts": {
+                    "specimen_roi": {
+                        "sha256": SPECIMEN_ROI_ANNOTATION_SOURCE_SHA256,
+                    }
+                },
+                "runtime": production_roi_runtime(),
+            },
             "production_roi": {
                 "policy_id": "production_nominal_radial_ellipse_v1",
+                "generator_policy_fingerprint": stable_digest(
+                    SPECIMEN_ROI_POLICY
+                ),
+                "producer_runtime": production_roi_runtime(),
+                "producer_runtime_fingerprint": stable_digest(
+                    production_roi_runtime()
+                ),
+                "producer_runtime_authority": "annotation_pipeline_runtime",
+                "generator_source_sha256": (
+                    SPECIMEN_ROI_ANNOTATION_SOURCE_SHA256
+                ),
                 "path": production_roi_path.relative_to(root).as_posix(),
                 "file_sha256": _sha256(production_roi_path),
                 "canonical_sha256": specimen_roi_sha256(production_roi),

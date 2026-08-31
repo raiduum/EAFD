@@ -4,7 +4,7 @@ import math
 import json
 import re
 from collections import defaultdict
-from pathlib import Path, PurePath
+from pathlib import Path, PurePath, PurePosixPath
 from typing import Any
 
 import numpy as np
@@ -16,6 +16,7 @@ from .constants import (
     FACTORS,
     IMAGE_EXTENSIONS,
     OVERALL_MASK,
+    SPECIMEN_ROI_ANNOTATION_SOURCE_SHA256,
     SPECIMEN_ROI_POLICY,
 )
 from .errors import InputContractError
@@ -28,6 +29,7 @@ from .evidence import (
 from .mask_io import decode_binary_mask, load_specimen_roi
 from .records import MaskRecord, ParsedName, RawSampleRecord
 from .specimen_roi import (
+    PRODUCTION_ROI_RUNTIME_KEYS,
     load_sealed_production_specimen_roi,
 )
 from .utils import read_json, relative_posix, sha256_file, stable_digest, write_json_atomic
@@ -171,13 +173,13 @@ def _resolve_dependency_path(root: Path, attested_path: str) -> Path:
     candidate = Path(attested_path)
     if not candidate.is_absolute():
         candidate = root / candidate
+    portable_parts = PurePosixPath(attested_path.replace("\\", "/")).parts
     if (
         not candidate.is_file()
         or not candidate.resolve().is_relative_to(root.resolve())
-    ) and ".eafd_batch" in Path(attested_path).parts:
-        parts = Path(attested_path).parts
-        index = parts.index(".eafd_batch")
-        candidate = root.joinpath(*parts[index:])
+    ) and ".eafd_batch" in portable_parts:
+        index = portable_parts.index(".eafd_batch")
+        candidate = root.joinpath(*portable_parts[index:])
     if (
         not candidate.is_file()
         or not candidate.resolve().is_relative_to(root.resolve())
@@ -258,10 +260,56 @@ def _validate_attested_production_roi(
         raw_sha256 = str(attestation["raw_sha256"])
         width = int(attestation["width"])
         height = int(attestation["height"])
+        generator_policy_fingerprint = str(
+            attestation["generator_policy_fingerprint"]
+        )
+        producer_runtime = attestation["producer_runtime"]
+        producer_runtime_fingerprint = str(
+            attestation["producer_runtime_fingerprint"]
+        )
+        producer_runtime_authority = str(
+            attestation["producer_runtime_authority"]
+        )
+        generator_source_sha256 = str(
+            attestation["generator_source_sha256"]
+        )
     except (KeyError, TypeError, ValueError) as exc:
         raise InputContractError("PRODUCTION_ROI_ATTESTATION_MISSING") from exc
+    if not isinstance(producer_runtime, dict):
+        raise InputContractError("PRODUCTION_ROI_ATTESTATION_MISMATCH")
+    normalized_runtime = {
+        key: str(producer_runtime.get(key, ""))
+        for key in PRODUCTION_ROI_RUNTIME_KEYS
+    }
+    pipeline_runtime = dependency_attestation.get("pipeline", {}).get("runtime")
+    normalized_pipeline_runtime = (
+        {
+            key: str(pipeline_runtime.get(key, ""))
+            for key in PRODUCTION_ROI_RUNTIME_KEYS
+        }
+        if isinstance(pipeline_runtime, dict)
+        else None
+    )
     if (
         policy_id != str(SPECIMEN_ROI_POLICY["policy_id"])
+        or generator_policy_fingerprint != stable_digest(SPECIMEN_ROI_POLICY)
+        or set(producer_runtime) != set(PRODUCTION_ROI_RUNTIME_KEYS)
+        or producer_runtime != normalized_runtime
+        or not all(normalized_runtime.values())
+        or producer_runtime_fingerprint != stable_digest(normalized_runtime)
+        or generator_source_sha256 != SPECIMEN_ROI_ANNOTATION_SOURCE_SHA256
+        or producer_runtime_authority not in {
+            "annotation_pipeline_runtime",
+            "verified_legacy_seal_runtime",
+        }
+        or (
+            producer_runtime_authority == "annotation_pipeline_runtime"
+            and normalized_pipeline_runtime != normalized_runtime
+        )
+        or (
+            producer_runtime_authority == "verified_legacy_seal_runtime"
+            and normalized_pipeline_runtime is not None
+        )
         or raw_sha256 != expected_raw_sha256
         or (width, height) != expected_size
         or pixel_count <= 0
