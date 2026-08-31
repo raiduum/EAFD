@@ -57,7 +57,7 @@ class PipelineSmokeTests(unittest.TestCase):
             raw_manifest, asset_manifest = prepare_raw_data(
                 raw, root / "work", config=config
             )
-            self.assertEqual(raw_manifest["schema_version"], "eafd.raw_manifest.v2")
+            self.assertEqual(raw_manifest["schema_version"], "eafd.raw_manifest.v3")
             self.assertEqual(
                 asset_manifest["schema_version"], "eafd.factor_asset_bank.v3"
             )

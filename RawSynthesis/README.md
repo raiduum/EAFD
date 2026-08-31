@@ -54,14 +54,15 @@ Unmanifested original images and stale current-contract masks are also fatal;
 unrelated diagnostic images remain listed as warnings.
 The DINO specimen ROI path and SHA sealed in each row's dependency attestation
 are still required and verified, but that file is a QA-only model artifact and
-is never used as synthesis geometry. The authoritative specimen surface is
-regenerated from the immutable RGB with the fixed production nominal-envelope
-policy (`production_nominal_radial_ellipse_v1`): radial boundary detection on a
-512-pixel working image, ellipse fitting, and nearest-neighbour restoration to
-the raw dimensions. The contract pins OpenCV 4.13.0 (package build 4.13.0.92)
-so this geometry remains pixel-reproducible across installations. Its canonical
-digest and pixel count are sealed in the raw
-manifest and rechecked whenever the sample is consumed. The production ROI
+is never used as synthesis geometry. The authoritative specimen surface is a
+full-resolution production ROI artifact sealed in every row's dependency
+attestation with its relative path, file hash, canonical geometry hash, pixel
+count, source hash, dimensions, and fixed policy ID
+(`production_nominal_radial_ellipse_v1`). It is generated once in the annotation
+environment by radial boundary detection, ellipse fitting, and nearest-neighbour
+restoration. Consumers never rerun that floating-point geometry because its
+rasterization may differ across CPU architectures. The artifact and all of its
+attestations are rechecked whenever the sample is consumed. The production ROI
 must exactly reproduce the manifest's specimen-area denominator, and every
 stored factor/EAFD pixel must be inside it. A mismatch is fatal; the tool never
 expands, clips, or otherwise edits authoritative label geometry to make it fit.
@@ -69,7 +70,7 @@ expands, clips, or otherwise edits authoritative label geometry to make it fit.
 ## Scoring contract
 
 For `F/G/D`, synthetic scores are recalculated from the final visible mask area
-divided by the regenerated production nominal ROI area, using the production
+divided by the sealed production nominal ROI area, using the production
 knots:
 
 ```text
@@ -112,6 +113,21 @@ Use the Torch build appropriate for the target CUDA environment. CPU mode is
 available for validation and small smoke tests.
 
 ## Commands
+
+For an older four-factor annotation manifest that predates portable ROI seals,
+run this once in the original annotation environment and use the output
+manifest afterward:
+
+```bash
+eafd-raw-synth seal-rois \
+  --raw-dir /data/Frozen \
+  --annotation-manifest /data/Frozen/EAFD_all_mask_manifest.json \
+  --output-manifest /data/Frozen/EAFD_all_mask_manifest.portable.json
+```
+
+This writes small authoritative artifacts below
+`.eafd_batch/production_nominal_roi_v1/`. The output manifest is explicit, so
+the command never silently overwrites its input.
 
 Validate and index:
 
@@ -172,7 +188,7 @@ run_summary.json
 Current incompatible schemas are:
 
 ```text
-eafd.raw_manifest.v2
+eafd.raw_manifest.v3
 eafd.factor_asset_bank.v3
 eafd.synthetic_record.v2
 eafd.synthesis_run_summary.v2
@@ -184,7 +200,6 @@ specimen pixel count, scoring policy IDs, recipes, and file hashes for replay
 and audit. The run summary also stores the full effective configuration, seed,
 and its stable fingerprint. Raw manifests also seal the exact index, scoring,
 production specimen-ROI, and C-geometry policies. Raw RGB, retained masks,
-DINO QA dependency artifacts, and NPZ factor assets are hash-checked again when
-they are consumed; the production ROI is regenerated and its canonical digest
-is rechecked. Post-index mutation therefore fails instead of silently changing
-a run.
+sealed production ROI artifacts, DINO QA dependency artifacts, and NPZ factor
+assets are hash-checked again when they are consumed. Post-index mutation
+therefore fails instead of silently changing a run.

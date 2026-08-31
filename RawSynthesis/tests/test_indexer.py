@@ -48,7 +48,7 @@ class IndexTests(unittest.TestCase):
             root = Path(temporary)
             write_complete_sample(root, "20_4_21", copy_index=1)
             manifest = index_raw_folder(root, config=self.config)
-            self.assertEqual(manifest["schema_version"], "eafd.raw_manifest.v2")
+            self.assertEqual(manifest["schema_version"], "eafd.raw_manifest.v3")
             self.assertEqual(manifest["scoring_policy"], self.config["scoring"])
             self.assertEqual(
                 manifest["scoring_policy_fingerprint"],

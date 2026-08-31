@@ -10,7 +10,10 @@ from scipy import ndimage
 
 from eafd_raw_synthesis.constants import FACTORS, OVERALL_MASK
 from eafd_raw_synthesis.evidence import aggregate_score, area_score, score_level
-from eafd_raw_synthesis.specimen_roi import load_production_specimen_roi
+from eafd_raw_synthesis.specimen_roi import (
+    load_production_specimen_roi,
+    specimen_roi_sha256,
+)
 
 
 def _sha256(path: Path) -> str:
@@ -51,6 +54,14 @@ def write_complete_sample(
     Image.fromarray(np.full((height, width), 255, dtype=np.uint8), mode="L").save(
         roi_path
     )
+    production_roi_path = root / ".eafd_batch" / "production_nominal_roi_v1" / (
+        f"{Path(raw_filename).stem}.png"
+    )
+    production_roi_path.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(
+        production_roi.astype(np.uint8) * 255,
+        mode="L",
+    ).save(production_roi_path)
     empty = np.zeros((height, width), dtype=bool)
     supplied = {
         factor: (
@@ -74,6 +85,16 @@ def write_complete_sample(
                 "height": height,
                 "specimen_roi_path": roi_path.resolve().as_posix(),
                 "specimen_roi_sha256": _sha256(roi_path),
+            },
+            "production_roi": {
+                "policy_id": "production_nominal_radial_ellipse_v1",
+                "path": production_roi_path.relative_to(root).as_posix(),
+                "file_sha256": _sha256(production_roi_path),
+                "canonical_sha256": specimen_roi_sha256(production_roi),
+                "pixel_count": specimen_pixels,
+                "raw_sha256": _sha256(raw_path),
+                "width": width,
+                "height": height,
             },
         },
         sort_keys=True,

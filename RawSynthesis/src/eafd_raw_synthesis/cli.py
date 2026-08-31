@@ -9,6 +9,7 @@ from .assets import build_asset_bank
 from .config import load_config, validate_config
 from .indexer import index_raw_folder
 from .pipeline import generate_dataset, prepare_raw_data
+from .roi_seal import seal_production_rois
 from .utils import read_json
 
 
@@ -26,6 +27,19 @@ def _parser() -> argparse.ArgumentParser:
     index.add_argument("--raw-dir", type=Path, required=True)
     index.add_argument("--annotation-manifest", type=Path)
     index.add_argument("--manifest", type=Path, required=True)
+
+    seal = subparsers.add_parser(
+        "seal-rois",
+        help="Persist producer-side specimen ROI geometry for cross-platform use",
+    )
+    seal.add_argument("--raw-dir", type=Path, required=True)
+    seal.add_argument("--annotation-manifest", type=Path, required=True)
+    seal.add_argument("--output-manifest", type=Path, required=True)
+    seal.add_argument(
+        "--artifact-directory",
+        type=Path,
+        default=Path(".eafd_batch/production_nominal_roi_v1"),
+    )
 
     assets = subparsers.add_parser("build-assets", help="Build the real factor asset bank")
     assets.add_argument("--manifest", type=Path, required=True)
@@ -68,7 +82,14 @@ def _config(arguments: argparse.Namespace) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     arguments = _parser().parse_args(argv)
     config = _config(arguments)
-    if arguments.command == "index":
+    if arguments.command == "seal-rois":
+        output = seal_production_rois(
+            arguments.raw_dir,
+            arguments.annotation_manifest,
+            arguments.output_manifest,
+            artifact_directory=arguments.artifact_directory,
+        )
+    elif arguments.command == "index":
         result = index_raw_folder(
             arguments.raw_dir,
             config=config,

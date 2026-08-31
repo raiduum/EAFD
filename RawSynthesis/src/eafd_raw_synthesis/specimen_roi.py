@@ -10,6 +10,7 @@ from scipy.ndimage import median_filter
 
 from .constants import SPECIMEN_ROI_POLICY
 from .errors import InputContractError
+from .mask_io import load_specimen_roi
 
 
 def _resize_for_model(image_bgr: np.ndarray) -> np.ndarray:
@@ -131,6 +132,54 @@ def load_production_specimen_roi(
             f"{(image.shape[1], image.shape[0])} != {expected_size}"
         )
     return production_specimen_roi(image)
+
+
+def load_sealed_production_specimen_roi(
+    raw_root: str | Path,
+    relative_path: str,
+    *,
+    expected_size: tuple[int, int],
+    expected_file_sha256: str,
+    expected_canonical_sha256: str,
+    expected_pixel_count: int,
+    expected_policy_id: str,
+) -> np.ndarray:
+    """Load an immutable production ROI artifact without regenerating it.
+
+    The artifact is the cross-platform geometry authority.  Re-running the
+    ellipse fit is intentionally forbidden here because floating-point and
+    rasterization details may differ across CPU architectures even when the
+    OpenCV version is identical.
+    """
+    if expected_policy_id != str(SPECIMEN_ROI_POLICY["policy_id"]):
+        raise InputContractError(
+            "SPECIMEN_ROI_POLICY_MISMATCH: "
+            f"{expected_policy_id} != {SPECIMEN_ROI_POLICY['policy_id']}"
+        )
+    root = Path(raw_root).resolve()
+    artifact = (root / relative_path).resolve()
+    if not artifact.is_relative_to(root):
+        raise InputContractError(
+            f"SPECIMEN_ROI_PATH_OUTSIDE_RAW_ROOT: {relative_path}"
+        )
+    binary = load_specimen_roi(
+        artifact,
+        expected_size=expected_size,
+        expected_sha256=expected_file_sha256,
+    )
+    actual_count = int(np.count_nonzero(binary))
+    if actual_count != expected_pixel_count:
+        raise InputContractError(
+            "SPECIMEN_ROI_AREA_CHANGED_AFTER_INDEX: "
+            f"{actual_count} != {expected_pixel_count}"
+        )
+    actual_canonical_sha256 = specimen_roi_sha256(binary)
+    if actual_canonical_sha256 != expected_canonical_sha256:
+        raise InputContractError(
+            "SPECIMEN_ROI_CANONICAL_HASH_CHANGED_AFTER_INDEX: "
+            f"{actual_canonical_sha256} != {expected_canonical_sha256}"
+        )
+    return binary
 
 
 def specimen_roi_sha256(mask: np.ndarray) -> str:
