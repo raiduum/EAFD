@@ -1,30 +1,40 @@
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import replace
 import math
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 import numpy as np
 
-from .assets import build_asset_bank
-from .backgrounds import BackgroundStore
+from .assets import (
+    ASSET_BANK_SCHEMA_VERSION,
+    asset_bank_fingerprint,
+    build_asset_bank,
+)
+from .background_index import (
+    BACKGROUND_MANIFEST_SCHEMA,
+    resolve_background_manifest_roots,
+    validate_background_manifest,
+)
+from .backgrounds import BackgroundStore, CleanBackgroundStore
 from .compositor import AssetTensorStore, BatchCompositor
 from .constants import FACTORS, SPECIMEN_ROI_POLICY
 from .evidence import score_synthetic_masks
 from .errors import InputContractError
 from .indexer import index_raw_folder
 from .recipe import RecipeSampler, SampleRecipe
-from .records import AssetRecord, RawSampleRecord
+from .records import AssetRecord, BackgroundSampleRecord, RawSampleRecord
 from .utils import read_json, sha256_file, stable_digest
 from .writer import AsyncRunWriter
 
 
-def _validate_asset_manifest(
-    asset_manifest: dict[str, Any],
-    raw_manifest: dict[str, Any],
-    config: dict[str, Any],
+def _validate_raw_background_manifest(
+    raw_manifest: dict[str, Any], config: dict[str, Any]
 ) -> None:
+    if raw_manifest.get("schema_version") != "eafd.raw_manifest.v3":
+        raise InputContractError("unsupported annotated background manifest schema")
     if raw_manifest.get("factor_order") != list(FACTORS):
         raise InputContractError("raw factor order is not C/F/G/D")
     if (
@@ -52,29 +62,51 @@ def _validate_asset_manifest(
             "raw manifest uses a different production specimen ROI policy; "
             "run prepare again"
         )
-    if asset_manifest.get("schema_version") != "eafd.factor_asset_bank.v3":
+
+
+def _validate_donor_asset_manifest(
+    asset_manifest: dict[str, Any], config: dict[str, Any]
+) -> None:
+    if asset_manifest.get("schema_version") != ASSET_BANK_SCHEMA_VERSION:
         raise InputContractError(
-            "the four-factor contract requires factor asset bank v3; "
-            "run build-assets again"
-        )
-    if asset_manifest.get("raw_dataset_fingerprint") != raw_manifest.get(
-        "dataset_fingerprint"
-    ):
-        raise InputContractError(
-            "factor asset bank belongs to a different Raw dataset; "
-            "run build-assets again"
+            "DONOR_BANK_REBUILD_REQUIRED: the cross-dataset contract requires "
+            f"{ASSET_BANK_SCHEMA_VERSION}"
         )
     if asset_manifest.get("factor_order") != list(FACTORS):
         raise InputContractError(
             "factor asset order is incompatible with this pipeline; "
             "run build-assets again"
         )
-    if asset_manifest.get("source_annotation_manifest_sha256") != raw_manifest.get(
-        "annotation_manifest_sha256"
+    source_dataset = str(asset_manifest.get("raw_dataset_fingerprint") or "")
+    source_annotation = str(
+        asset_manifest.get("source_annotation_manifest_sha256") or ""
+    )
+    for label, digest in (
+        ("DONOR_DATASET_FINGERPRINT", source_dataset),
+        ("DONOR_ANNOTATION_MANIFEST_SHA256", source_annotation),
     ):
+        if len(digest) != 64 or any(
+            character not in "0123456789abcdef" for character in digest
+        ):
+            raise InputContractError(f"INVALID_{label}")
+    expected_asset_fingerprint = stable_digest(
+        {
+            "assets": config["assets"],
+            "appearance_encoding": {
+                "mode": config["harmonization"]["mode"],
+                "epsilon": config["harmonization"]["epsilon"],
+                "shadow_chroma_floor": config["harmonization"][
+                    "shadow_chroma_floor"
+                ],
+            },
+            "scoring": config["scoring"],
+            "specimen_roi": SPECIMEN_ROI_POLICY,
+        }
+    )
+    if asset_manifest.get("asset_config_fingerprint") != expected_asset_fingerprint:
         raise InputContractError(
-            "factor asset bank uses a different annotation manifest; "
-            "run build-assets again"
+            "factor asset bank uses a different asset/configuration policy; "
+            "run prepare-donors again"
         )
     if asset_manifest.get("source_scoring_policy") != config["scoring"]:
         raise InputContractError(
@@ -108,6 +140,168 @@ def _validate_asset_manifest(
                 f"factor asset {key} does not match the configured color "
                 "encoding; run build-assets again"
             )
+    expected_bank_fingerprint = asset_bank_fingerprint(asset_manifest)
+    if asset_manifest.get("asset_bank_fingerprint") != expected_bank_fingerprint:
+        raise InputContractError("DONOR_BANK_FINGERPRINT_MISMATCH")
+    asset_ids: set[str] = set()
+    for item in asset_manifest.get("assets", []):
+        record = AssetRecord.from_dict(item)
+        if record.asset_id in asset_ids:
+            raise InputContractError(f"DUPLICATE_ASSET_ID: {record.asset_id}")
+        asset_ids.add(record.asset_id)
+        if record.source_dataset_fingerprint != source_dataset:
+            raise InputContractError(
+                f"ASSET_SOURCE_DATASET_MISMATCH: {record.asset_id}"
+            )
+        source_hash = str(record.source_image_sha256 or "")
+        if len(source_hash) != 64 or any(
+            character not in "0123456789abcdef" for character in source_hash
+        ):
+            raise InputContractError(
+                f"ASSET_SOURCE_IMAGE_SHA256_REQUIRED: {record.asset_id}"
+            )
+        if record.source_bank_id is not None or record.source_asset_id is not None:
+            raise InputContractError(
+                f"RUNTIME_ASSET_PROVENANCE_PERSISTED: {record.asset_id}"
+            )
+
+
+def _validate_asset_manifest(
+    asset_manifest: dict[str, Any],
+    raw_manifest: dict[str, Any],
+    config: dict[str, Any],
+) -> None:
+    """Backward-compatible same-dataset validation helper.
+
+    Cross-dataset generation calls the two independent validators instead.
+    """
+    _validate_raw_background_manifest(raw_manifest, config)
+    _validate_donor_asset_manifest(asset_manifest, config)
+    if asset_manifest.get("raw_dataset_fingerprint") != raw_manifest.get(
+        "dataset_fingerprint"
+    ):
+        raise InputContractError(
+            "factor asset bank belongs to a different Raw dataset"
+        )
+    if asset_manifest.get("source_annotation_manifest_sha256") != raw_manifest.get(
+        "annotation_manifest_sha256"
+    ):
+        raise InputContractError(
+            "factor asset bank uses a different annotation manifest"
+        )
+
+
+def _asset_bank_roots(
+    value: str | Path | Sequence[str | Path],
+) -> list[Path]:
+    if isinstance(value, (str, Path)):
+        roots = [Path(value).resolve()]
+    else:
+        roots = [Path(item).resolve() for item in value]
+    if not roots:
+        raise InputContractError("AT_LEAST_ONE_DONOR_BANK_REQUIRED")
+    return roots
+
+
+def _recipe_config_fingerprint(config: dict[str, Any]) -> str:
+    """Hash semantic recipe controls while excluding execution-only tuning."""
+    execution_only = {
+        "device",
+        "require_cuda",
+        "batch_size",
+        "asset_cache_items",
+        "writer_workers",
+        "output_image_format",
+        "output_mask_polarity",
+    }
+    synthesis = {
+        key: value
+        for key, value in config["synthesis"].items()
+        if key not in execution_only
+    }
+    return stable_digest(
+        {
+            "contract": "eafd.recipe_config.v1",
+            "config_version": config["version"],
+            "seed": config["seed"],
+            "harmonization": config["harmonization"],
+            "synthesis": synthesis,
+            "observation": config["observation"],
+            "scoring": config["scoring"],
+        }
+    )
+
+
+def _load_donor_banks(
+    value: str | Path | Sequence[str | Path],
+    *,
+    config: dict[str, Any],
+) -> tuple[list[AssetRecord], dict[str, Path], list[dict[str, Any]], str]:
+    loaded: list[tuple[str, Path, dict[str, Any], str]] = []
+    seen_bank_fingerprints: set[str] = set()
+    for root in _asset_bank_roots(value):
+        manifest_path = root / "asset_manifest.json"
+        if not manifest_path.is_file():
+            raise InputContractError(f"DONOR_BANK_MANIFEST_MISSING: {root}")
+        manifest = read_json(manifest_path)
+        _validate_donor_asset_manifest(manifest, config)
+        fingerprint = str(manifest["asset_bank_fingerprint"])
+        if fingerprint in seen_bank_fingerprints:
+            raise InputContractError(
+                f"DUPLICATE_DONOR_BANK_FINGERPRINT: {fingerprint}"
+            )
+        seen_bank_fingerprints.add(fingerprint)
+        loaded.append((fingerprint, root, manifest, sha256_file(manifest_path)))
+
+    assets: list[AssetRecord] = []
+    roots_by_id: dict[str, Path] = {}
+    provenance: list[dict[str, Any]] = []
+    seen_source_asset_ids: set[str] = set()
+    for fingerprint, root, manifest, manifest_sha256 in sorted(loaded):
+        for item in manifest["assets"]:
+            source_record = AssetRecord.from_dict(item)
+            if source_record.asset_id in seen_source_asset_ids:
+                raise InputContractError(
+                    f"CROSS_BANK_ASSET_ID_COLLISION: {source_record.asset_id}"
+                )
+            seen_source_asset_ids.add(source_record.asset_id)
+            qualified_id = f"{fingerprint}:{source_record.asset_id}"
+            bound = replace(
+                source_record,
+                asset_id=qualified_id,
+                source_bank_id=fingerprint,
+                source_asset_id=source_record.asset_id,
+                source_dataset_fingerprint=manifest[
+                    "raw_dataset_fingerprint"
+                ],
+            )
+            assets.append(bound)
+            roots_by_id[qualified_id] = root
+        provenance.append(
+            {
+                "bank_fingerprint": fingerprint,
+                "asset_manifest_sha256": manifest_sha256,
+                "donor_dataset_fingerprint": manifest[
+                    "raw_dataset_fingerprint"
+                ],
+                "source_annotation_manifest_sha256": manifest[
+                    "source_annotation_manifest_sha256"
+                ],
+                "asset_config_fingerprint": manifest[
+                    "asset_config_fingerprint"
+                ],
+                "asset_count": len(manifest["assets"]),
+            }
+        )
+    donor_set_fingerprint = stable_digest(
+        {
+            "contract": "eafd.donor_bank_set.v1",
+            "bank_fingerprints": [
+                item["bank_fingerprint"] for item in provenance
+            ],
+        }
+    )
+    return assets, roots_by_id, provenance, donor_set_fingerprint
 
 
 def prepare_raw_data(
@@ -164,26 +358,98 @@ def _compose_batch(
     return composite.cpu_numpy()
 
 
+def _load_background_contract(
+    value: str | Path | dict[str, Any],
+    *,
+    config: dict[str, Any],
+) -> tuple[
+    dict[str, Any],
+    list[RawSampleRecord] | list[BackgroundSampleRecord],
+    str,
+    str,
+]:
+    if isinstance(value, (str, Path)):
+        manifest_path = Path(value).resolve()
+        if not manifest_path.is_file():
+            raise InputContractError(
+                f"BACKGROUND_MANIFEST_MISSING: {manifest_path}"
+            )
+        parsed = read_json(manifest_path)
+    else:
+        parsed = value
+    if not isinstance(parsed, dict):
+        raise InputContractError("BACKGROUND_MANIFEST_MUST_BE_OBJECT")
+    # This is a canonical content digest, so a parsed manifest and the same
+    # manifest loaded from a path produce byte-identical output provenance.
+    manifest_sha256 = stable_digest(parsed)
+
+    schema = parsed.get("schema_version")
+    if schema == BACKGROUND_MANIFEST_SCHEMA:
+        if isinstance(value, (str, Path)):
+            raw_root, artifact_root = resolve_background_manifest_roots(
+                parsed, manifest_path
+            )
+            validated = validate_background_manifest(
+                parsed,
+                raw_root=raw_root,
+                artifact_root=artifact_root,
+            )
+            manifest = dict(validated)
+            manifest["raw_root"] = raw_root.as_posix()
+            manifest["artifact_root"] = artifact_root.as_posix()
+        else:
+            manifest = validate_background_manifest(parsed)
+        samples: list[BackgroundSampleRecord] = [
+            BackgroundSampleRecord.from_dict(item) for item in manifest["samples"]
+        ]
+        clean_policy = str(
+            manifest["clean_zero_semantics"]["contract"]
+        )
+        return manifest, samples, manifest_sha256, clean_policy
+    if schema == "eafd.raw_manifest.v3":
+        _validate_raw_background_manifest(parsed, config)
+        annotated_samples = [
+            RawSampleRecord.from_dict(item) for item in parsed["samples"]
+        ]
+        return (
+            parsed,
+            annotated_samples,
+            manifest_sha256,
+            "annotated_background_factors_v1",
+        )
+    raise InputContractError(f"UNSUPPORTED_BACKGROUND_MANIFEST_SCHEMA: {schema}")
+
+
 def generate_dataset(
     raw_manifest: str | Path | dict[str, Any],
-    asset_bank_root: str | Path,
+    asset_bank_root: str | Path | Sequence[str | Path],
     output_root: str | Path,
     *,
     config: dict[str, Any],
     start_index: int = 0,
     count: int | None = None,
 ) -> dict[str, Any]:
-    raw = read_json(raw_manifest) if isinstance(raw_manifest, (str, Path)) else raw_manifest
-    asset_root = Path(asset_bank_root).resolve()
-    asset_manifest_path = asset_root / "asset_manifest.json"
-    asset_manifest = read_json(asset_manifest_path)
-    _validate_asset_manifest(asset_manifest, raw, config)
-    samples = [RawSampleRecord.from_dict(item) for item in raw["samples"]]
-    assets = [AssetRecord.from_dict(item) for item in asset_manifest["assets"]]
+    background, samples, background_manifest_sha256, clean_policy = (
+        _load_background_contract(raw_manifest, config=config)
+    )
+    assets, asset_roots_by_id, donor_banks, donor_bank_set_fingerprint = (
+        _load_donor_banks(asset_bank_root, config=config)
+    )
+    background_dataset_fingerprint = str(background["dataset_fingerprint"])
+    recipe_config_fingerprint = _recipe_config_fingerprint(config)
+    synthesis_namespace_fingerprint = stable_digest(
+        {
+            "contract": "eafd.synthesis_namespace.v2",
+            "background_dataset_fingerprint": background_dataset_fingerprint,
+            "donor_bank_set_fingerprint": donor_bank_set_fingerprint,
+            "recipe_config_fingerprint": recipe_config_fingerprint,
+        }
+    )
     sampler = RecipeSampler(
         samples,
         assets,
-        dataset_fingerprint=raw["dataset_fingerprint"],
+        dataset_fingerprint=synthesis_namespace_fingerprint,
+        background_dataset_fingerprint=background_dataset_fingerprint,
         config=config,
     )
     stop = sampler.total_samples if count is None else min(
@@ -191,22 +457,36 @@ def generate_dataset(
     )
     if not 0 <= start_index < stop <= sampler.total_samples:
         raise ValueError("requested synthetic index range is empty or invalid")
-    backgrounds = BackgroundStore(
-        raw["raw_root"],
-        samples,
-        output_height=int(config["synthesis"]["output_height"]),
-        output_width=int(config["synthesis"]["output_width"]),
-        index_config=config["index"],
-        cache_items=max(16, int(config["synthesis"]["batch_size"]) * 4),
-    )
+    cache_items = max(16, int(config["synthesis"]["batch_size"]) * 4)
+    if background["schema_version"] == BACKGROUND_MANIFEST_SCHEMA:
+        backgrounds: BackgroundStore = CleanBackgroundStore(
+            background["raw_root"],
+            background["artifact_root"],
+            samples,  # type: ignore[arg-type]
+            output_height=int(config["synthesis"]["output_height"]),
+            output_width=int(config["synthesis"]["output_width"]),
+            cache_items=cache_items,
+        )
+    else:
+        backgrounds = BackgroundStore(
+            background["raw_root"],
+            samples,  # type: ignore[arg-type]
+            output_height=int(config["synthesis"]["output_height"]),
+            output_width=int(config["synthesis"]["output_width"]),
+            index_config=config["index"],
+            cache_items=cache_items,
+        )
+    default_asset_root = _asset_bank_roots(asset_bank_root)[0]
     tensor_assets = AssetTensorStore(
-        asset_root,
+        default_asset_root,
         assets,
         cache_items=int(config["synthesis"]["asset_cache_items"]),
+        asset_roots_by_id=asset_roots_by_id,
     )
     compositor = BatchCompositor(tensor_assets, config=config)
     writer: AsyncRunWriter | None = None
     level_counts: Counter[str] = Counter()
+    donor_usage_by_bank_factor: Counter[tuple[str, str]] = Counter()
     batch_size = int(config["synthesis"]["batch_size"])
 
     for batch_start in range(start_index, stop, batch_size):
@@ -244,12 +524,32 @@ def generate_dataset(
                 )
                 for index, factor in enumerate(FACTORS)
             }
+            for placement in recipe.placements:
+                if placement.donor_bank_id is None:
+                    raise InputContractError(
+                        f"DONOR_BANK_PROVENANCE_MISSING: {placement.asset_id}"
+                    )
+                for factor in placement.semantic_factors:
+                    donor_usage_by_bank_factor[
+                        (placement.donor_bank_id, factor)
+                    ] += 1
             record = {
-                "schema_version": "eafd.synthetic_record.v2",
+                "schema_version": "eafd.synthetic_record.v3",
                 "synthetic_id": recipe.synthetic_id,
                 "synthetic_index": synthetic_index,
                 "background_sample_id": recipe.background_sample_id,
-                "source_verified_clean": bool(result["verified_clean"]),
+                "background_dataset_fingerprint": (
+                    background_dataset_fingerprint
+                ),
+                "background_manifest_sha256": background_manifest_sha256,
+                "background_clean_policy": clean_policy,
+                "donor_bank_set_fingerprint": donor_bank_set_fingerprint,
+                "source_declared_clean": bool(result["verified_clean"]),
+                "source_clean_provenance": (
+                    clean_policy
+                    if bool(result["verified_clean"])
+                    else "annotated_damage_present"
+                ),
                 "synthesis_mode": recipe.synthesis_mode,
                 "factor_scores": scoring["factor_scores"],
                 "factor_levels": scoring["factor_levels"],
@@ -313,13 +613,29 @@ def generate_dataset(
                 raise
 
     summary = {
-        "schema_version": "eafd.synthesis_run_summary.v2",
-        "raw_dataset_fingerprint": raw["dataset_fingerprint"],
-        "source_annotation_manifest_sha256": raw[
+        "schema_version": "eafd.synthesis_run_summary.v3",
+        "background_manifest_schema_version": background["schema_version"],
+        "background_manifest_sha256": background_manifest_sha256,
+        "background_dataset_fingerprint": background_dataset_fingerprint,
+        "background_clean_policy": clean_policy,
+        "background_annotation_manifest_sha256": background.get(
             "annotation_manifest_sha256"
-        ],
-        "asset_manifest_sha256": sha256_file(asset_manifest_path),
-        "asset_config_fingerprint": asset_manifest["asset_config_fingerprint"],
+        ),
+        "donor_bank_set_fingerprint": donor_bank_set_fingerprint,
+        "donor_banks": donor_banks,
+        "synthesis_namespace_fingerprint": (
+            synthesis_namespace_fingerprint
+        ),
+        "recipe_config_fingerprint": recipe_config_fingerprint,
+        "donor_usage_by_bank_factor": {
+            bank["bank_fingerprint"]: {
+                factor: donor_usage_by_bank_factor[
+                    (bank["bank_fingerprint"], factor)
+                ]
+                for factor in FACTORS
+            }
+            for bank in donor_banks
+        },
         "start_index": start_index,
         "stop_index_exclusive": stop,
         "requested_sample_count": stop - start_index,

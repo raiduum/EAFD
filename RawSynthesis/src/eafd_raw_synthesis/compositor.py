@@ -79,15 +79,29 @@ class AssetTensorStore:
         assets: Iterable[AssetRecord],
         *,
         cache_items: int,
+        asset_roots_by_id: dict[str, str | Path] | None = None,
     ) -> None:
         self.root = Path(asset_root).resolve()
         records = tuple(assets)
         self.assets = {asset.asset_id: asset for asset in records}
         if len(self.assets) != len(records):
             raise InputContractError("DUPLICATE_ASSET_ID")
+        supplied_roots = asset_roots_by_id or {}
+        unknown_roots = set(supplied_roots).difference(self.assets)
+        if unknown_roots:
+            raise InputContractError("ASSET_ROOT_WITHOUT_RECORD")
+        self.roots = {
+            record.asset_id: Path(
+                supplied_roots.get(record.asset_id, self.root)
+            ).resolve()
+            for record in records
+        }
         for record in records:
-            resolved = (self.root / record.path).resolve()
-            if Path(record.path).is_absolute() or not resolved.is_relative_to(self.root):
+            record_root = self.roots[record.asset_id]
+            resolved = (record_root / record.path).resolve()
+            if Path(record.path).is_absolute() or not resolved.is_relative_to(
+                record_root
+            ):
                 raise InputContractError(f"UNSAFE_ASSET_PATH: {record.path}")
             asset_sha256 = str(record.sha256 or "")
             if (
@@ -98,6 +112,16 @@ class AssetTensorStore:
                 )
             ):
                 raise InputContractError(f"INVALID_ASSET_SHA256: {record.asset_id}")
+            if record.source_image_sha256 is not None and (
+                len(record.source_image_sha256) != 64
+                or any(
+                    character not in "0123456789abcdef"
+                    for character in record.source_image_sha256
+                )
+            ):
+                raise InputContractError(
+                    f"INVALID_ASSET_SOURCE_IMAGE_SHA256: {record.asset_id}"
+                )
             if (
                 record.primary_factor not in FACTORS
                 or record.primary_factor not in record.semantic_factors
@@ -116,7 +140,7 @@ class AssetTensorStore:
         self, asset_id: str
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         record = self.assets[asset_id]
-        asset_path = self.root / record.path
+        asset_path = self.roots[asset_id] / record.path
         if not asset_path.is_file():
             raise InputContractError(f"ASSET_FILE_MISSING: {record.path}")
         if sha256_file(asset_path) != record.sha256:

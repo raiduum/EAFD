@@ -28,10 +28,22 @@ class PlacementRecipe:
     rotation_degrees: float
     residual_strength: float
     z_order: int
+    donor_dataset_fingerprint: str | None = None
+    donor_bank_id: str | None = None
+    source_asset_id: str | None = None
+    donor_image_sha256: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["semantic_factors"] = list(self.semantic_factors)
+        for key in (
+            "donor_dataset_fingerprint",
+            "donor_bank_id",
+            "source_asset_id",
+            "donor_image_sha256",
+        ):
+            if data[key] is None:
+                data.pop(key)
         return data
 
 
@@ -61,13 +73,20 @@ class RecipeSampler:
         assets: Iterable[AssetRecord],
         *,
         dataset_fingerprint: str,
+        background_dataset_fingerprint: str | None = None,
         config: dict[str, Any],
     ) -> None:
         self.samples = tuple(sorted(samples, key=lambda item: item.sample_id))
         self.assets = tuple(sorted(assets, key=lambda item: item.asset_id))
         if not self.samples:
             raise InputContractError("no raw samples are available")
+        self.sample_image_sha256 = {
+            sample.sample_id: str(sample.image_sha256) for sample in self.samples
+        }
         self.dataset_prefix = dataset_fingerprint[:12]
+        self.background_dataset_fingerprint = (
+            background_dataset_fingerprint or dataset_fingerprint
+        )
         self.config = config
         self.run_seed = int(config["seed"])
         self.synthesis = config["synthesis"]
@@ -101,16 +120,36 @@ class RecipeSampler:
         candidates: Iterable[AssetRecord],
         *,
         background_sample_id: str,
+        background_image_sha256: str,
         used_asset_ids: set[str],
-        used_donor_ids: set[str],
+        used_donor_ids: set[tuple[str, str]],
     ) -> AssetRecord:
         pool = [asset for asset in candidates if asset.asset_id not in used_asset_ids]
         if bool(self.synthesis["avoid_self_donor"]):
+            pool = [
+                asset
+                for asset in pool
+                if not self._is_self_asset(
+                    asset,
+                    background_sample_id=background_sample_id,
+                    background_image_sha256=background_image_sha256,
+                )
+            ]
+            if not pool:
+                raise InputContractError(
+                    "no eligible non-self factor asset satisfies this recipe"
+                )
             preferred = [
                 asset
                 for asset in pool
-                if asset.source_sample_id != background_sample_id
-                and asset.source_sample_id not in used_donor_ids
+                if (
+                    (
+                        asset.source_dataset_fingerprint
+                        or self.background_dataset_fingerprint
+                    ),
+                    asset.source_sample_id,
+                )
+                not in used_donor_ids
             ]
             if preferred:
                 pool = preferred
@@ -121,6 +160,25 @@ class RecipeSampler:
         )
         weights /= weights.sum()
         return pool[int(rng.choice(len(pool), p=weights))]
+
+    def _is_self_asset(
+        self,
+        asset: AssetRecord,
+        *,
+        background_sample_id: str,
+        background_image_sha256: str,
+    ) -> bool:
+        """Match source identity by bytes first, then dataset-local sample ID."""
+        if asset.source_image_sha256:
+            return asset.source_image_sha256 == background_image_sha256
+        return (
+            (
+                asset.source_dataset_fingerprint
+                or self.background_dataset_fingerprint
+            )
+            == self.background_dataset_fingerprint
+            and asset.source_sample_id == background_sample_id
+        )
 
     def _synthesis_mode(self, rng: np.random.Generator) -> str:
         probabilities = self.synthesis["recipe_probabilities"]
@@ -143,29 +201,49 @@ class RecipeSampler:
         count = self._integer_range(rng, self.synthesis["injected_asset_count"])
         selected: list[AssetRecord] = []
         used_assets: set[str] = set()
-        used_donors: set[str] = set()
+        used_donors: set[tuple[str, str]] = set()
+        background_image_sha256 = self.sample_image_sha256[background_sample_id]
         for _ in range(count):
             eligible_factors = [
                 factor
                 for factor in self.available_factors
                 if any(
                     asset.asset_id not in used_assets
+                    and (
+                        not bool(self.synthesis["avoid_self_donor"])
+                        or not self._is_self_asset(
+                            asset,
+                            background_sample_id=background_sample_id,
+                            background_image_sha256=background_image_sha256,
+                        )
+                    )
                     for asset in self.assets_by_factor[factor]
                 )
             ]
             if not eligible_factors:
+                if not selected and bool(self.synthesis["avoid_self_donor"]):
+                    raise InputContractError(
+                        "no eligible non-self factor asset satisfies this recipe"
+                    )
                 break
             factor = str(rng.choice(eligible_factors))
             asset = self._choose_weighted(
                 rng,
                 self.assets_by_factor[factor],
                 background_sample_id=background_sample_id,
+                background_image_sha256=background_image_sha256,
                 used_asset_ids=used_assets,
                 used_donor_ids=used_donors,
             )
             selected.append(asset)
             used_assets.add(asset.asset_id)
-            used_donors.add(asset.source_sample_id)
+            used_donors.add(
+                (
+                    asset.source_dataset_fingerprint
+                    or self.background_dataset_fingerprint,
+                    asset.source_sample_id,
+                )
+            )
         return selected
 
     def _bucket_size(self, desired: float) -> int:
@@ -224,6 +302,10 @@ class RecipeSampler:
                 rotation_degrees=float(rng.uniform(min_rotation, max_rotation)),
                 residual_strength=float(rng.uniform(min_strength, max_strength)),
                 z_order=z_order,
+                donor_dataset_fingerprint=asset.source_dataset_fingerprint,
+                donor_bank_id=asset.source_bank_id,
+                source_asset_id=asset.source_asset_id,
+                donor_image_sha256=asset.source_image_sha256,
             )
             for z_order, asset in enumerate(assets)
         )

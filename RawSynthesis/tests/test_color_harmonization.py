@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
+from eafd_raw_synthesis.assets import asset_bank_fingerprint
 from eafd_raw_synthesis.color import (
     apply_relative_log_appearance,
     extract_relative_log_appearance,
@@ -169,9 +170,12 @@ class HarmonizationConfigurationTests(unittest.TestCase):
 
     def test_asset_bank_color_encoding_and_raw_identity_must_match(self) -> None:
         config = load_config()
+        raw_fingerprint = "a" * 64
+        annotation_sha256 = "b" * 64
         raw = {
-            "dataset_fingerprint": "raw-a",
-            "annotation_manifest_sha256": "annotation-a",
+            "schema_version": "eafd.raw_manifest.v3",
+            "dataset_fingerprint": raw_fingerprint,
+            "annotation_manifest_sha256": annotation_sha256,
             "factor_order": list(FACTORS),
             "index_config_fingerprint": stable_digest(config["index"]),
             "scoring_policy": copy.deepcopy(config["scoring"]),
@@ -182,10 +186,25 @@ class HarmonizationConfigurationTests(unittest.TestCase):
             ),
         }
         asset = {
-            "schema_version": "eafd.factor_asset_bank.v3",
-            "raw_dataset_fingerprint": "raw-a",
-            "source_annotation_manifest_sha256": "annotation-a",
+            "schema_version": "eafd.factor_asset_bank.v4",
+            "raw_dataset_fingerprint": raw_fingerprint,
+            "source_annotation_manifest_sha256": annotation_sha256,
+            "asset_config_fingerprint": stable_digest(
+                {
+                    "assets": config["assets"],
+                    "appearance_encoding": {
+                        "mode": config["harmonization"]["mode"],
+                        "epsilon": config["harmonization"]["epsilon"],
+                        "shadow_chroma_floor": config["harmonization"][
+                            "shadow_chroma_floor"
+                        ],
+                    },
+                    "scoring": config["scoring"],
+                    "specimen_roi": SPECIMEN_ROI_POLICY,
+                }
+            ),
             "factor_order": list(FACTORS),
+            "normalized_size": config["assets"]["normalized_size"],
             "source_scoring_policy": copy.deepcopy(config["scoring"]),
             "source_specimen_roi_policy": copy.deepcopy(SPECIMEN_ROI_POLICY),
             "appearance_encoding": {
@@ -195,11 +214,14 @@ class HarmonizationConfigurationTests(unittest.TestCase):
                     "shadow_chroma_floor"
                 ],
             },
+            "assets": [],
         }
+        asset["asset_bank_fingerprint"] = asset_bank_fingerprint(asset)
         _validate_asset_manifest(asset, raw, config)
 
         wrong_raw = copy.deepcopy(asset)
-        wrong_raw["raw_dataset_fingerprint"] = "raw-b"
+        wrong_raw["raw_dataset_fingerprint"] = "c" * 64
+        wrong_raw["asset_bank_fingerprint"] = asset_bank_fingerprint(wrong_raw)
         with self.assertRaises(InputContractError):
             _validate_asset_manifest(wrong_raw, raw, config)
 

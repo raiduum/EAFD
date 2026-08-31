@@ -10,7 +10,7 @@ from PIL import Image
 from .assets import load_source_rgb
 from .constants import FACTORS, OVERALL_MASK, SPECIMEN_ROI_POLICY
 from .mask_io import load_logical_mask
-from .records import RawSampleRecord
+from .records import BackgroundSampleRecord, RawSampleRecord
 from .errors import InputContractError
 from .specimen_roi import load_sealed_production_specimen_roi
 from .utils import sha256_file
@@ -164,4 +164,85 @@ class BackgroundStore:
             "verified_clean": np.asarray(
                 [item["verified_clean"] for item in items], dtype=bool
             ),
+        }
+
+
+class CleanBackgroundStore(BackgroundStore):
+    """Load declared-Normal RGB backgrounds with sealed ROI and zero damage."""
+
+    def __init__(
+        self,
+        raw_root: str | Path,
+        artifact_root: str | Path,
+        samples: Iterable[BackgroundSampleRecord],
+        *,
+        output_height: int,
+        output_width: int,
+        cache_items: int = 64,
+    ) -> None:
+        super().__init__(
+            raw_root,
+            samples,  # type: ignore[arg-type]
+            output_height=output_height,
+            output_width=output_width,
+            index_config={},
+            cache_items=cache_items,
+        )
+        self.raw_root = Path(raw_root).resolve()
+        self.artifact_root = Path(artifact_root).resolve()
+
+    def _load(self, sample_id: str) -> dict[str, Any]:
+        sample = self.samples[sample_id]
+        if not isinstance(sample, BackgroundSampleRecord):
+            raise InputContractError(
+                f"BACKGROUND_RECORD_TYPE_MISMATCH: {sample_id}"
+            )
+        image_member = Path(sample.image_path)
+        source_path = (self.raw_root / image_member).resolve()
+        if image_member.is_absolute() or not source_path.is_relative_to(self.raw_root):
+            raise InputContractError(
+                f"BACKGROUND_IMAGE_PATH_OUTSIDE_RAW_ROOT: {sample.image_path}"
+            )
+        if not source_path.is_file():
+            raise InputContractError(f"BACKGROUND_SOURCE_MISSING: {sample.sample_id}")
+        if sha256_file(source_path) != sample.image_sha256:
+            raise InputContractError(
+                f"BACKGROUND_SOURCE_HASH_MISMATCH: {sample.sample_id}"
+            )
+        source_rgb = load_source_rgb(source_path)
+        if (source_rgb.shape[1], source_rgb.shape[0]) != (
+            sample.width,
+            sample.height,
+        ):
+            raise InputContractError(
+                f"BACKGROUND_SOURCE_DIMENSION_MISMATCH: {sample.sample_id}"
+            )
+        if sample.source_role != "clean":
+            raise InputContractError(
+                f"BACKGROUND_NOT_DECLARED_CLEAN: {sample.sample_id}"
+            )
+        if sample.specimen_roi_policy_id != SPECIMEN_ROI_POLICY["policy_id"]:
+            raise InputContractError(
+                f"SPECIMEN_ROI_POLICY_MISMATCH: {sample.sample_id}"
+            )
+        specimen_roi = load_sealed_production_specimen_roi(
+            self.artifact_root,
+            sample.specimen_roi_path,
+            expected_size=(sample.width, sample.height),
+            expected_file_sha256=sample.specimen_roi_file_sha256,
+            expected_canonical_sha256=sample.specimen_roi_sha256,
+            expected_pixel_count=sample.specimen_pixel_count,
+            expected_policy_id=sample.specimen_roi_policy_id,
+        )
+        rgb = _resize_rgb_cover(source_rgb, self.target_size)
+        surface = _resize_mask_cover(specimen_roi, self.target_size)
+        empty = np.zeros((len(FACTORS), surface.shape[0], surface.shape[1]), dtype=bool)
+        return {
+            "sample_id": sample.sample_id,
+            "rgb": np.ascontiguousarray(rgb, dtype=np.uint8),
+            "factor_masks": empty,
+            "factor_scores": np.zeros(len(FACTORS), dtype=np.float64),
+            "overall_mask": np.zeros_like(surface, dtype=bool),
+            "surface_mask": np.ascontiguousarray(surface, dtype=bool),
+            "verified_clean": True,
         }

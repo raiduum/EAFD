@@ -22,6 +22,34 @@ from .specimen_roi import load_sealed_production_specimen_roi
 from .utils import read_json, sha256_file, stable_digest, write_json_atomic
 
 
+ASSET_BANK_SCHEMA_VERSION = "eafd.factor_asset_bank.v4"
+_ASSET_BANK_FINGERPRINT_FIELDS: tuple[str, ...] = (
+    "schema_version",
+    "raw_dataset_fingerprint",
+    "source_annotation_manifest_sha256",
+    "asset_config_fingerprint",
+    "factor_order",
+    "normalized_size",
+    "appearance_encoding",
+    "source_scoring_policy",
+    "source_specimen_roi_policy",
+    "assets",
+)
+
+
+def asset_bank_fingerprint(manifest: dict[str, Any]) -> str:
+    """Return the path-independent canonical identity of a donor bank."""
+    try:
+        payload = {
+            key: manifest[key] for key in _ASSET_BANK_FINGERPRINT_FIELDS
+        }
+    except KeyError as exc:
+        raise InputContractError(
+            f"DONOR_BANK_FINGERPRINT_FIELD_MISSING: {exc.args[0]}"
+        ) from exc
+    return stable_digest(payload)
+
+
 def load_source_rgb(path: str | Path) -> np.ndarray:
     with Image.open(path) as opened:
         image = ImageOps.exif_transpose(opened)
@@ -386,12 +414,20 @@ def build_asset_bank(
                 )
                 signature = stable_digest(
                     {
+                        "source_dataset_fingerprint": manifest[
+                            "dataset_fingerprint"
+                        ],
                         "sample": sample.sample_id,
+                        "source_image_sha256": sample.image_sha256,
                         "primary": primary_factor,
                         "bbox": list(crop_bbox),
                         "semantics": list(semantic_factors),
                         "semantic_scores": {
                             factor: sample.masks[factor].score
+                            for factor in semantic_factors
+                        },
+                        "semantic_mask_sha256": {
+                            factor: sample.masks[factor].sha256
                             for factor in semantic_factors
                         },
                         "config": config_fingerprint,
@@ -400,7 +436,7 @@ def build_asset_bank(
                 if signature in dedupe:
                     continue
                 dedupe.add(signature)
-                asset_id = f"asset_{signature[:20]}"
+                asset_id = f"asset_{signature}"
                 relative_path = Path("assets") / primary_factor / f"{asset_id}.npz"
                 asset_path = destination / relative_path
                 _write_asset_npz(asset_path, arrays)
@@ -444,12 +480,16 @@ def build_asset_bank(
                         overlap_fractions={
                             key: float(value) for key, value in overlap.items()
                         },
+                        source_dataset_fingerprint=manifest[
+                            "dataset_fingerprint"
+                        ],
+                        source_image_sha256=sample.image_sha256,
                     )
                 )
 
     records.sort(key=lambda record: record.asset_id)
     asset_manifest = {
-        "schema_version": "eafd.factor_asset_bank.v3",
+        "schema_version": ASSET_BANK_SCHEMA_VERSION,
         "raw_dataset_fingerprint": manifest["dataset_fingerprint"],
         "source_annotation_manifest_sha256": manifest[
             "annotation_manifest_sha256"
@@ -467,18 +507,21 @@ def build_asset_bank(
         "source_scoring_policy": dict(config["scoring"]),
         "source_specimen_roi_policy": dict(SPECIMEN_ROI_POLICY),
         "assets": [record.to_dict() for record in records],
-        "summary": {
-            "asset_count": len(records),
-            "factor_patch_count": sum(
-                record.asset_kind == "factor_patch" for record in records
-            ),
-            "composite_patch_count": sum(
-                record.asset_kind == "composite_patch" for record in records
-            ),
-            "assets_containing_factor": {
-                factor: sum(factor in record.semantic_factors for record in records)
-                for factor in FACTORS
-            },
+    }
+    asset_manifest["asset_bank_fingerprint"] = asset_bank_fingerprint(
+        asset_manifest
+    )
+    asset_manifest["summary"] = {
+        "asset_count": len(records),
+        "factor_patch_count": sum(
+            record.asset_kind == "factor_patch" for record in records
+        ),
+        "composite_patch_count": sum(
+            record.asset_kind == "composite_patch" for record in records
+        ),
+        "assets_containing_factor": {
+            factor: sum(factor in record.semantic_factors for record in records)
+            for factor in FACTORS
         },
     }
     write_json_atomic(destination / "asset_manifest.json", asset_manifest)

@@ -85,6 +85,39 @@ class RawSampleRecord:
 
 
 @dataclass(frozen=True)
+class BackgroundSampleRecord:
+    sample_id: str
+    image_path: str
+    image_sha256: str
+    width: int
+    height: int
+    image_mode: str
+    specimen_roi_path: str
+    specimen_roi_file_sha256: str
+    specimen_roi_sha256: str
+    specimen_pixel_count: int
+    specimen_roi_policy_id: str
+    source_role: str = "clean"
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "BackgroundSampleRecord":
+        return cls(
+            sample_id=str(data["sample_id"]),
+            image_path=str(data["image_path"]),
+            image_sha256=str(data["image_sha256"]),
+            width=int(data["width"]),
+            height=int(data["height"]),
+            image_mode=str(data["image_mode"]),
+            specimen_roi_path=str(data["specimen_roi_path"]),
+            specimen_roi_file_sha256=str(data["specimen_roi_file_sha256"]),
+            specimen_roi_sha256=str(data["specimen_roi_sha256"]),
+            specimen_pixel_count=int(data["specimen_pixel_count"]),
+            specimen_roi_policy_id=str(data["specimen_roi_policy_id"]),
+            source_role=str(data.get("source_role", "clean")),
+        )
+
+
+@dataclass(frozen=True)
 class AssetRecord:
     asset_id: str
     primary_factor: str
@@ -106,11 +139,26 @@ class AssetRecord:
     source_specimen_area_fraction: float
     semantic_pixel_counts: dict[str, int]
     overlap_fractions: dict[str, float]
+    # The v4 bank persists source dataset/image identity. Bank and source-asset
+    # IDs remain runtime bindings so independently prepared banks can be routed
+    # together without rewriting either bank on disk.
+    source_dataset_fingerprint: str | None = None
+    source_bank_id: str | None = None
+    source_asset_id: str | None = None
+    source_image_sha256: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["source_bbox_xyxy"] = list(self.source_bbox_xyxy)
         data["semantic_factors"] = list(self.semantic_factors)
+        for key in (
+            "source_dataset_fingerprint",
+            "source_bank_id",
+            "source_asset_id",
+            "source_image_sha256",
+        ):
+            if data[key] is None:
+                data.pop(key)
         return data
 
     @classmethod
