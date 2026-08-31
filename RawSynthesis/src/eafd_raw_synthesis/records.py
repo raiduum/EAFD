@@ -55,6 +55,8 @@ class RawSampleRecord:
     image_height: int
     image_mode: str
     specimen_roi_policy_id: str
+    specimen_roi_path: str
+    specimen_roi_file_sha256: str
     specimen_roi_sha256: str
     specimen_pixel_count: int
     source_copy_index: int | None

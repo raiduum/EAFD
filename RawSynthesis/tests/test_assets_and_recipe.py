@@ -85,6 +85,8 @@ class RecipeTests(unittest.TestCase):
             "image_height": 64,
             "image_mode": "RGB",
             "specimen_roi_policy_id": "production_nominal_radial_ellipse_v1",
+            "specimen_roi_path": ".eafd_batch/production_nominal_roi_v1/test.png",
+            "specimen_roi_file_sha256": "file-roi",
             "specimen_roi_sha256": "roi",
             "specimen_pixel_count": 4096,
             "source_copy_index": None,

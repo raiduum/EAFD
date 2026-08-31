@@ -18,7 +18,7 @@ from .errors import InputContractError
 from .mask_io import load_logical_mask
 from .records import AssetRecord, RawSampleRecord
 from .regions import grouped_regions
-from .specimen_roi import load_production_specimen_roi, specimen_roi_sha256
+from .specimen_roi import load_sealed_production_specimen_roi
 from .utils import read_json, sha256_file, stable_digest, write_json_atomic
 
 
@@ -208,7 +208,7 @@ def build_asset_bank(
     config: dict[str, Any],
 ) -> dict[str, Any]:
     manifest = read_json(raw_manifest) if isinstance(raw_manifest, (str, Path)) else raw_manifest
-    if manifest.get("schema_version") != "eafd.raw_manifest.v2":
+    if manifest.get("schema_version") != "eafd.raw_manifest.v3":
         raise InputContractError("unsupported raw manifest schema")
     if manifest.get("factor_order") != list(FACTORS):
         raise InputContractError("RAW_FACTOR_ORDER_MISMATCH")
@@ -284,18 +284,15 @@ def build_asset_bank(
             raise InputContractError(
                 f"SPECIMEN_ROI_POLICY_MISMATCH: {sample.sample_id}"
             )
-        specimen_roi = load_production_specimen_roi(
-            image_path,
+        specimen_roi = load_sealed_production_specimen_roi(
+            raw_root,
+            sample.specimen_roi_path,
             expected_size=(width, height),
+            expected_file_sha256=sample.specimen_roi_file_sha256,
+            expected_canonical_sha256=sample.specimen_roi_sha256,
+            expected_pixel_count=sample.specimen_pixel_count,
+            expected_policy_id=sample.specimen_roi_policy_id,
         )
-        if specimen_roi_sha256(specimen_roi) != sample.specimen_roi_sha256:
-            raise InputContractError(
-                f"SPECIMEN_ROI_HASH_CHANGED_AFTER_INDEX: {sample.sample_id}"
-            )
-        if int(np.count_nonzero(specimen_roi)) != sample.specimen_pixel_count:
-            raise InputContractError(
-                f"SPECIMEN_ROI_AREA_CHANGED_AFTER_INDEX: {sample.sample_id}"
-            )
         for factor, mask in masks.items():
             if np.any(mask & ~specimen_roi):
                 raise InputContractError(

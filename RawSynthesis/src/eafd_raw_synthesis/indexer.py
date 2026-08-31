@@ -27,7 +27,9 @@ from .evidence import (
 )
 from .mask_io import decode_binary_mask, load_specimen_roi
 from .records import MaskRecord, ParsedName, RawSampleRecord
-from .specimen_roi import load_production_specimen_roi, specimen_roi_sha256
+from .specimen_roi import (
+    load_sealed_production_specimen_roi,
+)
 from .utils import read_json, relative_posix, sha256_file, stable_digest, write_json_atomic
 
 
@@ -164,6 +166,28 @@ def _specimen_pixel_count(rows: list[dict[str, Any]]) -> int | None:
     return int(round(sum(estimates) / len(estimates)))
 
 
+def _resolve_dependency_path(root: Path, attested_path: str) -> Path:
+    """Resolve a sealed artifact after a whole raw directory is relocated."""
+    candidate = Path(attested_path)
+    if not candidate.is_absolute():
+        candidate = root / candidate
+    if (
+        not candidate.is_file()
+        or not candidate.resolve().is_relative_to(root.resolve())
+    ) and ".eafd_batch" in Path(attested_path).parts:
+        parts = Path(attested_path).parts
+        index = parts.index(".eafd_batch")
+        candidate = root.joinpath(*parts[index:])
+    if (
+        not candidate.is_file()
+        or not candidate.resolve().is_relative_to(root.resolve())
+    ):
+        raise InputContractError(
+            f"SEALED_DEPENDENCY_MISSING_OR_OUTSIDE_RAW_ROOT: {attested_path}"
+        )
+    return candidate
+
+
 def _validate_attested_dino_roi(
     root: Path,
     rows: list[dict[str, Any]],
@@ -193,21 +217,13 @@ def _validate_attested_dino_roi(
             ) from exc
     if len(paths) != 1 or len(hashes) != 1:
         raise InputContractError("NON_UNIFORM_SPECIMEN_ROI_ATTESTATION")
-    attested_path = Path(next(iter(paths)))
-    roi_path = attested_path
-    if (
-        not roi_path.is_file()
-        or not roi_path.resolve().is_relative_to(root.resolve())
-    ) and ".eafd_batch" in attested_path.parts:
-        index = attested_path.parts.index(".eafd_batch")
-        roi_path = root.joinpath(*attested_path.parts[index:])
-    if (
-        not roi_path.is_file()
-        or not roi_path.resolve().is_relative_to(root.resolve())
-    ):
+    attested_path = next(iter(paths))
+    try:
+        roi_path = _resolve_dependency_path(root, attested_path)
+    except InputContractError as exc:
         raise InputContractError(
             f"DINO_QA_SPECIMEN_ROI_MISSING: {attested_path}"
-        )
+        ) from exc
     expected_hash = next(iter(hashes))
     actual_hash = sha256_file(roi_path)
     if actual_hash != expected_hash:
@@ -221,6 +237,55 @@ def _validate_attested_dino_roi(
         else roi_path.resolve().as_posix()
     )
     return path_value, actual_hash
+
+
+def _validate_attested_production_roi(
+    root: Path,
+    dependency_attestation: dict[str, Any],
+    *,
+    expected_size: tuple[int, int],
+    expected_raw_sha256: str,
+    expected_pixel_count: int | None,
+) -> tuple[str, str, str, np.ndarray]:
+    """Load the immutable, cross-platform production ROI geometry seal."""
+    try:
+        attestation = dependency_attestation["production_roi"]
+        policy_id = str(attestation["policy_id"])
+        attested_path = str(attestation["path"])
+        file_sha256 = str(attestation["file_sha256"])
+        canonical_sha256 = str(attestation["canonical_sha256"])
+        pixel_count = int(attestation["pixel_count"])
+        raw_sha256 = str(attestation["raw_sha256"])
+        width = int(attestation["width"])
+        height = int(attestation["height"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise InputContractError("PRODUCTION_ROI_ATTESTATION_MISSING") from exc
+    if (
+        policy_id != str(SPECIMEN_ROI_POLICY["policy_id"])
+        or raw_sha256 != expected_raw_sha256
+        or (width, height) != expected_size
+        or pixel_count <= 0
+        or len(file_sha256) != 64
+        or len(canonical_sha256) != 64
+    ):
+        raise InputContractError("PRODUCTION_ROI_ATTESTATION_MISMATCH")
+    if expected_pixel_count is not None and pixel_count != expected_pixel_count:
+        raise InputContractError(
+            "SPECIMEN_DENOMINATOR_ROI_MISMATCH: "
+            f"manifest={expected_pixel_count}, sealed_roi={pixel_count}"
+        )
+    roi_path = _resolve_dependency_path(root, attested_path)
+    path_value = relative_posix(roi_path, root)
+    binary = load_sealed_production_specimen_roi(
+        root,
+        path_value,
+        expected_size=expected_size,
+        expected_file_sha256=file_sha256,
+        expected_canonical_sha256=canonical_sha256,
+        expected_pixel_count=pixel_count,
+        expected_policy_id=policy_id,
+    )
+    return path_value, file_sha256, canonical_sha256, binary
 
 
 def _uniform_dependency_attestation(
@@ -361,32 +426,31 @@ def index_raw_folder(
             expected_size=(image_width, image_height),
             expected_raw_sha256=image_hash,
         )
-        specimen_roi = load_production_specimen_roi(
-            image_path,
-            expected_size=(image_width, image_height),
-        )
-        specimen_roi_hash = specimen_roi_sha256(specimen_roi)
         inferred_pixels = _specimen_pixel_count(sample_rows)
+        (
+            specimen_roi_path,
+            specimen_roi_file_hash,
+            specimen_roi_hash,
+            specimen_roi,
+        ) = _validate_attested_production_roi(
+            root,
+            dependency_attestation,
+            expected_size=(image_width, image_height),
+            expected_raw_sha256=image_hash,
+            expected_pixel_count=inferred_pixels,
+        )
         specimen_pixels = int(np.count_nonzero(specimen_roi))
         if specimen_pixels <= 0:
             raise InputContractError(
                 f"PRODUCTION_SPECIMEN_ROI_EMPTY: {raw_filename}"
-            )
-        if inferred_pixels is not None and inferred_pixels != specimen_pixels:
-            raise InputContractError(
-                f"SPECIMEN_DENOMINATOR_ROI_MISMATCH: {raw_filename}: "
-                f"manifest={inferred_pixels}, production_roi={specimen_pixels}"
             )
         fingerprint_rows.append(
             {"path": f"dino_qa:{dino_roi_path}", "sha256": dino_roi_hash}
         )
         fingerprint_rows.append(
             {
-                "path": (
-                    f"derived_roi:{raw_filename}:"
-                    f"{SPECIMEN_ROI_POLICY['policy_id']}"
-                ),
-                "sha256": specimen_roi_hash,
+                "path": f"production_roi:{specimen_roi_path}",
+                "sha256": specimen_roi_file_hash,
             }
         )
         decoded: dict[str, np.ndarray] = {}
@@ -646,6 +710,8 @@ def index_raw_folder(
                 image_height=image_height,
                 image_mode=image_mode,
                 specimen_roi_policy_id=str(SPECIMEN_ROI_POLICY["policy_id"]),
+                specimen_roi_path=specimen_roi_path,
+                specimen_roi_file_sha256=specimen_roi_file_hash,
                 specimen_roi_sha256=specimen_roi_hash,
                 specimen_pixel_count=specimen_pixels,
                 source_copy_index=parsed_image.copy_index,
@@ -680,7 +746,7 @@ def index_raw_folder(
 
     scoring_policy = dict(config["scoring"])
     manifest = {
-        "schema_version": "eafd.raw_manifest.v2",
+        "schema_version": "eafd.raw_manifest.v3",
         "dataset_fingerprint": stable_digest(
             {
                 "files": sorted(fingerprint_rows, key=lambda item: item["path"]),

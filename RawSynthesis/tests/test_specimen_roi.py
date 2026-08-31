@@ -12,13 +12,37 @@ from eafd_raw_synthesis.errors import InputContractError
 from eafd_raw_synthesis import specimen_roi
 from eafd_raw_synthesis.specimen_roi import (
     load_production_specimen_roi,
+    load_sealed_production_specimen_roi,
     specimen_roi_sha256,
 )
+from eafd_raw_synthesis.utils import sha256_file
 
 from helpers import write_rgb
 
 
 class ProductionSpecimenRoiTests(unittest.TestCase):
+    def test_sealed_roi_load_does_not_rerun_opencv_geometry(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            artifact = root / ".eafd_batch" / "production" / "source.png"
+            artifact.parent.mkdir(parents=True)
+            binary = np.zeros((16, 20), dtype=bool)
+            binary[2:14, 3:17] = True
+            from PIL import Image
+
+            Image.fromarray(binary.astype(np.uint8) * 255, mode="L").save(artifact)
+            with mock.patch.object(specimen_roi.cv2, "__version__", "0.0.0"):
+                loaded = load_sealed_production_specimen_roi(
+                    root,
+                    artifact.relative_to(root).as_posix(),
+                    expected_size=(20, 16),
+                    expected_file_sha256=sha256_file(artifact),
+                    expected_canonical_sha256=specimen_roi_sha256(binary),
+                    expected_pixel_count=int(binary.sum()),
+                    expected_policy_id=str(SPECIMEN_ROI_POLICY["policy_id"]),
+                )
+            self.assertTrue(np.array_equal(loaded, binary))
+
     def test_opencv_version_is_part_of_the_runtime_contract(self) -> None:
         with mock.patch.object(specimen_roi.cv2, "__version__", "0.0.0"):
             with self.assertRaisesRegex(
