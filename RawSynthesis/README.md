@@ -1,13 +1,15 @@
 # EAFD Raw Synthesis
 
 `eafd-raw-synth` builds deterministic synthetic RGB data from the current EAFD
-four-factor masks. Version 0.3 is a breaking contract update: legacy five-factor
+four-factor masks. Version 0.4 separates clean recipient backgrounds from
+annotated damage donors, supports one or more independently prepared donor
+banks, and records both provenance chains in every run. Legacy five-factor
 names, annotation-confidence labels, confirmation suffixes, and the
 `definite/possible` C gate are not supported.
 
 ## Authoritative input contract
 
-Every raw directory must contain an authoritative mask manifest. Use
+Every **donor** raw directory must contain an authoritative mask manifest. Use
 `EAFD_all_mask_manifest.json` by default or pass another file with
 `--annotation-manifest`. The manifest, not filename discovery, is the label
 authority. When the default name is absent, one unique
@@ -67,6 +69,15 @@ attestations are rechecked whenever the sample is consumed. The production ROI
 must exactly reproduce the manifest's specimen-area denominator, and every
 stored factor/EAFD pixel must be inside it. A mismatch is fatal; the tool never
 expands, clips, or otherwise edits authoritative label geometry to make it fit.
+
+A clean recipient directory such as `Normal` contains only RGB originals. It
+is prepared with `prepare-backgrounds`, which seals a specimen ROI and explicit
+zero-factor/clean provenance for each source without fabricating C/F/G/D/EAFD
+mask files. Donor preparation and clean-background preparation are independent;
+changing `--work-dir` never changes the role of an input dataset.
+This is an explicit dataset-role declaration, not a claim that the program has
+visually proved the absence of every possible defect. Synthetic records retain
+that distinction as `source_declared_clean` and `source_clean_provenance`.
 
 ## Scoring contract
 
@@ -151,34 +162,62 @@ eafd-raw-synth --device cpu index \
   --manifest /work/raw_manifest.json
 ```
 
-Index and build the four-plane asset bank:
+Validate Frozen and build its four-plane donor bank once:
 
 ```bash
-eafd-raw-synth prepare \
-  --raw-dir /data/Frozen \
-  --annotation-manifest /data/Frozen/EAFD_all_mask_manifest.portable.json \
-  --work-dir /work/eafd
+eafd-raw-synth prepare-donors \
+  --raw-dir /data/Raw_data/Frozen \
+  --annotation-manifest /data/Raw_data/Frozen/EAFD_all_mask_manifest.json \
+  --work-dir /data/Raw_data/eafd_work/Frozen
 ```
 
-Generate a range:
+Prepare source-only Normal RGB images once. This creates
+`background_manifest.json` plus sealed ROI artifacts under the work directory;
+it does not modify `Normal`:
+
+```bash
+eafd-raw-synth prepare-backgrounds \
+  --raw-dir /data/Raw_data/Normal \
+  --work-dir /data/Raw_data/eafd_work/Normal
+```
+
+The background manifest records roots relative to its own location. Moving the
+complete `Raw_data` layout (including `Normal` and `eafd_work`) to Linux
+therefore does not require another prepare pass. Moving only one of those trees
+breaks the declared layout and is rejected rather than silently reading a
+different source.
+
+Apply Frozen donor factors to Normal backgrounds:
 
 ```bash
 eafd-raw-synth generate \
-  --manifest /work/eafd/raw_manifest.json \
-  --asset-bank /work/eafd/asset_bank \
-  --output /output/run_001 \
+  --background-manifest /data/Raw_data/eafd_work/Normal/background_manifest.json \
+  --asset-bank /data/Raw_data/eafd_work/Frozen/asset_bank \
+  --output /data/Raw_data/synthetic_output/normal_frozen_001 \
   --start-index 0 --count 1000
 ```
 
-Or run preparation and generation together:
+To use both Frozen and Ambiguous donors, prepare Ambiguous in its own work
+directory and repeat `--asset-bank`. Bank order is semantically irrelevant and
+duplicate banks are rejected:
 
 ```bash
-eafd-raw-synth run \
-  --raw-dir /data/Frozen \
-  --annotation-manifest /data/Frozen/EAFD_all_mask_manifest.portable.json \
-  --work-dir /work/eafd \
-  --output /output/run_001
+eafd-raw-synth prepare-donors \
+  --raw-dir /data/Raw_data/Ambiguous \
+  --annotation-manifest /data/Raw_data/Ambiguous/EAFD_ambiguous_mask_manifest.json \
+  --work-dir /data/Raw_data/eafd_work/Ambiguous
+
+eafd-raw-synth generate \
+  --background-manifest /data/Raw_data/eafd_work/Normal/background_manifest.json \
+  --asset-bank /data/Raw_data/eafd_work/Frozen/asset_bank \
+  --asset-bank /data/Raw_data/eafd_work/Ambiguous/asset_bank \
+  --output /data/Raw_data/synthetic_output/normal_mixed_001
 ```
+
+`prepare` remains a deprecated alias for `prepare-donors`. The legacy `run`
+command remains available only for annotated same-dataset background/donor
+runs; cross-dataset runs use the explicit preparation and `generate` commands
+above.
 
 `inject` recipes select one or more real C/F/G/D assets without imposing a C
 companion rule. `no_injection` changes only observation conditions; it does not
@@ -202,17 +241,23 @@ Current incompatible schemas are:
 
 ```text
 eafd.raw_manifest.v3
-eafd.factor_asset_bank.v3
-eafd.synthetic_record.v2
-eafd.synthesis_run_summary.v2
+eafd.background_manifest.v1
+eafd.factor_asset_bank.v4
+eafd.synthetic_record.v3
+eafd.synthesis_run_summary.v3
 ```
 
-Asset banks and raw manifests from earlier versions must be rebuilt. Synthetic records preserve
+Asset banks from earlier versions must be rebuilt; authoritative annotation
+manifests and masks do not need to be relabeled. Synthetic records preserve
 factor scores and levels, EAFD score and level, source-score snapshots,
 specimen pixel count, scoring policy IDs, recipes, and file hashes for replay
-and audit. The run summary also stores the full effective configuration, seed,
-and its stable fingerprint. Raw manifests also seal the exact index, scoring,
-production specimen-ROI, and C-geometry policies. Raw RGB, retained masks,
-sealed production ROI artifacts, DINO QA dependency artifacts, and NPZ factor
-assets are hash-checked again when they are consumed. Post-index mutation
-therefore fails instead of silently changing a run.
+and audit. Each placement identifies its donor dataset, bank, source image, and
+source asset. The run summary stores the background manifest, ordered donor-bank
+set, full effective configuration, seed, and stable synthesis namespace. Raw
+RGB, retained masks, sealed production ROI artifacts, DINO QA dependency
+artifacts, and NPZ factor assets are hash-checked again when consumed.
+Post-prepare mutation therefore fails instead of silently changing a run.
+Canonical manifest content is used for provenance, so passing the same
+background manifest by path or as a parsed object is identical. Execution-only
+settings such as device, batch size, cache size, and writer count do not alter
+synthetic IDs or recipe seeds.

@@ -39,7 +39,7 @@ class AssetExtractionTests(unittest.TestCase):
             manifest = index_raw_folder(root, config=config)
             bank = build_asset_bank(manifest, output_root=root / "bank", config=config)
 
-            self.assertEqual(bank["schema_version"], "eafd.factor_asset_bank.v3")
+            self.assertEqual(bank["schema_version"], "eafd.factor_asset_bank.v4")
             self.assertGreater(bank["summary"]["asset_count"], 0)
             self.assertEqual(
                 {asset["primary_factor"] for asset in bank["assets"]}, {"F"}
@@ -129,7 +129,7 @@ class RecipeTests(unittest.TestCase):
         samples = (self._sample("20_1_1"), self._sample("0_1_2"))
         assets = (
             self._asset("crack", "C", "-5_1_3"),
-            self._asset("paste", "F", "0_1_2"),
+            self._asset("paste", "F", "0_1_9"),
             self._asset("powder", "G", "-10_1_4"),
         )
         sampler = RecipeSampler(
@@ -156,6 +156,80 @@ class RecipeTests(unittest.TestCase):
         recipe = sampler.sample(0, synthesis_mode_override="no_injection")
         self.assertEqual(recipe.synthesis_mode, "no_injection")
         self.assertEqual(recipe.placements, ())
+
+    def test_same_local_id_in_a_different_dataset_is_not_self(self) -> None:
+        config = load_config()
+        config["synthesis"]["injected_asset_count"] = [1, 1]
+        background = replace(
+            self._sample("shared"), image_sha256="a" * 64
+        )
+        donor = replace(
+            self._asset("foreign", "F", "shared"),
+            source_dataset_fingerprint="d" * 64,
+            source_image_sha256="b" * 64,
+        )
+        sampler = RecipeSampler(
+            (background,),
+            (donor,),
+            dataset_fingerprint="e" * 64,
+            background_dataset_fingerprint="c" * 64,
+            config=config,
+        )
+
+        recipe = sampler.sample(0, synthesis_mode_override="inject")
+        self.assertEqual(recipe.placements[0].donor_sample_id, "shared")
+
+    def test_duplicate_rgb_is_hard_filtered_even_across_datasets(self) -> None:
+        config = load_config()
+        config["synthesis"]["injected_asset_count"] = [1, 1]
+        source_hash = "a" * 64
+        background = replace(
+            self._sample("background"), image_sha256=source_hash
+        )
+        copied_donor = replace(
+            self._asset("copy", "F", "different-local-id"),
+            source_dataset_fingerprint="d" * 64,
+            source_image_sha256=source_hash,
+        )
+        sampler = RecipeSampler(
+            (background,),
+            (copied_donor,),
+            dataset_fingerprint="e" * 64,
+            background_dataset_fingerprint="c" * 64,
+            config=config,
+        )
+
+        with self.assertRaisesRegex(InputContractError, "non-self"):
+            sampler.sample(0, synthesis_mode_override="inject")
+
+    def test_self_only_factor_does_not_hide_an_eligible_factor(self) -> None:
+        config = load_config()
+        config["synthesis"]["injected_asset_count"] = [1, 1]
+        source_hash = "a" * 64
+        background = replace(
+            self._sample("background"), image_sha256=source_hash
+        )
+        self_copy = replace(
+            self._asset("self-copy", "C", "copied-id"),
+            source_dataset_fingerprint="d" * 64,
+            source_image_sha256=source_hash,
+        )
+        eligible = replace(
+            self._asset("eligible", "F", "foreign"),
+            source_dataset_fingerprint="d" * 64,
+            source_image_sha256="b" * 64,
+        )
+        sampler = RecipeSampler(
+            (background,),
+            (self_copy, eligible),
+            dataset_fingerprint="e" * 64,
+            background_dataset_fingerprint="c" * 64,
+            config=config,
+        )
+
+        recipe = sampler.sample(0, synthesis_mode_override="inject")
+        self.assertEqual(recipe.placements[0].source_asset_id, None)
+        self.assertEqual(recipe.placements[0].donor_sample_id, "foreign")
 
 
 class AssetTensorStoreContractTests(unittest.TestCase):

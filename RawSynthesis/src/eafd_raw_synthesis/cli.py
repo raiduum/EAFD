@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from .assets import build_asset_bank
+from .background_index import prepare_background_manifest
 from .config import load_config, validate_config
 from .indexer import index_raw_folder
 from .pipeline import generate_dataset, prepare_raw_data
@@ -45,14 +46,50 @@ def _parser() -> argparse.ArgumentParser:
     assets.add_argument("--manifest", type=Path, required=True)
     assets.add_argument("--output", type=Path, required=True)
 
-    prepare = subparsers.add_parser("prepare", help="Index raw data and build assets")
-    prepare.add_argument("--raw-dir", type=Path, required=True)
-    prepare.add_argument("--annotation-manifest", type=Path)
-    prepare.add_argument("--work-dir", type=Path, required=True)
+    def add_donor_prepare(name: str, *, help_text: str) -> None:
+        command = subparsers.add_parser(name, help=help_text)
+        command.add_argument("--raw-dir", type=Path, required=True)
+        command.add_argument("--annotation-manifest", type=Path)
+        command.add_argument("--work-dir", type=Path, required=True)
 
-    generate = subparsers.add_parser("generate", help="Run GPU batch synthesis")
-    generate.add_argument("--manifest", type=Path, required=True)
-    generate.add_argument("--asset-bank", type=Path, required=True)
+    add_donor_prepare(
+        "prepare-donors",
+        help_text="Validate annotated damage data and build a donor asset bank",
+    )
+    add_donor_prepare(
+        "prepare",
+        help_text="Deprecated alias for prepare-donors",
+    )
+
+    backgrounds = subparsers.add_parser(
+        "prepare-backgrounds",
+        help="Prepare source-only Normal RGB images as clean backgrounds",
+    )
+    backgrounds.add_argument("--raw-dir", type=Path, required=True)
+    backgrounds.add_argument("--work-dir", type=Path, required=True)
+    backgrounds.add_argument("--manifest", type=Path)
+
+    generate = subparsers.add_parser(
+        "generate", help="Synthesize from one background manifest and donor banks"
+    )
+    background_source = generate.add_mutually_exclusive_group(required=True)
+    background_source.add_argument(
+        "--background-manifest",
+        type=Path,
+        help="Background-only v1 manifest produced by prepare-backgrounds",
+    )
+    background_source.add_argument(
+        "--manifest",
+        type=Path,
+        help="Deprecated annotated-background raw manifest",
+    )
+    generate.add_argument(
+        "--asset-bank",
+        type=Path,
+        action="append",
+        required=True,
+        help="Donor asset bank root; repeat for multiple banks",
+    )
     generate.add_argument("--output", type=Path, required=True)
     generate.add_argument("--start-index", type=int, default=0)
     generate.add_argument("--count", type=int)
@@ -104,7 +141,7 @@ def main(argv: list[str] | None = None) -> int:
             config=config,
         )
         output = result["summary"]
-    elif arguments.command == "prepare":
+    elif arguments.command in {"prepare", "prepare-donors"}:
         raw, assets = prepare_raw_data(
             arguments.raw_dir,
             arguments.work_dir,
@@ -112,9 +149,15 @@ def main(argv: list[str] | None = None) -> int:
             annotation_manifest_path=arguments.annotation_manifest,
         )
         output = {"raw": raw["summary"], "assets": assets["summary"]}
+    elif arguments.command == "prepare-backgrounds":
+        output = prepare_background_manifest(
+            arguments.raw_dir,
+            arguments.work_dir,
+            manifest_path=arguments.manifest,
+        )["summary"]
     elif arguments.command == "generate":
         output = generate_dataset(
-            arguments.manifest,
+            arguments.background_manifest or arguments.manifest,
             arguments.asset_bank,
             arguments.output,
             config=config,

@@ -27,7 +27,7 @@ class PipelineSmokeTests(unittest.TestCase):
             root = Path(directory)
             raw = root / "raw"
             raw.mkdir()
-            write_complete_sample(raw, "20_1_1", width=64, height=64)
+            write_complete_sample(raw, "20_1_1", width=65, height=64)
             factor = np.zeros((64, 64), dtype=bool)
             factor[12:52, 12:52] = True
             write_complete_sample(
@@ -51,6 +51,9 @@ class PipelineSmokeTests(unittest.TestCase):
                     "roi_buckets": [32, 64],
                     "recipe_probabilities": {"inject": 1.0, "no_injection": 0.0},
                     "injected_asset_count": [1, 1],
+                    "placement_scale_fraction": [1.0, 1.0],
+                    "center_fraction": [0.5, 0.5],
+                    "rotation_degrees": [0.0, 0.0],
                 }
             )
             validate_config(config)
@@ -59,31 +62,34 @@ class PipelineSmokeTests(unittest.TestCase):
             )
             self.assertEqual(raw_manifest["schema_version"], "eafd.raw_manifest.v3")
             self.assertEqual(
-                asset_manifest["schema_version"], "eafd.factor_asset_bank.v3"
+                asset_manifest["schema_version"], "eafd.factor_asset_bank.v4"
             )
             summary = generate_dataset(
                 raw_manifest,
                 root / "work" / "asset_bank",
                 root / "out",
                 config=config,
+                start_index=1,
                 count=1,
             )
+            self.assertEqual(len(summary["donor_banks"]), 1)
+            donor_provenance = summary["donor_banks"][0]
             self.assertEqual(
-                summary["source_annotation_manifest_sha256"],
+                donor_provenance["source_annotation_manifest_sha256"],
                 raw_manifest["annotation_manifest_sha256"],
             )
-            self.assertEqual(len(summary["asset_manifest_sha256"]), 64)
+            self.assertEqual(len(donor_provenance["asset_manifest_sha256"]), 64)
             persisted_summary = json.loads(
                 (root / "out" / "run_summary.json").read_text()
             )
             self.assertEqual(
-                persisted_summary["asset_manifest_sha256"],
-                summary["asset_manifest_sha256"],
+                persisted_summary["donor_banks"],
+                summary["donor_banks"],
             )
             record = json.loads(
                 (root / "out" / "synthetic_manifest.jsonl").read_text()
             )
-            self.assertEqual(record["schema_version"], "eafd.synthetic_record.v2")
+            self.assertEqual(record["schema_version"], "eafd.synthetic_record.v3")
             self.assertEqual(set(record["factor_scores"]), {"C", "F", "G", "D"})
             self.assertEqual(record["mask_status"]["C"], "omitted_below_0.25")
             self.assertIn("EAFD", record["mask_paths"])
@@ -93,6 +99,7 @@ class PipelineSmokeTests(unittest.TestCase):
                 root / "work" / "asset_bank",
                 root / "out_replay",
                 config=config,
+                start_index=1,
                 count=1,
             )
             self.assertEqual(
@@ -110,7 +117,7 @@ class PipelineSmokeTests(unittest.TestCase):
                 ).digest()
                 self.assertEqual(first, replay)
 
-            requested_source = raw / raw_manifest["samples"][0]["image_path"]
+            requested_source = raw / raw_manifest["samples"][1]["image_path"]
             original_bytes = requested_source.read_bytes()
             requested_source.write_bytes(b"tampered raw")
             with self.assertRaisesRegex(
@@ -121,6 +128,7 @@ class PipelineSmokeTests(unittest.TestCase):
                     root / "work" / "asset_bank",
                     root / "out_tampered_raw",
                     config=config,
+                    start_index=1,
                     count=1,
                 )
             requested_source.write_bytes(original_bytes)
@@ -133,6 +141,7 @@ class PipelineSmokeTests(unittest.TestCase):
                     root / "work" / "asset_bank",
                     root / "out_tampered_asset",
                     config=config,
+                    start_index=1,
                     count=1,
                 )
 
