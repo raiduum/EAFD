@@ -1,16 +1,42 @@
 from __future__ import annotations
 
 import hashlib
+import platform
 import struct
 from pathlib import Path
 
 import cv2
 import numpy as np
+import scipy
 from scipy.ndimage import median_filter
 
 from .constants import SPECIMEN_ROI_POLICY
 from .errors import InputContractError
 from .mask_io import load_specimen_roi
+
+
+PRODUCTION_ROI_RUNTIME_KEYS: tuple[str, ...] = (
+    "system",
+    "machine",
+    "python_implementation",
+    "python_version",
+    "opencv_version",
+    "numpy_version",
+    "scipy_version",
+)
+
+
+def production_roi_runtime() -> dict[str, str]:
+    """Return the runtime fields that can affect producer-side ROI geometry."""
+    return {
+        "system": platform.system(),
+        "machine": platform.machine(),
+        "python_implementation": platform.python_implementation(),
+        "python_version": platform.python_version(),
+        "opencv_version": cv2.__version__,
+        "numpy_version": np.__version__,
+        "scipy_version": scipy.__version__,
+    }
 
 
 def _resize_for_model(image_bgr: np.ndarray) -> np.ndarray:
@@ -121,14 +147,35 @@ def load_production_specimen_roi(
     *,
     expected_size: tuple[int, int] | None = None,
 ) -> np.ndarray:
-    """Decode an immutable RGB source and regenerate its production ROI."""
+    """Capture one source byte sequence and regenerate its production ROI."""
     path = Path(image_path)
-    image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    try:
+        payload = path.read_bytes()
+    except OSError as exc:
+        raise InputContractError(f"SPECIMEN_ROI_SOURCE_READ_FAILED: {path}") from exc
+    return load_production_specimen_roi_bytes(
+        payload,
+        expected_size=expected_size,
+        source_label=path.as_posix(),
+    )
+
+
+def load_production_specimen_roi_bytes(
+    payload: bytes,
+    *,
+    expected_size: tuple[int, int] | None = None,
+    source_label: str = "<captured-bytes>",
+) -> np.ndarray:
+    """Decode the exact bytes used for source hashing and derive their ROI."""
+    encoded = np.frombuffer(payload, dtype=np.uint8)
+    image = cv2.imdecode(encoded, cv2.IMREAD_COLOR) if encoded.size else None
     if image is None:
-        raise InputContractError(f"SPECIMEN_ROI_SOURCE_DECODE_FAILED: {path}")
+        raise InputContractError(
+            f"SPECIMEN_ROI_SOURCE_DECODE_FAILED: {source_label}"
+        )
     if expected_size is not None and (image.shape[1], image.shape[0]) != expected_size:
         raise InputContractError(
-            f"SPECIMEN_ROI_SOURCE_SIZE_MISMATCH: {path}: "
+            f"SPECIMEN_ROI_SOURCE_SIZE_MISMATCH: {source_label}: "
             f"{(image.shape[1], image.shape[0])} != {expected_size}"
         )
     return production_specimen_roi(image)

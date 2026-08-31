@@ -62,6 +62,28 @@ SPECIMEN_ROI_POLICY: dict[str, int | float | str] = {
     "raw_resize_interpolation": "opencv_inter_nearest",
 }
 
+# Independent legacy migration authorities for the production ROI seal.  The
+# annotation manifest records the original image-only ROI implementation hash.
+# DINO's QA ROI is pixel-identical to the production envelope for all current
+# sources except these four raw-hash-bound, canonical-geometry exceptions.
+SPECIMEN_ROI_ANNOTATION_SOURCE_SHA256 = (
+    "2aa84706b3429a47dcf4b39b6223ce9f9b3be213af0ec6d3299d0e97dd90ea2d"
+)
+SPECIMEN_ROI_DINO_EXCEPTION_CANONICAL_SHA256: dict[str, str] = {
+    "68cf69960a1377fd0cc90902f618290f896d2bc223c5b582dc4ca56e86a77ed9": (
+        "997ffd0eb9add953d6c149d88ff02e57672e5a65e322a6270e0390bfe703e469"
+    ),
+    "d5555583ddc3d933f0f38c8b43418e0e78f1439213a6353cf3937561b92890bd": (
+        "e6981fa8ae2f3c81aa4b112145cfdd72ee0e5fdd5031637ed6dd24aefd130258"
+    ),
+    "40a7db5ff99491d3ce77a8e2dbd864b15fd0001e2756bc1909580802958de42e": (
+        "3dadce6071b2f7f5785ea6dbef0fbf53108efe502f637f055eb491b8e69a3a79"
+    ),
+    "37734531ee8533aaea4e6f8b356261761a8c033af3b222e6326a835a5ca1c0e2": (
+        "0009d98bad692d8cd5bbb11ca314cd26f16e96c42ae1982dfd2543fcd32c6b30"
+    ),
+}
+
 IMAGE_EXTENSIONS: frozenset[str] = frozenset(
     {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".webp"}
 )
