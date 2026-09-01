@@ -72,6 +72,34 @@ def _linear_to_srgb_torch(value: Any) -> Any:
     )
 
 
+_CIE_EPSILON = 216.0 / 24389.0
+_CIE_KAPPA = 24389.0 / 27.0
+
+
+def _linear_luminance_to_lstar_torch(value: Any) -> Any:
+    """Convert normalized linear luminance Y to CIE L* with Yn=1."""
+
+    torch = _torch()
+    luminance = value.clamp(0.0, 1.0)
+    return torch.where(
+        luminance <= _CIE_EPSILON,
+        luminance * _CIE_KAPPA,
+        116.0 * torch.pow(luminance, 1.0 / 3.0) - 16.0,
+    )
+
+
+def _lstar_to_linear_luminance_torch(value: Any) -> Any:
+    """Convert CIE L* with Yn=1 to normalized linear luminance Y."""
+
+    torch = _torch()
+    lstar = value.clamp(0.0, 100.0)
+    return torch.where(
+        lstar <= 8.0,
+        lstar / _CIE_KAPPA,
+        torch.pow((lstar + 16.0) / 116.0, 3.0),
+    ).clamp(0.0, 1.0)
+
+
 class AssetTensorStore:
     def __init__(
         self,
@@ -231,9 +259,11 @@ class AssetTensorStore:
 @dataclass
 class CompositeBatch:
     recipes: tuple[SampleRecipe, ...]
-    rgb: Any
+    rgb_linear: Any
+    background_linear: Any
     raw_factor_visible: Any
     injected_factor_visible: Any
+    injected_factor_strength: Any
     combined_factor_masks: Any
     raw_total_visible: Any
     candidate_total_mask: Any
@@ -245,9 +275,10 @@ class CompositeBatch:
 
     def cpu_numpy(self) -> dict[str, Any]:
         return {
-            "rgb": self.rgb.detach().cpu().permute(0, 2, 3, 1).numpy(),
             "raw_factor_visible": self.raw_factor_visible.detach().cpu().numpy(),
-            "injected_factor_visible": self.injected_factor_visible.detach().cpu().numpy(),
+            "injected_factor_visible": (
+                self.injected_factor_visible.detach().cpu().numpy()
+            ),
             "combined_factor_masks": self.combined_factor_masks.detach().cpu().numpy(),
             "raw_total_visible": self.raw_total_visible.detach().cpu().numpy(),
             "candidate_total_mask": self.candidate_total_mask.detach().cpu().numpy(),
@@ -459,11 +490,20 @@ class BatchCompositor:
             if noise_std <= 0:
                 continue
             generator = torch.Generator(device=self.device)
-            generator.manual_seed(
-                derive_seed(
-                    int(self.config["seed"]), recipe.synthetic_id, "observation_noise"
+            noise_seed = int(recipe.observation_noise_seed)
+            if noise_seed == 0:
+                # Backward-compatible fallback for hand-authored recipes. The
+                # recipe seed is composition-sampling stable, unlike the full
+                # output identity, so appearance-only policy toggles cannot
+                # change the realized observation noise.
+                noise_seed = derive_seed(
+                    int(self.config["seed"]),
+                    str(recipe.recipe_seed),
+                    "observation_noise",
+                    int(recipe.attempt),
                 )
-                % (2**63 - 1)
+            generator.manual_seed(
+                noise_seed % (2**63 - 1)
             )
             noise = torch.randn(
                 rgb[index].shape,
@@ -473,6 +513,199 @@ class BatchCompositor:
             )
             rgb[index] = (rgb[index] + noise * noise_std).clamp(0.0, 1.0)
         return rgb.clamp(0.0, 1.0)
+
+    def _apply_local_luminance_auxiliary(
+        self,
+        composite: CompositeBatch,
+        scoring_results: tuple[dict[str, Any], ...],
+    ) -> tuple[Any, tuple[dict[str, Any], ...]]:
+        """Apply one bounded L* auxiliary pass on final retained injected damage.
+
+        The scoring results are read-only eligibility inputs. This operation
+        never feeds back into masks or scores, and it runs exactly once after
+        all donor appearances have been accumulated.
+        """
+
+        torch = self.torch
+        recipes = composite.recipes
+        if len(scoring_results) != len(recipes):
+            raise ValueError("scoring and composite batch sizes differ")
+        policy = self.config["harmonization"]["local_luminance_auxiliary"]
+        output = composite.rgb_linear.clone()
+        weights = output.new_tensor([0.2126, 0.7152, 0.0722])[:, None, None]
+        enabled = bool(policy["enabled"])
+        headroom_limit = float(
+            policy["total_darkening_headroom_delta_lstar"]
+        )
+        gamma_low, gamma_high = map(float, policy["local_severity_gamma"])
+        metadata: list[dict[str, Any]] = []
+
+        for index, (recipe, scoring) in enumerate(
+            zip(recipes, scoring_results, strict=True)
+        ):
+            level = scoring["eafd_level"]
+            probability = (
+                float(policy["reinforce_probability_by_level"][level])
+                if level in {"L", "M", "H"}
+                else 0.0
+            )
+            magnitude_unit = float(recipe.local_luminance_magnitude_unit)
+            gamma_unit = float(recipe.local_luminance_gamma_unit)
+            severity_gamma = gamma_low + gamma_unit * (gamma_high - gamma_low)
+            retained = torch.from_numpy(
+                np.asarray(scoring["retained_factor_masks"], dtype=bool)
+            ).to(device=self.device, dtype=torch.bool)
+            retained_eafd = torch.from_numpy(
+                np.asarray(scoring["eafd_mask"], dtype=bool)
+            ).to(device=self.device, dtype=torch.bool)
+            retained = retained & retained_eafd[None]
+            retained_strength = (
+                composite.injected_factor_strength[index] * retained
+            )
+            factor_scores = output.new_tensor(
+                [float(scoring["factor_scores"][factor]) for factor in FACTORS]
+            )[:, None, None]
+            factor_evidence = (retained_strength * factor_scores).clamp(0.0, 1.0)
+            # D is a required subset of F, not an independent overlap signal.
+            # Merge those two planes before combining explicit factor evidence
+            # so every D pixel is not structurally counted twice.
+            f_or_d = torch.maximum(factor_evidence[1], factor_evidence[3])
+            independent_evidence = torch.stack(
+                (factor_evidence[0], f_or_d, factor_evidence[2]), dim=0
+            )
+            severity = (
+                1.0
+                - torch.prod(
+                    1.0 - independent_evidence, dim=0, keepdim=True
+                )
+            ).clamp(0.0, 1.0)
+            severity = severity.pow(severity_gamma)
+            support = severity[0] > 0.0
+            support_pixels = int(support.count_nonzero().item())
+
+            if not enabled:
+                reason = "policy_disabled"
+            elif recipe.synthesis_mode != "inject":
+                reason = "no_injection"
+            elif level not in {"L", "M", "H"}:
+                reason = "eafd_omitted_below_0.25"
+            elif support_pixels == 0:
+                reason = "no_retained_injected_support"
+            elif float(recipe.local_luminance_selector_unit) >= probability:
+                reason = "stochastic_preserve"
+            else:
+                reason = "reinforce"
+            selected_for_reinforcement = reason == "reinforce"
+
+            requested_cap = 0.0
+            realized_max = 0.0
+            realized_mean = 0.0
+            headroom_limited_pixels = 0
+            active_pixels = 0
+            if selected_for_reinforcement:
+                delta_low, delta_high = map(
+                    float,
+                    policy["reinforce_delta_lstar_by_level"][level],
+                )
+                requested_cap = delta_low + magnitude_unit * (
+                    delta_high - delta_low
+                )
+                current = output[index]
+                background = composite.background_linear[index]
+                current_y = (current * weights).sum(dim=0, keepdim=True)
+                background_y = (background * weights).sum(dim=0, keepdim=True)
+                current_lstar = _linear_luminance_to_lstar_torch(current_y)
+                background_lstar = _linear_luminance_to_lstar_torch(
+                    background_y
+                )
+                existing_darkening = (
+                    background_lstar - current_lstar
+                ).clamp_min(0.0)
+                requested = severity * requested_cap
+                available_headroom = (
+                    headroom_limit - existing_darkening
+                ).clamp_min(0.0)
+                available_delta = torch.minimum(
+                    available_headroom, current_lstar
+                )
+                added = torch.minimum(requested, available_delta)
+                headroom_limited_pixels = int(
+                    ((requested > available_delta) & support[None])
+                    .count_nonzero()
+                    .item()
+                )
+                output_lstar = (current_lstar - added).clamp(0.0, 100.0)
+                output_y = _lstar_to_linear_luminance_torch(output_lstar)
+                positive = current_y > 0.0
+                safe_y = torch.where(
+                    positive, current_y, torch.ones_like(current_y)
+                )
+                scale = (output_y / safe_y).clamp(0.0, 1.0)
+                active = (added > 0.0) & positive
+                active_pixels = int(active.count_nonzero().item())
+                candidate = current * scale
+                output[index] = torch.where(
+                    active.expand_as(current), candidate, current
+                )
+                realized = torch.where(active, added, torch.zeros_like(added))
+                if support_pixels:
+                    realized_max = float(realized.max().item())
+                    realized_mean = float(realized[0][support].mean().item())
+            effect_applied = active_pixels > 0
+            if selected_for_reinforcement:
+                reason = (
+                    "reinforce_applied"
+                    if effect_applied
+                    else "reinforce_headroom_exhausted"
+                )
+
+            metadata.append(
+                {
+                    "policy_id": str(policy["policy_id"]),
+                    "eligible": bool(
+                        enabled
+                        and recipe.synthesis_mode == "inject"
+                        and level in {"L", "M", "H"}
+                        and support_pixels > 0
+                    ),
+                    "selected_for_reinforcement": selected_for_reinforcement,
+                    "effect_applied": effect_applied,
+                    "resolved_mode": (
+                        "reinforce" if effect_applied else "preserve"
+                    ),
+                    "resolution_reason": reason,
+                    "eafd_level": level,
+                    "selector_unit": float(
+                        recipe.local_luminance_selector_unit
+                    ),
+                    "application_probability": probability if enabled else 0.0,
+                    "magnitude_unit": magnitude_unit,
+                    "gamma_unit": gamma_unit,
+                    "local_severity_gamma": severity_gamma,
+                    "requested_delta_lstar_cap": requested_cap,
+                    "total_darkening_headroom_delta_lstar": headroom_limit,
+                    "realized_added_delta_lstar_max": realized_max,
+                    "realized_added_delta_lstar_mean": realized_mean,
+                    "headroom_limited_pixel_count": headroom_limited_pixels,
+                    "active_pixel_count": active_pixels,
+                    "support_pixel_count": support_pixels,
+                }
+            )
+        return output, tuple(metadata)
+
+    def finalize(
+        self,
+        composite: CompositeBatch,
+        scoring_results: tuple[dict[str, Any], ...],
+    ) -> tuple[Any, tuple[dict[str, Any], ...]]:
+        """Resolve appearance augmentation, then apply camera observations."""
+
+        with self.torch.inference_mode():
+            augmented, metadata = self._apply_local_luminance_auxiliary(
+                composite, scoring_results
+            )
+            observed = self._apply_observation(augmented, composite.recipes)
+        return observed, metadata
 
     def compose(
         self,
@@ -509,6 +742,9 @@ class BatchCompositor:
             raw_factor &= surface[:, None]
             raw_total &= surface
             injected = torch.zeros_like(raw_factor)
+            injected_factor_strength = torch.zeros_like(
+                raw_factor, dtype=torch.float32
+            )
             occlusion = torch.zeros_like(raw_total)
             height, width = rgb_linear.shape[-2:]
             c_geometry_policy = self.config["scoring"]["c_geometry"]
@@ -654,6 +890,22 @@ class BatchCompositor:
                         rgb_linear[
                             batch_index, :, target_y0:target_y1, target_x0:target_x1
                         ] = (current + local_effect).clamp(0.0, 1.0)
+                        local_strength = (
+                            local_alpha[0] * float(placement.residual_strength)
+                        ).clamp(0.0, 1.0)
+                        strength_region = injected_factor_strength[
+                            batch_index,
+                            :,
+                            target_y0:target_y1,
+                            target_x0:target_x1,
+                        ]
+                        strength_region.copy_(
+                            torch.maximum(
+                                strength_region,
+                                local_semantic.to(dtype=torch.float32)
+                                * local_strength[None],
+                            )
+                        )
                         injected[
                             batch_index, :, target_y0:target_y1, target_x0:target_x1
                         ] |= local_semantic
@@ -662,12 +914,13 @@ class BatchCompositor:
             # This is the pre-threshold candidate union. The scoring stage builds
             # the final EAFD mask from retained factor planes only.
             candidate_total = combined.any(dim=1)
-            output_rgb = self._apply_observation(rgb_linear, recipes_tuple)
             return CompositeBatch(
                 recipes=recipes_tuple,
-                rgb=output_rgb,
+                rgb_linear=rgb_linear,
+                background_linear=background_linear,
                 raw_factor_visible=raw_factor,
                 injected_factor_visible=injected,
+                injected_factor_strength=injected_factor_strength,
                 combined_factor_masks=combined,
                 raw_total_visible=raw_total,
                 candidate_total_mask=candidate_total,

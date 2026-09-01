@@ -4,6 +4,7 @@ import copy
 import hashlib
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -16,7 +17,13 @@ from eafd_raw_synthesis.color import (
 )
 from eafd_raw_synthesis.config import load_config, validate_config
 from eafd_raw_synthesis.constants import FACTORS, SPECIMEN_ROI_POLICY
-from eafd_raw_synthesis.compositor import AssetTensorStore, BatchCompositor
+from eafd_raw_synthesis.compositor import (
+    AssetTensorStore,
+    BatchCompositor,
+    CompositeBatch,
+    _linear_luminance_to_lstar_torch,
+    _lstar_to_linear_luminance_torch,
+)
 from eafd_raw_synthesis.errors import ConfigurationError, InputContractError
 from eafd_raw_synthesis.pipeline import _validate_asset_manifest
 from eafd_raw_synthesis.recipe import PlacementRecipe, SampleRecipe
@@ -167,6 +174,22 @@ class HarmonizationConfigurationTests(unittest.TestCase):
         invalid_clip["harmonization"]["luminance_log_ratio_clip"] = [0.1, 1.0]
         with self.assertRaises(ConfigurationError):
             validate_config(invalid_clip)
+
+    def test_invalid_local_luminance_auxiliary_policy_is_rejected(self) -> None:
+        config = load_config()
+        invalid_probability = copy.deepcopy(config)
+        invalid_probability["harmonization"]["local_luminance_auxiliary"][
+            "reinforce_probability_by_level"
+        ]["H"] = 1.0
+        with self.assertRaises(ConfigurationError):
+            validate_config(invalid_probability)
+
+        invalid_delta = copy.deepcopy(config)
+        invalid_delta["harmonization"]["local_luminance_auxiliary"][
+            "reinforce_delta_lstar_by_level"
+        ]["H"] = [1.0, 5.1]
+        with self.assertRaises(ConfigurationError):
+            validate_config(invalid_delta)
 
     def test_asset_bank_color_encoding_and_raw_identity_must_match(self) -> None:
         config = load_config()
@@ -374,6 +397,353 @@ class TorchColorHarmonizationTests(unittest.TestCase):
                 bool(result.injected_factor_visible[0, 0].any())
             )
             self.assertTrue(bool(result.occlusion_mask[0, 6:10, 6:10].any()))
+
+
+@unittest.skipUnless(torch is not None, "PyTorch is not installed")
+class LocalLuminanceAuxiliaryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        config = load_config()
+        config["synthesis"]["device"] = "cpu"
+        config["synthesis"]["require_cuda"] = False
+        auxiliary = config["harmonization"]["local_luminance_auxiliary"]
+        auxiliary["reinforce_delta_lstar_by_level"]["H"] = [4.5, 4.5]
+        auxiliary["local_severity_gamma"] = [1.0, 1.0]
+        self.config = config
+        store = AssetTensorStore(self.temporary.name, (), cache_items=1)
+        self.compositor = BatchCompositor(
+            store, config=config, device=torch.device("cpu")
+        )
+
+    def tearDown(self) -> None:
+        self.temporary.cleanup()
+
+    @staticmethod
+    def _recipe(selector: float) -> SampleRecipe:
+        return SampleRecipe(
+            synthetic_id="syn-lstar",
+            synthetic_index=0,
+            background_sample_id="background",
+            synthesis_mode="inject",
+            recipe_seed=1,
+            attempt=0,
+            placements=(),
+            observation={
+                "brightness": 1.0,
+                "contrast": 1.0,
+                "gamma": 1.0,
+                "white_balance_r": 1.0,
+                "white_balance_g": 1.0,
+                "white_balance_b": 1.0,
+                "apply_blur": False,
+                "noise_std": 0.0,
+            },
+            local_luminance_auxiliary_seed=7,
+            local_luminance_selector_unit=selector,
+            local_luminance_magnitude_unit=0.5,
+            local_luminance_gamma_unit=0.5,
+        )
+
+    @staticmethod
+    def _scoring(retained: np.ndarray | None = None) -> dict[str, object]:
+        masks = np.zeros((len(FACTORS), 2, 2), dtype=bool)
+        masks[1] = True if retained is None else retained
+        return {
+            "eafd_level": "H",
+            "factor_scores": {"C": 0.0, "F": 1.0, "G": 0.0, "D": 0.0},
+            "retained_factor_masks": masks,
+            "eafd_mask": masks.any(axis=0),
+        }
+
+    def _composite(
+        self,
+        *,
+        background_lstar: float,
+        current_lstar: float,
+        selector: float,
+    ) -> CompositeBatch:
+        background_y = float(
+            _lstar_to_linear_luminance_torch(
+                torch.tensor(background_lstar)
+            ).item()
+        )
+        current_y = float(
+            _lstar_to_linear_luminance_torch(torch.tensor(current_lstar)).item()
+        )
+        background = torch.full((1, 3, 2, 2), background_y)
+        current = torch.full((1, 3, 2, 2), current_y)
+        factor_bool = torch.zeros((1, len(FACTORS), 2, 2), dtype=torch.bool)
+        factor_bool[:, 1] = True
+        factor_strength = factor_bool.to(dtype=torch.float32)
+        total_bool = torch.zeros((1, 2, 2), dtype=torch.bool)
+        return CompositeBatch(
+            recipes=(self._recipe(selector),),
+            rgb_linear=current,
+            background_linear=background,
+            raw_factor_visible=torch.zeros_like(factor_bool),
+            injected_factor_visible=factor_bool,
+            injected_factor_strength=factor_strength,
+            combined_factor_masks=factor_bool,
+            raw_total_visible=total_bool,
+            candidate_total_mask=factor_bool.any(dim=1),
+            surface_mask=torch.ones_like(total_bool),
+            occlusion_mask=total_bool,
+            verified_clean=torch.ones((1,), dtype=torch.bool),
+            source_factor_scores=torch.zeros((1, len(FACTORS))),
+            visible_source_factor_scores=torch.zeros((1, len(FACTORS))),
+        )
+
+    def test_cie_lstar_conversion_boundaries_and_round_trip(self) -> None:
+        values = torch.tensor([0.0, 216.0 / 24389.0, 0.18, 1.0])
+        lstar = _linear_luminance_to_lstar_torch(values)
+        self.assertTrue(
+            torch.allclose(
+                lstar[[0, 1, 3]], torch.tensor([0.0, 8.0, 100.0])
+            )
+        )
+        reconstructed = _lstar_to_linear_luminance_torch(lstar)
+        self.assertTrue(
+            torch.allclose(reconstructed, values, atol=1e-6, rtol=0.0)
+        )
+        self.assertTrue(bool(torch.all(lstar[1:] >= lstar[:-1])))
+
+    def test_reinforcement_uses_remaining_total_darkening_headroom(self) -> None:
+        composite = self._composite(
+            background_lstar=60.0,
+            current_lstar=58.0,
+            selector=0.0,
+        )
+        output, metadata = self.compositor._apply_local_luminance_auxiliary(
+            composite, (self._scoring(),)
+        )
+        output_y = (
+            output[0]
+            * output.new_tensor([0.2126, 0.7152, 0.0722])[:, None, None]
+        ).sum(dim=0)
+        output_lstar = _linear_luminance_to_lstar_torch(output_y)
+        self.assertTrue(
+            torch.allclose(
+                output_lstar, torch.full((2, 2), 55.5), atol=2e-4
+            )
+        )
+        self.assertAlmostEqual(
+            metadata[0]["realized_added_delta_lstar_max"], 2.5, places=4
+        )
+        self.assertEqual(metadata[0]["headroom_limited_pixel_count"], 4)
+
+    def test_preserve_and_exhausted_headroom_are_bit_exact_noops(self) -> None:
+        preserve = self._composite(
+            background_lstar=60.0,
+            current_lstar=58.0,
+            selector=0.75,
+        )
+        preserved, preserve_metadata = (
+            self.compositor._apply_local_luminance_auxiliary(
+                preserve, (self._scoring(),)
+            )
+        )
+        self.assertTrue(torch.equal(preserved, preserve.rgb_linear))
+        self.assertEqual(
+            preserve_metadata[0]["resolution_reason"], "stochastic_preserve"
+        )
+
+        exhausted = self._composite(
+            background_lstar=60.0,
+            current_lstar=54.0,
+            selector=0.0,
+        )
+        unchanged, metadata = self.compositor._apply_local_luminance_auxiliary(
+            exhausted, (self._scoring(),)
+        )
+        self.assertTrue(torch.equal(unchanged, exhausted.rgb_linear))
+        self.assertTrue(metadata[0]["selected_for_reinforcement"])
+        self.assertFalse(metadata[0]["effect_applied"])
+        self.assertEqual(metadata[0]["resolved_mode"], "preserve")
+        self.assertEqual(
+            metadata[0]["resolution_reason"],
+            "reinforce_headroom_exhausted",
+        )
+        self.assertEqual(metadata[0]["realized_added_delta_lstar_max"], 0.0)
+
+    def test_only_final_retained_injected_support_is_modified(self) -> None:
+        composite = self._composite(
+            background_lstar=60.0,
+            current_lstar=58.0,
+            selector=0.0,
+        )
+        retained = np.zeros((2, 2), dtype=bool)
+        retained[0, 0] = True
+        scoring = self._scoring(retained)
+        scoring_masks_before = np.asarray(
+            scoring["retained_factor_masks"]
+        ).copy()
+        composite_masks_before = composite.combined_factor_masks.clone()
+        output, metadata = self.compositor._apply_local_luminance_auxiliary(
+            composite, (scoring,)
+        )
+        changed = torch.any(output != composite.rgb_linear, dim=1)[0]
+        self.assertTrue(bool(changed[0, 0]))
+        self.assertEqual(int(changed.count_nonzero()), 1)
+        self.assertEqual(metadata[0]["support_pixel_count"], 1)
+        self.assertTrue(
+            np.array_equal(
+                scoring["retained_factor_masks"], scoring_masks_before
+            )
+        )
+        self.assertTrue(
+            torch.equal(composite.combined_factor_masks, composite_masks_before)
+        )
+
+    def test_d_subset_f_is_not_double_counted_but_independent_overlap_is(self) -> None:
+        f_d = self._composite(
+            background_lstar=60.0,
+            current_lstar=60.0,
+            selector=0.0,
+        )
+        f_d.injected_factor_visible[:, 3] = True
+        f_d.injected_factor_strength[:, 3] = 1.0
+        f_d.combined_factor_masks[:, 3] = True
+        f_d_scoring = self._scoring()
+        f_d_scoring["retained_factor_masks"][3] = True
+        f_d_scoring["factor_scores"]["F"] = 0.25
+        f_d_scoring["factor_scores"]["D"] = 0.25
+        f_d_output, f_d_metadata = (
+            self.compositor._apply_local_luminance_auxiliary(
+                f_d, (f_d_scoring,)
+            )
+        )
+        f_d_y = (
+            f_d_output[0]
+            * f_d_output.new_tensor([0.2126, 0.7152, 0.0722])[:, None, None]
+        ).sum(dim=0)
+        f_d_lstar = _linear_luminance_to_lstar_torch(f_d_y)
+        self.assertTrue(
+            torch.allclose(
+                f_d_lstar,
+                torch.full((2, 2), 60.0 - 4.5 * 0.25),
+                atol=2e-4,
+            )
+        )
+
+        c_f = self._composite(
+            background_lstar=60.0,
+            current_lstar=60.0,
+            selector=0.0,
+        )
+        c_f.injected_factor_visible[:, 0] = True
+        c_f.injected_factor_strength[:, 0] = 1.0
+        c_f.combined_factor_masks[:, 0] = True
+        c_f_scoring = self._scoring()
+        c_f_scoring["retained_factor_masks"][0] = True
+        c_f_scoring["factor_scores"]["C"] = 0.25
+        c_f_scoring["factor_scores"]["F"] = 0.25
+        _, c_f_metadata = self.compositor._apply_local_luminance_auxiliary(
+            c_f, (c_f_scoring,)
+        )
+        self.assertGreater(
+            c_f_metadata[0]["realized_added_delta_lstar_max"],
+            f_d_metadata[0]["realized_added_delta_lstar_max"],
+        )
+
+    def test_reinforcement_preserves_linear_chromaticity(self) -> None:
+        composite = self._composite(
+            background_lstar=60.0,
+            current_lstar=60.0,
+            selector=0.0,
+        )
+        color = torch.tensor([0.12, 0.30, 0.55])[:, None, None]
+        composite.rgb_linear[:] = color
+        composite.background_linear[:] = color
+        output, metadata = self.compositor._apply_local_luminance_auxiliary(
+            composite, (self._scoring(),)
+        )
+        ratios = output[0] / composite.rgb_linear[0]
+        self.assertTrue(
+            torch.allclose(ratios[0], ratios[1], atol=1e-6, rtol=0.0)
+        )
+        self.assertTrue(
+            torch.allclose(ratios[1], ratios[2], atol=1e-6, rtol=0.0)
+        )
+        self.assertTrue(bool(torch.all(output <= composite.rgb_linear)))
+        self.assertTrue(metadata[0]["effect_applied"])
+
+    def test_level_specific_probability_and_magnitude_are_resolved(self) -> None:
+        requested: list[float] = []
+        for level in ("L", "M", "H"):
+            composite = self._composite(
+                background_lstar=60.0,
+                current_lstar=60.0,
+                selector=0.0,
+            )
+            scoring = self._scoring()
+            scoring["eafd_level"] = level
+            _, metadata = self.compositor._apply_local_luminance_auxiliary(
+                composite, (scoring,)
+            )
+            self.assertEqual(
+                metadata[0]["application_probability"],
+                self.config["harmonization"]["local_luminance_auxiliary"][
+                    "reinforce_probability_by_level"
+                ][level],
+            )
+            requested.append(metadata[0]["requested_delta_lstar_cap"])
+        self.assertEqual(requested, sorted(requested))
+
+    def test_disabled_policy_is_bit_exact_to_observation_only_path(self) -> None:
+        composite = self._composite(
+            background_lstar=60.0,
+            current_lstar=58.0,
+            selector=0.0,
+        )
+        expected = self.compositor._apply_observation(
+            composite.rgb_linear.clone(), composite.recipes
+        )
+        self.config["harmonization"]["local_luminance_auxiliary"][
+            "enabled"
+        ] = False
+        actual, metadata = self.compositor.finalize(
+            composite, (self._scoring(),)
+        )
+        self.assertTrue(torch.equal(actual, expected))
+        self.assertFalse(metadata[0]["effect_applied"])
+        self.assertEqual(metadata[0]["resolution_reason"], "policy_disabled")
+
+    def test_observation_noise_is_stable_across_output_namespaces(self) -> None:
+        observation = dict(self._recipe(0.0).observation)
+        observation["noise_std"] = 0.05
+        first_recipe = replace(
+            self._recipe(0.0),
+            synthetic_id="syn-policy-enabled",
+            observation=observation,
+            observation_noise_seed=123456789,
+        )
+        second_recipe = replace(
+            first_recipe,
+            synthetic_id="syn-policy-disabled",
+        )
+        source = torch.full((1, 3, 8, 8), 0.3, dtype=torch.float32)
+
+        first = self.compositor._apply_observation(
+            source.clone(), (first_recipe,)
+        )
+        second = self.compositor._apply_observation(
+            source.clone(), (second_recipe,)
+        )
+
+        self.assertTrue(torch.equal(first, second))
+
+        first_fallback = replace(first_recipe, observation_noise_seed=0)
+        second_fallback = replace(
+            first_fallback,
+            synthetic_id="syn-policy-disabled-fallback",
+        )
+        fallback_enabled = self.compositor._apply_observation(
+            source.clone(), (first_fallback,)
+        )
+        fallback_disabled = self.compositor._apply_observation(
+            source.clone(), (second_fallback,)
+        )
+        self.assertTrue(torch.equal(fallback_enabled, fallback_disabled))
 
 
 if __name__ == "__main__":

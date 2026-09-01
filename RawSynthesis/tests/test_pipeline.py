@@ -56,6 +56,18 @@ class PipelineSmokeTests(unittest.TestCase):
                     "rotation_degrees": [0.0, 0.0],
                 }
             )
+            auxiliary = config["harmonization"]["local_luminance_auxiliary"]
+            auxiliary["reinforce_probability_by_level"] = {
+                "L": 0.999,
+                "M": 0.999,
+                "H": 0.999,
+            }
+            auxiliary["reinforce_delta_lstar_by_level"] = {
+                "L": [1.0, 1.0],
+                "M": [1.0, 1.0],
+                "H": [1.0, 1.0],
+            }
+            auxiliary["local_severity_gamma"] = [1.0, 1.0]
             validate_config(config)
             raw_manifest, asset_manifest = prepare_raw_data(
                 raw, root / "work", config=config
@@ -89,10 +101,28 @@ class PipelineSmokeTests(unittest.TestCase):
             record = json.loads(
                 (root / "out" / "synthetic_manifest.jsonl").read_text()
             )
-            self.assertEqual(record["schema_version"], "eafd.synthetic_record.v3")
+            self.assertEqual(record["schema_version"], "eafd.synthetic_record.v4")
             self.assertEqual(set(record["factor_scores"]), {"C", "F", "G", "D"})
             self.assertEqual(record["mask_status"]["C"], "omitted_below_0.25")
             self.assertIn("EAFD", record["mask_paths"])
+            self.assertIn("appearance_augmentation", record)
+            self.assertEqual(
+                record["appearance_augmentation"]["local_luminance"][
+                    "policy_id"
+                ],
+                "stochastic_severity_conditioned_lstar_v1",
+            )
+            self.assertTrue(
+                record["appearance_augmentation"]["local_luminance"][
+                    "selected_for_reinforcement"
+                ]
+            )
+            self.assertGreater(
+                record["appearance_augmentation"]["local_luminance"][
+                    "support_pixel_count"
+                ],
+                0,
+            )
 
             generate_dataset(
                 raw_manifest,

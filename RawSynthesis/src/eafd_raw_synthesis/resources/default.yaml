@@ -35,6 +35,19 @@ harmonization:
   luminance_log_ratio_clip: [-2.0, 0.7]
   chroma_log_ratio_clip: [-0.7, 0.7]
   chroma_strength: 1.0
+  local_luminance_auxiliary:
+    policy_id: stochastic_severity_conditioned_lstar_v1
+    enabled: true
+    reinforce_probability_by_level:
+      L: 0.20
+      M: 0.35
+      H: 0.50
+    reinforce_delta_lstar_by_level:
+      L: [0.25, 1.50]
+      M: [0.50, 3.00]
+      H: [1.00, 4.50]
+    local_severity_gamma: [0.80, 1.20]
+    total_darkening_headroom_delta_lstar: 4.50
 
 synthesis:
   device: cuda
