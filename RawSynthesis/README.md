@@ -180,27 +180,28 @@ it does not modify `Normal`:
 ```bash
 eafd-raw-synth prepare-backgrounds \
   --raw-dir /data/Raw_data/Normal \
-  --work-dir /data/Raw_data/eafd_work/Normal
+  --work-dir /data/Raw_data/eafd_work_v050/Normal
 ```
 
 The background manifest records roots relative to its own location. Moving the
-complete `Raw_data` layout (including `Normal` and `eafd_work`) to Linux
+complete `Raw_data` layout (including `Normal` and `eafd_work_v050`) to Linux
 therefore does not require another prepare pass. Moving only one of those trees
 breaks the declared layout and is rejected rather than silently reading a
 different source.
 
 Version 0.7 accepts the existing `eafd.factor_asset_bank.v5` donor banks and
-`eafd.background_manifest.v1` background manifest. If these inputs were already
-prepared under version 0.6, keep the `eafd_work_v060` donor-bank directories and
-the existing Normal background bundle; do **not** run either prepare command
-again. Run only `generate`, writing to a new version 0.7 output directory so the
-older synthetic output remains immutable and auditable.
+`eafd.background_manifest.v1` background manifest. If the donor banks were
+prepared under version 0.6 and the Normal background under version 0.5, keep
+the `eafd_work_v060` donor-bank directories and `eafd_work_v050/Normal`; do
+**not** run either prepare command again. Run only `generate`, writing to a new
+version 0.7 output directory so the older synthetic output remains immutable
+and auditable.
 
 Apply Frozen donor factors to Normal backgrounds:
 
 ```bash
 eafd-raw-synth generate \
-  --background-manifest /data/Raw_data/eafd_work/Normal/background_manifest.json \
+  --background-manifest /data/Raw_data/eafd_work_v050/Normal/background_manifest.json \
   --asset-bank /data/Raw_data/eafd_work_v060/Frozen/asset_bank \
   --output /data/Raw_data/synthetic_output/normal_frozen_v070_001 \
   --start-index 0 --count 1000
@@ -217,7 +218,7 @@ eafd-raw-synth prepare-donors \
   --work-dir /data/Raw_data/eafd_work_v060/Ambiguous
 
 eafd-raw-synth generate \
-  --background-manifest /data/Raw_data/eafd_work/Normal/background_manifest.json \
+  --background-manifest /data/Raw_data/eafd_work_v050/Normal/background_manifest.json \
   --asset-bank /data/Raw_data/eafd_work_v060/Frozen/asset_bank \
   --asset-bank /data/Raw_data/eafd_work_v060/Ambiguous/asset_bank \
   --output /data/Raw_data/synthetic_output/normal_mixed_v070_001 \
@@ -388,9 +389,10 @@ settings such as device, batch size, cache size, and writer count do not alter
 synthetic IDs or recipe seeds.
 
 For the version 0.7 migration, retain the existing prepared inputs (for example
-`eafd_work_v060/Frozen`, `eafd_work_v060/Ambiguous`, and the version 1 Normal
-`background_manifest.json`) provided their source RGB trees and sealed ROI
-artifacts have not moved relative to their manifest bundles. Reinstall the
-version 0.7 package and rerun only `generate` into a fresh output directory such
-as `synthetic_output/normal_mixed_v070_001`; do not overwrite a version 0.6
-synthetic output or rerun preparation merely to adopt the new retention policy.
+`eafd_work_v060/Frozen`, `eafd_work_v060/Ambiguous`, and
+`eafd_work_v050/Normal/background_manifest.json`) provided their source RGB
+trees and sealed ROI artifacts have not moved relative to their manifest
+bundles. Reinstall the version 0.7 package and rerun only `generate` into a
+fresh output directory such as `synthetic_output/normal_mixed_v070_001`; do not
+overwrite a version 0.6 synthetic output or rerun preparation merely to adopt
+the new retention policy.
