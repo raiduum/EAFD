@@ -4,7 +4,7 @@ import copy
 import tempfile
 import unittest
 from collections import Counter
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 
 import numpy as np
@@ -14,11 +14,15 @@ from eafd_raw_synthesis.assets import (
     _semantic_planes_for_region,
     build_asset_bank,
 )
-from eafd_raw_synthesis.config import load_config
+from eafd_raw_synthesis.config import load_config, validate_config
 from eafd_raw_synthesis.compositor import AssetTensorStore
 from eafd_raw_synthesis.errors import InputContractError
 from eafd_raw_synthesis.indexer import index_raw_folder
-from eafd_raw_synthesis.recipe import RecipeSampler, derive_seed
+from eafd_raw_synthesis.recipe import (
+    RecipeSampler,
+    RetentionTarget,
+    derive_seed,
+)
 from eafd_raw_synthesis.records import AssetRecord, RawSampleRecord
 from eafd_raw_synthesis.regions import grouped_regions
 
@@ -339,6 +343,30 @@ class AssetExtractionTests(unittest.TestCase):
 
 
 class RecipeTests(unittest.TestCase):
+    def test_retention_target_is_frozen_and_serializes_canonical_lists(self) -> None:
+        target = RetentionTarget(
+            policy_id="policy",
+            profile="C_WITH_SURFACE",
+            surface_factor="G",
+            required_factors=("C", "G"),
+            forbidden_factors=(),
+            target_seed=17,
+        )
+
+        self.assertEqual(
+            target.to_dict(),
+            {
+                "policy_id": "policy",
+                "profile": "C_WITH_SURFACE",
+                "surface_factor": "G",
+                "required_factors": ["C", "G"],
+                "forbidden_factors": [],
+                "target_seed": 17,
+            },
+        )
+        with self.assertRaises(FrozenInstanceError):
+            target.profile = "C_ONLY"  # type: ignore[misc]
+
     @staticmethod
     def _sample(sample_id: str) -> RawSampleRecord:
         data = {
@@ -372,8 +400,14 @@ class RecipeTests(unittest.TestCase):
         *,
         asset_kind: str = "factor_patch",
         semantic_factors: tuple[str, ...] | None = None,
+        semantic_pixel_count: int = 50,
+        source_bbox_xyxy: tuple[int, int, int, int] = (0, 0, 10, 10),
+        sampling_weight: float = 0.8,
+        source_dataset_fingerprint: str | None = None,
     ) -> AssetRecord:
-        semantics = semantic_factors or (factor,)
+        semantics = semantic_factors or (
+            ("F", "D") if factor == "D" else (factor,)
+        )
         return AssetRecord(
             asset_id=asset_id,
             primary_factor=factor,
@@ -383,18 +417,21 @@ class RecipeTests(unittest.TestCase):
             source_mask_path="mask.png",
             source_level="H",
             source_score=0.8,
-            sampling_weight=0.8,
+            sampling_weight=sampling_weight,
             semantic_factor_scores={semantic: 0.8 for semantic in semantics},
             path=f"assets/{asset_id}.npz",
             sha256="a" * 64,
-            source_bbox_xyxy=(0, 0, 10, 10),
-            source_pixel_count=50,
+            source_bbox_xyxy=source_bbox_xyxy,
+            source_pixel_count=semantic_pixel_count,
             source_width=64,
             source_height=64,
             normalized_size=64,
             source_specimen_area_fraction=0.01,
-            semantic_pixel_counts={semantic: 50 for semantic in semantics},
+            semantic_pixel_counts={
+                semantic: semantic_pixel_count for semantic in semantics
+            },
             overlap_fractions={semantic: 1.0 for semantic in semantics},
+            source_dataset_fingerprint=source_dataset_fingerprint,
         )
 
     def test_backgrounds_use_sorted_round_robin_with_stable_provenance(self) -> None:
@@ -453,6 +490,49 @@ class RecipeTests(unittest.TestCase):
                     "background_schedule_position",
                 )
             },
+        )
+
+    def test_default_retention_targets_make_c_only_a_small_minority(self) -> None:
+        config = load_config()
+        config["synthesis"]["samples_per_background"] = 1000
+        assets = tuple(
+            self._asset(
+                f"{factor.lower()}-{index}",
+                factor,
+                f"{factor.lower()}-donor-{index}",
+            )
+            for factor in ("C", "F", "G", "D")
+            for index in range(4)
+        )
+        sampler = RecipeSampler(
+            (self._sample("background"),),
+            assets,
+            dataset_fingerprint="abcdef123456",
+            config=config,
+        )
+
+        recipes = [
+            sampler.sample(index, synthesis_mode_override="inject")
+            for index in range(1000)
+        ]
+        profile_counts = Counter(
+            recipe.retention_target.profile for recipe in recipes
+        )
+        c_targeted = (
+            profile_counts["C_ONLY"] + profile_counts["C_WITH_SURFACE"]
+        )
+
+        self.assertLess(profile_counts["C_ONLY"], 100)
+        self.assertGreater(profile_counts["C_WITH_SURFACE"], 250)
+        self.assertGreater(profile_counts["SURFACE_ONLY"], 500)
+        self.assertLess(profile_counts["C_ONLY"] / c_targeted, 0.20)
+        self.assertTrue(
+            all(
+                recipe.retention_target.required_factors
+                == ("C", recipe.retention_target.surface_factor)
+                for recipe in recipes
+                if recipe.retention_target.profile == "C_WITH_SURFACE"
+            )
         )
 
     def test_retry_only_resamples_composition(self) -> None:
@@ -529,10 +609,296 @@ class RecipeTests(unittest.TestCase):
             first.background_schedule_position,
             retry.background_schedule_position,
         )
+        self.assertEqual(first.retention_target, retry.retention_target)
+        self.assertEqual(
+            first.retention_target.target_seed,
+            derive_seed(config["seed"], sampling_id, "retention_target"),
+        )
+        self.assertEqual(
+            first.to_dict()["retention_target"],
+            first.retention_target.to_dict(),
+        )
+
+    def test_c_only_uses_low_count_and_factor_patches_only(self) -> None:
+        config = load_config()
+        config["synthesis"]["samples_per_background"] = 1
+        config["synthesis"]["injected_asset_count"] = [1, 4]
+        config["synthesis"]["retention_targets"][
+            "profile_probabilities"
+        ] = {"C_ONLY": 1.0, "C_WITH_SURFACE": 0.0, "SURFACE_ONLY": 0.0}
+        assets = (
+            self._asset("c-factor", "C", "c-base"),
+            self._asset(
+                "c-composite",
+                "C",
+                "c-composite",
+                asset_kind="composite_patch",
+                semantic_factors=("C", "F"),
+            ),
+        )
+
+        recipe = RecipeSampler(
+            (self._sample("background"),),
+            assets,
+            dataset_fingerprint="abcdef123456",
+            config=config,
+        ).sample(0, synthesis_mode_override="inject")
+
+        self.assertEqual(recipe.retention_target.profile, "C_ONLY")
+        self.assertEqual(recipe.retention_target.required_factors, ("C",))
+        self.assertEqual(
+            recipe.retention_target.forbidden_factors, ("F", "G", "D")
+        )
+        self.assertEqual(len(recipe.placements), 1)
+        self.assertEqual(recipe.placements[0].asset_id, "c-factor")
+        self.assertEqual(recipe.placements[0].asset_kind, "factor_patch")
+        self.assertEqual(recipe.placements[0].target_factor, "C")
+
+    def test_c_only_does_not_require_a_surface_center_intersection(self) -> None:
+        config = load_config()
+        config["synthesis"]["samples_per_background"] = 1
+        config["synthesis"]["center_fraction"] = [0.80, 0.90]
+        retention = config["synthesis"]["retention_targets"]
+        retention["profile_probabilities"] = {
+            "C_ONLY": 1.0,
+            "C_WITH_SURFACE": 0.0,
+            "SURFACE_ONLY": 0.0,
+        }
+        retention["surface_target_center_fraction"] = [0.10, 0.20]
+        validate_config(config)
+
+        recipe = RecipeSampler(
+            (self._sample("background"),),
+            (self._asset("c-factor", "C", "c-donor"),),
+            dataset_fingerprint="abcdef123456",
+            config=config,
+        ).sample(0, synthesis_mode_override="inject")
+
+        self.assertEqual(recipe.retention_target.profile, "C_ONLY")
+        self.assertGreaterEqual(recipe.placements[0].center_x_fraction, 0.80)
+        self.assertLessEqual(recipe.placements[0].center_x_fraction, 0.90)
+
+    def test_surface_target_bucket_rounds_up_to_the_minimum_scale(self) -> None:
+        config = load_config()
+        config["synthesis"]["samples_per_background"] = 1
+        config["synthesis"]["injected_asset_count"] = [1, 1]
+        config["synthesis"]["roi_buckets"] = [128, 256]
+        retention = config["synthesis"]["retention_targets"]
+        retention["profile_probabilities"] = {
+            "C_ONLY": 0.0,
+            "C_WITH_SURFACE": 0.0,
+            "SURFACE_ONLY": 1.0,
+        }
+        retention["surface_factor_probabilities"] = {
+            "F": 0.0,
+            "G": 1.0,
+            "D": 0.0,
+        }
+        retention["surface_target_min_scale_fraction"] = 0.46
+        validate_config(config)
+
+        recipe = RecipeSampler(
+            (self._sample("background"),),
+            (self._asset("g-factor", "G", "g-donor"),),
+            dataset_fingerprint="abcdef123456",
+            config=config,
+        ).sample(0, synthesis_mode_override="inject")
+
+        self.assertEqual(recipe.placements[0].roi_size, 1024)
+        self.assertGreaterEqual(recipe.placements[0].roi_size, 0.46 * 1024)
+
+    def test_c_with_surface_prefers_matching_composite_and_same_source(self) -> None:
+        config = load_config()
+        config["synthesis"]["samples_per_background"] = 1
+        config["synthesis"]["injected_asset_count"] = [1, 4]
+        retention = config["synthesis"]["retention_targets"]
+        retention["profile_probabilities"] = {
+            "C_ONLY": 0.0,
+            "C_WITH_SURFACE": 1.0,
+            "SURFACE_ONLY": 0.0,
+        }
+        retention["surface_factor_probabilities"] = {
+            "F": 0.0,
+            "G": 1.0,
+            "D": 0.0,
+        }
+        dataset = "d" * 64
+        assets = (
+            self._asset(
+                "c-factor",
+                "C",
+                "anchor-source",
+                source_dataset_fingerprint=dataset,
+            ),
+            self._asset(
+                "c-matching-composite",
+                "C",
+                "anchor-source",
+                asset_kind="composite_patch",
+                semantic_factors=("C", "G"),
+                source_dataset_fingerprint=dataset,
+            ),
+            self._asset(
+                "g-same-source",
+                "G",
+                "anchor-source",
+                source_dataset_fingerprint=dataset,
+            ),
+            self._asset("g-other-1", "G", "other-1"),
+            self._asset("g-other-2", "G", "other-2"),
+            self._asset("g-other-3", "G", "other-3"),
+        )
+
+        recipe = RecipeSampler(
+            (self._sample("background"),),
+            assets,
+            dataset_fingerprint="abcdef123456",
+            background_dataset_fingerprint="b" * 64,
+            config=config,
+        ).sample(0, synthesis_mode_override="inject")
+
+        self.assertEqual(recipe.retention_target.profile, "C_WITH_SURFACE")
+        self.assertEqual(recipe.retention_target.surface_factor, "G")
+        self.assertEqual(recipe.retention_target.required_factors, ("C", "G"))
+        self.assertEqual(recipe.retention_target.forbidden_factors, ())
+        self.assertEqual(len(recipe.placements), 4)
+        self.assertEqual(recipe.placements[0].asset_id, "c-matching-composite")
+        self.assertEqual(recipe.placements[0].target_factor, "C")
+        self.assertEqual(recipe.placements[1].asset_id, "g-same-source")
+        self.assertEqual(
+            recipe.placements[1].donor_sample_id,
+            recipe.placements[0].donor_sample_id,
+        )
+        for placement in recipe.placements[1:]:
+            self.assertEqual(placement.target_factor, "G")
+            self.assertEqual(placement.roi_size, 512)
+            self.assertGreaterEqual(placement.center_x_fraction, 0.28)
+            self.assertLessEqual(placement.center_x_fraction, 0.72)
+            self.assertGreaterEqual(placement.center_y_fraction, 0.28)
+            self.assertLessEqual(placement.center_y_fraction, 0.72)
+
+    def test_surface_only_uses_high_count_and_forbids_c_semantic_assets(self) -> None:
+        config = load_config()
+        config["synthesis"]["samples_per_background"] = 1
+        config["synthesis"]["injected_asset_count"] = [1, 4]
+        config["synthesis"]["composite_asset_probability"] = 1.0
+        retention = config["synthesis"]["retention_targets"]
+        retention["profile_probabilities"] = {
+            "C_ONLY": 0.0,
+            "C_WITH_SURFACE": 0.0,
+            "SURFACE_ONLY": 1.0,
+        }
+        retention["surface_factor_probabilities"] = {
+            "F": 0.0,
+            "G": 1.0,
+            "D": 0.0,
+        }
+        assets = (
+            self._asset(
+                "forbidden-c-composite",
+                "G",
+                "c-donor",
+                asset_kind="composite_patch",
+                semantic_factors=("C", "G"),
+            ),
+            *(
+                self._asset(f"g-{index}", "G", f"g-donor-{index}")
+                for index in range(4)
+            ),
+        )
+
+        recipe = RecipeSampler(
+            (self._sample("background"),),
+            assets,
+            dataset_fingerprint="abcdef123456",
+            config=config,
+        ).sample(0, synthesis_mode_override="inject")
+
+        self.assertEqual(recipe.retention_target.profile, "SURFACE_ONLY")
+        self.assertEqual(recipe.retention_target.required_factors, ("G",))
+        self.assertEqual(recipe.retention_target.forbidden_factors, ("C",))
+        self.assertEqual(len(recipe.placements), 4)
+        self.assertTrue(
+            all("C" not in placement.semantic_factors for placement in recipe.placements)
+        )
+        self.assertTrue(
+            all(placement.target_factor == "G" for placement in recipe.placements)
+        )
+
+    def test_unavailable_profiles_and_surface_factors_are_renormalized(self) -> None:
+        config = load_config()
+        config["synthesis"]["samples_per_background"] = 1
+        config["synthesis"]["injected_asset_count"] = [1, 1]
+        c_recipe = RecipeSampler(
+            (self._sample("background"),),
+            (self._asset("c", "C", "c-donor"),),
+            dataset_fingerprint="abcdef123456",
+            config=config,
+        ).sample(0, synthesis_mode_override="inject")
+        self.assertEqual(c_recipe.retention_target.profile, "C_ONLY")
+
+        retention = config["synthesis"]["retention_targets"]
+        retention["profile_probabilities"] = {
+            "C_ONLY": 0.0,
+            "C_WITH_SURFACE": 0.0,
+            "SURFACE_ONLY": 1.0,
+        }
+        d_recipe = RecipeSampler(
+            (self._sample("background"),),
+            (self._asset("d", "D", "d-donor"),),
+            dataset_fingerprint="abcdef123456",
+            config=config,
+        ).sample(0, synthesis_mode_override="inject")
+        self.assertEqual(d_recipe.retention_target.surface_factor, "D")
+        self.assertEqual(d_recipe.retention_target.required_factors, ("D",))
+        self.assertEqual(d_recipe.placements[0].semantic_factors, ("F", "D"))
+
+    def test_surface_weight_uses_native_crop_semantic_density(self) -> None:
+        config = load_config()
+        config["synthesis"]["retention_targets"][
+            "semantic_density_weight_power"
+        ] = 4.0
+        sparse = self._asset(
+            "sparse",
+            "G",
+            "sparse-donor",
+            semantic_pixel_count=1,
+            source_bbox_xyxy=(0, 0, 10, 10),
+        )
+        dense = self._asset(
+            "dense",
+            "G",
+            "dense-donor",
+            semantic_pixel_count=100,
+            source_bbox_xyxy=(0, 0, 10, 10),
+        )
+        sampler = RecipeSampler(
+            (self._sample("background"),),
+            (sparse, dense),
+            dataset_fingerprint="abcdef123456",
+            config=config,
+        )
+
+        self.assertEqual(
+            sampler._source_identity(dense),
+            ("abcdef123456", "dense-donor"),
+        )
+        self.assertEqual(sampler._semantic_density(sparse, "G"), 0.01)
+        self.assertEqual(sampler._semantic_density(dense, "G"), 1.0)
+        selected = sampler._choose_weighted(
+            np.random.default_rng(0),
+            (sparse, dense),
+            background_sample_id="background",
+            background_image_sha256="b" * 64,
+            used_asset_ids=set(),
+            used_donor_ids=set(),
+            target_factor="G",
+        )
+        self.assertEqual(selected.asset_id, "dense")
 
     def test_asset_kind_is_chosen_before_factor_with_fallback(self) -> None:
         background = self._sample("background")
-        factor = self._asset("factor", "C", "factor-donor")
+        factor = self._asset("factor", "G", "factor-donor")
         composite = self._asset(
             "composite",
             "G",
@@ -548,6 +914,12 @@ class RecipeTests(unittest.TestCase):
             config["synthesis"]["samples_per_background"] = 1
             config["synthesis"]["injected_asset_count"] = [1, 1]
             config["synthesis"]["composite_asset_probability"] = probability
+            config["synthesis"]["retention_targets"][
+                "profile_probabilities"
+            ] = {"C_ONLY": 0.0, "C_WITH_SURFACE": 0.0, "SURFACE_ONLY": 1.0}
+            config["synthesis"]["retention_targets"][
+                "surface_factor_probabilities"
+            ] = {"F": 0.0, "G": 1.0, "D": 0.0}
             recipe = RecipeSampler(
                 (background,),
                 assets,
@@ -565,7 +937,7 @@ class RecipeTests(unittest.TestCase):
         )
         self.assertEqual(
             [asset.asset_id for asset in indexed.assets_by_factor["G"]],
-            ["composite"],
+            ["composite", "factor"],
         )
         self.assertNotIn(
             "composite",

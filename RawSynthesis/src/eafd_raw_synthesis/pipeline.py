@@ -287,7 +287,7 @@ def _recipe_config_fingerprint(config: dict[str, Any]) -> str:
     }
     return stable_digest(
         {
-            "contract": "eafd.recipe_config.v3",
+            "contract": "eafd.recipe_config.v4",
             "config_version": config["version"],
             "seed": config["seed"],
             "harmonization": config["harmonization"],
@@ -335,7 +335,7 @@ def _composition_recipe_config_fingerprint(config: dict[str, Any]) -> str:
     }
     return stable_digest(
         {
-            "contract": "eafd.composition_recipe_config.v2",
+            "contract": "eafd.composition_recipe_config.v3",
             "config_version": config["version"],
             "seed": config["seed"],
             "harmonization": harmonization,
@@ -503,21 +503,73 @@ def _retained_injected_pixel_count(result: dict[str, Any]) -> int:
     return int(np.count_nonzero(np.any(injected & retained, axis=0)))
 
 
-def _inject_result_is_accepted(
+def _retained_injected_factor_pixel_counts(
+    result: dict[str, Any],
+) -> dict[str, int]:
+    """Count only injected pixels that survive in each retained factor plane."""
+
+    injected = np.asarray(result["injected_factor_visible"], dtype=bool)
+    retained = np.asarray(
+        result["scoring"]["retained_factor_masks"], dtype=bool
+    )
+    return {
+        factor: int(np.count_nonzero(injected[index] & retained[index]))
+        for index, factor in enumerate(FACTORS)
+    }
+
+
+def _inject_result_acceptance(
     recipe: SampleRecipe, result: dict[str, Any]
-) -> bool:
-    """Require the injected appearance itself to survive four-factor scoring."""
+) -> tuple[bool, dict[str, Any]]:
+    """Evaluate the fixed retention target against injected evidence only."""
 
     scoring = result["scoring"]
     injected = np.asarray(result["injected_factor_visible"], dtype=bool)
-    retained = np.asarray(scoring["retained_factor_masks"], dtype=bool)
-    return bool(
+    retained_counts = _retained_injected_factor_pixel_counts(result)
+    target = recipe.retention_target
+    missing = [
+        factor
+        for factor in target.required_factors
+        if retained_counts[factor] <= 0
+    ]
+    forbidden = [
+        factor
+        for factor in target.forbidden_factors
+        if retained_counts[factor] > 0
+    ]
+    invalid_target = target.profile == "NO_INJECTION"
+    base_label_valid = bool(
         recipe.placements
         and injected.any()
         and scoring["eafd_level"] is not None
         and np.asarray(scoring["eafd_mask"], dtype=bool).any()
-        and (injected & retained).any()
     )
+    accepted = bool(
+        base_label_valid
+        and not invalid_target
+        and not missing
+        and not forbidden
+    )
+    return accepted, {
+        "retention_target_satisfied": accepted,
+        "retained_injected_factor_pixel_counts": retained_counts,
+        "retained_injected_factors": [
+            factor for factor in FACTORS if retained_counts[factor] > 0
+        ],
+        "missing_required_factors": missing,
+        "present_forbidden_factors": forbidden,
+        "base_label_valid": base_label_valid,
+        "invalid_target_for_inject": invalid_target,
+    }
+
+
+def _inject_result_is_accepted(
+    recipe: SampleRecipe, result: dict[str, Any]
+) -> bool:
+    """Require every fixed target factor to survive four-factor scoring."""
+
+    accepted, _ = _inject_result_acceptance(recipe, result)
+    return accepted
 
 
 def _resolve_label_consistent_batch(
@@ -532,8 +584,10 @@ def _resolve_label_consistent_batch(
 
     The synthesis mode is sampled once at attempt zero.  Deliberate
     ``no_injection`` negatives are accepted immediately; an ``inject`` recipe
-    is fail-closed unless at least one injected pixel remains in a retained
-    factor and therefore in the exact EAFD union.
+    is fail-closed unless every required target factor retains injected support,
+    no forbidden injected factor survives, and the exact EAFD union remains
+    nonempty.  The target is fixed by synthetic index and never changes when
+    only the composition is retried.
     """
 
     recipes_by_position: list[SampleRecipe | None] = [
@@ -571,6 +625,7 @@ def _resolve_label_consistent_batch(
             next_attempt = int(recipe.attempt) + 1
             if next_attempt >= max_inject_attempts:
                 scoring = result["scoring"]
+                _, acceptance = _inject_result_acceptance(recipe, result)
                 diagnostic = {
                     "synthetic_id": recipe.synthetic_id,
                     "synthetic_index": recipe.synthetic_index,
@@ -595,6 +650,8 @@ def _resolve_label_consistent_batch(
                     "last_factor_levels": scoring["factor_levels"],
                     "last_eafd_score": scoring["eafd_score"],
                     "last_eafd_level": scoring["eafd_level"],
+                    "retention_target": recipe.retention_target.to_dict(),
+                    "last_retention_target_status": acceptance,
                 }
                 raise InputContractError(
                     "INJECT_RETRY_EXHAUSTED: "
@@ -704,7 +761,7 @@ def generate_dataset(
     )
     synthesis_namespace_fingerprint = stable_digest(
         {
-            "contract": "eafd.synthesis_namespace.v4",
+            "contract": "eafd.synthesis_namespace.v5",
             "background_dataset_fingerprint": background_dataset_fingerprint,
             "donor_bank_set_fingerprint": donor_bank_set_fingerprint,
             "recipe_config_fingerprint": recipe_config_fingerprint,
@@ -712,7 +769,7 @@ def generate_dataset(
     )
     sampling_namespace_fingerprint = stable_digest(
         {
-            "contract": "eafd.composition_sampling_namespace.v2",
+            "contract": "eafd.composition_sampling_namespace.v3",
             "background_dataset_fingerprint": background_dataset_fingerprint,
             "donor_bank_set_fingerprint": donor_bank_set_fingerprint,
             "composition_recipe_config_fingerprint": (
@@ -780,6 +837,10 @@ def generate_dataset(
     donor_usage_by_bank_factor: Counter[tuple[str, str]] = Counter()
     background_usage_by_sample_id: Counter[str] = Counter()
     accepted_attempt_histogram: Counter[int] = Counter()
+    accepted_attempt_histogram_by_profile: Counter[tuple[str, int]] = Counter()
+    retention_target_profile_counts: Counter[str] = Counter()
+    retention_target_surface_factor_counts: Counter[str] = Counter()
+    retained_injected_pattern_counts: Counter[str] = Counter()
     retried_sample_count = 0
     rejected_attempt_count = 0
     retained_injected_pixel_count = 0
@@ -871,10 +932,39 @@ def generate_dataset(
             level_counts[eafd_level or "omitted_below_0.25"] += 1
             background_usage_by_sample_id[recipe.background_sample_id] += 1
             accepted_attempt_histogram[int(recipe.attempt)] += 1
+            accepted_attempt_histogram_by_profile[
+                (recipe.retention_target.profile, int(recipe.attempt))
+            ] += 1
+            retention_target_profile_counts[
+                recipe.retention_target.profile
+            ] += 1
+            if recipe.retention_target.surface_factor is not None:
+                retention_target_surface_factor_counts[
+                    recipe.retention_target.surface_factor
+                ] += 1
             rejected_attempt_count += int(recipe.attempt)
             retried_sample_count += int(recipe.attempt > 0)
             retained_injected_pixels = _retained_injected_pixel_count(result)
             retained_injected_pixel_count += retained_injected_pixels
+            retained_injected_counts = (
+                _retained_injected_factor_pixel_counts(result)
+            )
+            retained_injected = [
+                factor
+                for factor in FACTORS
+                if retained_injected_counts[factor] > 0
+            ]
+            retained_injected_pattern_counts[
+                "+".join(retained_injected) if retained_injected else "NONE"
+            ] += 1
+            target_satisfied = (
+                recipe.synthesis_mode == "no_injection"
+                or _inject_result_is_accepted(recipe, result)
+            )
+            if not target_satisfied:  # pragma: no cover - resolver guarantees it
+                raise RuntimeError(
+                    f"accepted retention target is unsatisfied: {recipe.synthetic_id}"
+                )
             factor_counts = {
                 factor: int(
                     np.count_nonzero(scoring["retained_factor_masks"][index])
@@ -891,7 +981,7 @@ def generate_dataset(
                         (placement.donor_bank_id, factor)
                     ] += 1
             record = {
-                "schema_version": "eafd.synthetic_record.v5",
+                "schema_version": "eafd.synthetic_record.v6",
                 "synthetic_id": recipe.synthetic_id,
                 "synthetic_index": synthetic_index,
                 "background_sample_id": recipe.background_sample_id,
@@ -908,6 +998,7 @@ def generate_dataset(
                     else "annotated_damage_present"
                 ),
                 "synthesis_mode": recipe.synthesis_mode,
+                "retention_target": recipe.retention_target.to_dict(),
                 "background_schedule_policy_id": (
                     background_schedule_policy_id
                 ),
@@ -928,6 +1019,11 @@ def generate_dataset(
                     "retained_injected_pixel_count": (
                         retained_injected_pixels
                     ),
+                    "retained_injected_factor_pixel_counts": (
+                        retained_injected_counts
+                    ),
+                    "retained_injected_factors": retained_injected,
+                    "retention_target_satisfied": target_satisfied,
                     "unretained_injected_pixel_count_clipped": (
                         clipped_count
                     ),
@@ -1005,7 +1101,7 @@ def generate_dataset(
                 raise
 
     summary = {
-        "schema_version": "eafd.synthesis_run_summary.v5",
+        "schema_version": "eafd.synthesis_run_summary.v6",
         "background_manifest_schema_version": background["schema_version"],
         "background_manifest_sha256": background_manifest_sha256,
         "background_dataset_fingerprint": background_dataset_fingerprint,
@@ -1064,11 +1160,39 @@ def generate_dataset(
         "scoring_policy": dict(config["scoring"]),
         "label_consistency": {
             "policy": label_consistency_policy,
+            "retention_target_policy": dict(
+                config["synthesis"]["retention_targets"]
+            ),
+            "retention_target_profile_counts": dict(
+                sorted(retention_target_profile_counts.items())
+            ),
+            "retention_target_surface_factor_counts": {
+                factor: retention_target_surface_factor_counts[factor]
+                for factor in ("F", "G", "D")
+            },
+            "retained_injected_pattern_counts": dict(
+                sorted(retained_injected_pattern_counts.items())
+            ),
             "accepted_attempt_histogram": {
                 str(attempt): count
                 for attempt, count in sorted(
                     accepted_attempt_histogram.items()
                 )
+            },
+            "accepted_attempt_histogram_by_profile": {
+                profile: {
+                    str(attempt): accepted_attempt_histogram_by_profile[
+                        (profile, attempt)
+                    ]
+                    for attempt in sorted(
+                        candidate_attempt
+                        for candidate_profile, candidate_attempt in (
+                            accepted_attempt_histogram_by_profile
+                        )
+                        if candidate_profile == profile
+                    )
+                }
+                for profile in sorted(retention_target_profile_counts)
             },
             "retried_sample_count": retried_sample_count,
             "rejected_attempt_count": rejected_attempt_count,

@@ -13,12 +13,17 @@ from eafd_raw_synthesis.config import load_config, validate_config
 from eafd_raw_synthesis.errors import InputContractError
 from eafd_raw_synthesis.pipeline import (
     _composition_recipe_config_fingerprint,
+    _inject_result_is_accepted,
     _recipe_config_fingerprint,
     _resolve_label_consistent_batch,
     generate_dataset,
     prepare_raw_data,
 )
-from eafd_raw_synthesis.recipe import PlacementRecipe, SampleRecipe
+from eafd_raw_synthesis.recipe import (
+    PlacementRecipe,
+    RetentionTarget,
+    SampleRecipe,
+)
 
 from helpers import write_complete_sample
 
@@ -29,6 +34,23 @@ except ImportError:  # pragma: no cover
 
 
 class LabelConsistencyRetryTests(unittest.TestCase):
+    @staticmethod
+    def _target(
+        profile: str = "SURFACE_ONLY",
+        *,
+        surface_factor: str | None = "F",
+        required: tuple[str, ...] = ("F",),
+        forbidden: tuple[str, ...] = ("C",),
+    ) -> RetentionTarget:
+        return RetentionTarget(
+            policy_id="deterministic_retained_factor_target_v1",
+            profile=profile,
+            surface_factor=surface_factor,
+            required_factors=required,
+            forbidden_factors=forbidden,
+            target_seed=123,
+        )
+
     @staticmethod
     def _placement() -> PlacementRecipe:
         return PlacementRecipe(
@@ -69,6 +91,16 @@ class LabelConsistencyRetryTests(unittest.TestCase):
                 if mode == "inject"
                 else (),
                 observation={},
+                retention_target=(
+                    LabelConsistencyRetryTests._target()
+                    if mode == "inject"
+                    else LabelConsistencyRetryTests._target(
+                        "NO_INJECTION",
+                        surface_factor=None,
+                        required=(),
+                        forbidden=(),
+                    )
+                ),
             )
 
     @staticmethod
@@ -120,6 +152,120 @@ class LabelConsistencyRetryTests(unittest.TestCase):
             "scoring": tuple(scoring),
             "marker": np.asarray(markers),
         }
+
+    @staticmethod
+    def _acceptance_result(
+        *,
+        injected_factors: tuple[str, ...],
+        retained_factors: tuple[str, ...],
+    ) -> dict:
+        factor_order = ("C", "F", "G", "D")
+        injected = np.zeros((4, 2, 2), dtype=bool)
+        retained = np.zeros((4, 2, 2), dtype=bool)
+        for position, factor in enumerate(injected_factors):
+            injected[factor_order.index(factor), position // 2, position % 2] = True
+        for position, factor in enumerate(retained_factors):
+            retained[factor_order.index(factor), position // 2, position % 2] = True
+        eafd = retained.any(axis=0)
+        return {
+            "injected_factor_visible": injected,
+            "scoring": {
+                "retained_factor_masks": retained,
+                "eafd_mask": eafd,
+                "eafd_level": "L" if eafd.any() else None,
+            },
+        }
+
+    @classmethod
+    def _acceptance_recipe(cls, target: RetentionTarget) -> SampleRecipe:
+        return SampleRecipe(
+            synthetic_id="syn_target",
+            synthetic_index=0,
+            background_sample_id="background",
+            synthesis_mode="inject",
+            recipe_seed=1,
+            attempt=0,
+            placements=(cls._placement(),),
+            observation={},
+            retention_target=target,
+        )
+
+    def test_c_only_rejects_an_injected_surface_companion(self) -> None:
+        recipe = self._acceptance_recipe(
+            self._target(
+                "C_ONLY",
+                surface_factor=None,
+                required=("C",),
+                forbidden=("F", "G", "D"),
+            )
+        )
+        self.assertTrue(
+            _inject_result_is_accepted(
+                recipe,
+                self._acceptance_result(
+                    injected_factors=("C",), retained_factors=("C",)
+                ),
+            )
+        )
+        self.assertFalse(
+            _inject_result_is_accepted(
+                recipe,
+                self._acceptance_result(
+                    injected_factors=("C", "F"),
+                    retained_factors=("C", "F"),
+                ),
+            )
+        )
+
+    def test_c_with_surface_requires_both_injected_target_factors(self) -> None:
+        recipe = self._acceptance_recipe(
+            self._target(
+                "C_WITH_SURFACE",
+                surface_factor="G",
+                required=("C", "G"),
+                forbidden=(),
+            )
+        )
+        self.assertFalse(
+            _inject_result_is_accepted(
+                recipe,
+                self._acceptance_result(
+                    injected_factors=("C", "G"), retained_factors=("C",)
+                ),
+            )
+        )
+        self.assertTrue(
+            _inject_result_is_accepted(
+                recipe,
+                self._acceptance_result(
+                    injected_factors=("C", "G"),
+                    retained_factors=("C", "G"),
+                ),
+            )
+        )
+
+    def test_surface_only_rejects_retained_injected_c_but_allows_other_surface(
+        self,
+    ) -> None:
+        recipe = self._acceptance_recipe(self._target())
+        self.assertTrue(
+            _inject_result_is_accepted(
+                recipe,
+                self._acceptance_result(
+                    injected_factors=("F", "G"),
+                    retained_factors=("F", "G"),
+                ),
+            )
+        )
+        self.assertFalse(
+            _inject_result_is_accepted(
+                recipe,
+                self._acceptance_result(
+                    injected_factors=("C", "F"),
+                    retained_factors=("C", "F"),
+                ),
+            )
+        )
 
     def test_only_failed_positions_retry_and_order_is_preserved(self) -> None:
         sampler = self._Sampler({0: "inject", 1: "inject"})
@@ -236,6 +382,20 @@ class LabelConsistencyRetryTests(unittest.TestCase):
             _composition_recipe_config_fingerprint(capacity_changed),
         )
 
+        target_changed = load_config()
+        target_changed["synthesis"]["retention_targets"][
+            "surface_factor_probabilities"
+        ] = {"F": 0.0, "G": 1.0, "D": 0.0}
+        validate_config(target_changed)
+        self.assertNotEqual(
+            _recipe_config_fingerprint(first),
+            _recipe_config_fingerprint(target_changed),
+        )
+        self.assertNotEqual(
+            _composition_recipe_config_fingerprint(first),
+            _composition_recipe_config_fingerprint(target_changed),
+        )
+
 
 @unittest.skipUnless(torch is not None, "PyTorch is not installed")
 class PipelineSmokeTests(unittest.TestCase):
@@ -256,6 +416,13 @@ class PipelineSmokeTests(unittest.TestCase):
                     "samples_per_background": 1,
                 }
             )
+            config["synthesis"]["retention_targets"][
+                "profile_probabilities"
+            ] = {
+                "C_ONLY": 0.0,
+                "C_WITH_SURFACE": 0.0,
+                "SURFACE_ONLY": 1.0,
+            }
             raw_manifest, asset_manifest = prepare_raw_data(
                 raw,
                 root / "work",
@@ -311,6 +478,13 @@ class PipelineSmokeTests(unittest.TestCase):
                     "rotation_degrees": [0.0, 0.0],
                 }
             )
+            config["synthesis"]["retention_targets"][
+                "profile_probabilities"
+            ] = {
+                "C_ONLY": 0.0,
+                "C_WITH_SURFACE": 0.0,
+                "SURFACE_ONLY": 1.0,
+            }
             auxiliary = config["harmonization"]["local_luminance_auxiliary"]
             auxiliary["reinforce_probability_by_level"] = {
                 "L": 0.999,
@@ -340,7 +514,7 @@ class PipelineSmokeTests(unittest.TestCase):
                 count=1,
             )
             self.assertEqual(
-                summary["schema_version"], "eafd.synthesis_run_summary.v5"
+                summary["schema_version"], "eafd.synthesis_run_summary.v6"
             )
             self.assertEqual(summary["background_count"], 2)
             self.assertEqual(summary["total_sample_capacity"], 2)
@@ -375,10 +549,26 @@ class PipelineSmokeTests(unittest.TestCase):
             record = json.loads(
                 (root / "out" / "synthetic_manifest.jsonl").read_text()
             )
-            self.assertEqual(record["schema_version"], "eafd.synthetic_record.v5")
+            self.assertEqual(record["schema_version"], "eafd.synthetic_record.v6")
             self.assertEqual(
                 record["label_consistency"]["policy_id"],
-                "retry_inject_until_retained_eafd_v1",
+                "retry_inject_until_retention_target_v2",
+            )
+            self.assertEqual(
+                record["retention_target"]["profile"], "SURFACE_ONLY"
+            )
+            self.assertEqual(record["retention_target"]["required_factors"], ["F"])
+            self.assertTrue(
+                record["label_consistency"]["retention_target_satisfied"]
+            )
+            self.assertIn(
+                "F", record["label_consistency"]["retained_injected_factors"]
+            )
+            self.assertEqual(
+                summary["label_consistency"][
+                    "retention_target_profile_counts"
+                ],
+                {"SURFACE_ONLY": 1},
             )
             self.assertEqual(
                 record["label_consistency"]["accepted_attempt"], 0
@@ -519,6 +709,13 @@ class PipelineSmokeTests(unittest.TestCase):
                     "rotation_degrees": [0.0, 0.0],
                 }
             )
+            config["synthesis"]["retention_targets"][
+                "profile_probabilities"
+            ] = {
+                "C_ONLY": 1.0,
+                "C_WITH_SURFACE": 0.0,
+                "SURFACE_ONLY": 0.0,
+            }
             config["observation"].update(
                 {
                     "brightness": [1.0, 1.0],
