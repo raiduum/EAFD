@@ -5,12 +5,20 @@ import hashlib
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
 from eafd_raw_synthesis.config import load_config, validate_config
 from eafd_raw_synthesis.errors import InputContractError
-from eafd_raw_synthesis.pipeline import generate_dataset, prepare_raw_data
+from eafd_raw_synthesis.pipeline import (
+    _composition_recipe_config_fingerprint,
+    _recipe_config_fingerprint,
+    _resolve_label_consistent_batch,
+    generate_dataset,
+    prepare_raw_data,
+)
+from eafd_raw_synthesis.recipe import PlacementRecipe, SampleRecipe
 
 from helpers import write_complete_sample
 
@@ -20,8 +28,255 @@ except ImportError:  # pragma: no cover
     torch = None
 
 
+class LabelConsistencyRetryTests(unittest.TestCase):
+    @staticmethod
+    def _placement() -> PlacementRecipe:
+        return PlacementRecipe(
+            asset_id="asset",
+            donor_sample_id="donor",
+            semantic_factors=("F",),
+            semantic_factor_scores={"F": 0.8},
+            center_x_fraction=0.5,
+            center_y_fraction=0.5,
+            roi_size=2,
+            rotation_degrees=0.0,
+            residual_strength=1.0,
+            z_order=0,
+        )
+
+    class _Sampler:
+        def __init__(self, modes: dict[int, str]) -> None:
+            self.modes = modes
+            self.calls: list[tuple[int, int, str | None]] = []
+
+        def sample(
+            self,
+            index: int,
+            *,
+            attempt: int = 0,
+            synthesis_mode_override: str | None = None,
+        ) -> SampleRecipe:
+            self.calls.append((index, attempt, synthesis_mode_override))
+            mode = synthesis_mode_override or self.modes[index]
+            return SampleRecipe(
+                synthetic_id=f"syn_{index}",
+                synthetic_index=index,
+                background_sample_id=f"background_{index}",
+                synthesis_mode=mode,
+                recipe_seed=attempt + 1,
+                attempt=attempt,
+                placements=(LabelConsistencyRetryTests._placement(),)
+                if mode == "inject"
+                else (),
+                observation={},
+            )
+
+    @staticmethod
+    def _outputs(
+        recipes: list[SampleRecipe],
+        *,
+        passing_attempt_by_index: dict[int, int],
+        background_only_on_failure: bool = False,
+    ) -> dict:
+        injected = np.zeros((len(recipes), 4, 2, 2), dtype=bool)
+        scoring = []
+        markers = []
+        for position, recipe in enumerate(recipes):
+            passing = (
+                recipe.synthesis_mode == "inject"
+                and recipe.attempt
+                >= passing_attempt_by_index.get(recipe.synthetic_index, 999)
+            )
+            retained = np.zeros((4, 2, 2), dtype=bool)
+            if passing:
+                injected[position, 1, 0, 0] = True
+                retained[1, 0, 0] = True
+            elif background_only_on_failure:
+                retained[1, 1, 1] = True
+            eafd = retained.any(axis=0)
+            scoring.append(
+                {
+                    "retained_factor_masks": retained,
+                    "eafd_mask": eafd,
+                    "eafd_level": "L" if eafd.any() else None,
+                    "eafd_score": 0.3 if eafd.any() else 0.2,
+                    "factor_scores": {
+                        "C": 0.0,
+                        "F": 0.25 if eafd.any() else 0.0,
+                        "G": 0.0,
+                        "D": 0.0,
+                    },
+                    "factor_levels": {
+                        "C": None,
+                        "F": "L" if eafd.any() else None,
+                        "G": None,
+                        "D": None,
+                    },
+                }
+            )
+            markers.append(recipe.attempt)
+        return {
+            "injected_factor_visible": injected,
+            "scoring": tuple(scoring),
+            "marker": np.asarray(markers),
+        }
+
+    def test_only_failed_positions_retry_and_order_is_preserved(self) -> None:
+        sampler = self._Sampler({0: "inject", 1: "inject"})
+        composed_indices: list[list[int]] = []
+
+        def compose(recipes, **_kwargs):
+            composed_indices.append(
+                [recipe.synthetic_index for recipe in recipes]
+            )
+            return self._outputs(
+                recipes,
+                passing_attempt_by_index={0: 0, 1: 2},
+            )
+
+        with patch("eafd_raw_synthesis.pipeline._compose_batch", compose):
+            recipes, results = _resolve_label_consistent_batch(
+                [0, 1],
+                sampler=sampler,
+                backgrounds=object(),
+                compositor=object(),
+                max_inject_attempts=4,
+            )
+
+        self.assertEqual(composed_indices, [[0, 1], [1], [1]])
+        self.assertEqual([recipe.synthetic_index for recipe in recipes], [0, 1])
+        self.assertEqual([recipe.attempt for recipe in recipes], [0, 2])
+        self.assertEqual([int(result["marker"]) for result in results], [0, 2])
+
+    def test_background_eafd_alone_cannot_accept_injection(self) -> None:
+        sampler = self._Sampler({0: "inject"})
+
+        def compose(recipes, **_kwargs):
+            return self._outputs(
+                recipes,
+                passing_attempt_by_index={0: 1},
+                background_only_on_failure=True,
+            )
+
+        with patch("eafd_raw_synthesis.pipeline._compose_batch", compose):
+            recipes, _ = _resolve_label_consistent_batch(
+                [0],
+                sampler=sampler,
+                backgrounds=object(),
+                compositor=object(),
+                max_inject_attempts=3,
+            )
+        self.assertEqual(recipes[0].attempt, 1)
+
+    def test_no_injection_empty_label_is_accepted_without_retry(self) -> None:
+        sampler = self._Sampler({0: "no_injection"})
+        calls = 0
+
+        def compose(recipes, **_kwargs):
+            nonlocal calls
+            calls += 1
+            return self._outputs(recipes, passing_attempt_by_index={})
+
+        with patch("eafd_raw_synthesis.pipeline._compose_batch", compose):
+            recipes, _ = _resolve_label_consistent_batch(
+                [0],
+                sampler=sampler,
+                backgrounds=object(),
+                compositor=object(),
+                max_inject_attempts=3,
+            )
+        self.assertEqual(calls, 1)
+        self.assertEqual(recipes[0].attempt, 0)
+        self.assertEqual(len(sampler.calls), 1)
+
+    def test_exhaustion_is_fail_closed(self) -> None:
+        sampler = self._Sampler({0: "inject"})
+
+        def compose(recipes, **_kwargs):
+            return self._outputs(recipes, passing_attempt_by_index={})
+
+        with patch("eafd_raw_synthesis.pipeline._compose_batch", compose):
+            with self.assertRaisesRegex(
+                InputContractError, "INJECT_RETRY_EXHAUSTED"
+            ):
+                _resolve_label_consistent_batch(
+                    [0],
+                    sampler=sampler,
+                    backgrounds=object(),
+                    compositor=object(),
+                    max_inject_attempts=2,
+                )
+
+    def test_retry_cap_changes_output_identity_not_candidate_stream(self) -> None:
+        first = load_config()
+        second = load_config()
+        second["synthesis"]["label_consistency"][
+            "max_inject_attempts"
+        ] = 64
+        validate_config(second)
+
+        self.assertNotEqual(
+            _recipe_config_fingerprint(first),
+            _recipe_config_fingerprint(second),
+        )
+        self.assertEqual(
+            _composition_recipe_config_fingerprint(first),
+            _composition_recipe_config_fingerprint(second),
+        )
+
+        capacity_changed = load_config()
+        capacity_changed["synthesis"]["samples_per_background"] = 20
+        validate_config(capacity_changed)
+        self.assertNotEqual(
+            _recipe_config_fingerprint(first),
+            _recipe_config_fingerprint(capacity_changed),
+        )
+        self.assertEqual(
+            _composition_recipe_config_fingerprint(first),
+            _composition_recipe_config_fingerprint(capacity_changed),
+        )
+
+
 @unittest.skipUnless(torch is not None, "PyTorch is not installed")
 class PipelineSmokeTests(unittest.TestCase):
+    def test_empty_donor_bank_fails_before_output_creation(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            raw = root / "raw"
+            raw.mkdir()
+            write_complete_sample(raw, "20_1_1", width=64, height=64)
+            config = load_config()
+            config["assets"]["normalized_size"] = 64
+            config["synthesis"].update(
+                {
+                    "device": "cpu",
+                    "require_cuda": False,
+                    "output_height": 64,
+                    "output_width": 64,
+                    "samples_per_background": 1,
+                }
+            )
+            raw_manifest, asset_manifest = prepare_raw_data(
+                raw,
+                root / "work",
+                config=config,
+            )
+            self.assertEqual(asset_manifest["assets"], [])
+
+            output = root / "out"
+            with self.assertRaisesRegex(
+                InputContractError,
+                "DONOR_BANK_ASSETS_EMPTY",
+            ):
+                generate_dataset(
+                    raw_manifest,
+                    root / "work" / "asset_bank",
+                    output,
+                    config=config,
+                    count=1,
+                )
+            self.assertFalse(output.exists())
+
     def test_four_factor_prepare_generate_and_omission_contract(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -74,7 +329,7 @@ class PipelineSmokeTests(unittest.TestCase):
             )
             self.assertEqual(raw_manifest["schema_version"], "eafd.raw_manifest.v3")
             self.assertEqual(
-                asset_manifest["schema_version"], "eafd.factor_asset_bank.v4"
+                asset_manifest["schema_version"], "eafd.factor_asset_bank.v5"
             )
             summary = generate_dataset(
                 raw_manifest,
@@ -83,6 +338,25 @@ class PipelineSmokeTests(unittest.TestCase):
                 config=config,
                 start_index=1,
                 count=1,
+            )
+            self.assertEqual(
+                summary["schema_version"], "eafd.synthesis_run_summary.v5"
+            )
+            self.assertEqual(summary["background_count"], 2)
+            self.assertEqual(summary["total_sample_capacity"], 2)
+            self.assertEqual(
+                summary["background_usage_by_sample_id"],
+                {"-5_1_2": 0, "20_1_1": 1},
+            )
+            self.assertEqual(summary["distinct_background_count"], 1)
+            self.assertEqual(summary["background_usage_min"], 0)
+            self.assertEqual(summary["background_usage_max"], 1)
+            self.assertEqual(
+                summary["background_schedule_policy"]["policy_id"],
+                "round_robin_v1",
+            )
+            self.assertEqual(
+                summary["label_consistency"]["retried_sample_count"], 0
             )
             self.assertEqual(len(summary["donor_banks"]), 1)
             donor_provenance = summary["donor_banks"][0]
@@ -101,11 +375,31 @@ class PipelineSmokeTests(unittest.TestCase):
             record = json.loads(
                 (root / "out" / "synthetic_manifest.jsonl").read_text()
             )
-            self.assertEqual(record["schema_version"], "eafd.synthetic_record.v4")
+            self.assertEqual(record["schema_version"], "eafd.synthetic_record.v5")
+            self.assertEqual(
+                record["label_consistency"]["policy_id"],
+                "retry_inject_until_retained_eafd_v1",
+            )
+            self.assertEqual(
+                record["label_consistency"]["accepted_attempt"], 0
+            )
+            self.assertGreater(
+                record["label_consistency"][
+                    "retained_injected_pixel_count"
+                ],
+                0,
+            )
+            self.assertEqual(
+                record["background_schedule_policy_id"], "round_robin_v1"
+            )
             self.assertEqual(set(record["factor_scores"]), {"C", "F", "G", "D"})
             self.assertEqual(record["mask_status"]["C"], "omitted_below_0.25")
             self.assertIn("EAFD", record["mask_paths"])
             self.assertIn("appearance_augmentation", record)
+            self.assertIn(
+                "retained_eafd_appearance_clip",
+                record["appearance_augmentation"]["local_luminance"],
+            )
             self.assertEqual(
                 record["appearance_augmentation"]["local_luminance"][
                     "policy_id"

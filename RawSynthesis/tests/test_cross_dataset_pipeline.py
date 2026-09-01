@@ -146,13 +146,13 @@ class CrossDatasetPipelineTests(unittest.TestCase):
                 (root / "out" / "synthetic_manifest.jsonl").read_text()
             )
 
-            self.assertEqual(summary["schema_version"], "eafd.synthesis_run_summary.v4")
+            self.assertEqual(summary["schema_version"], "eafd.synthesis_run_summary.v5")
             self.assertEqual(
                 summary["background_manifest_schema_version"],
                 "eafd.background_manifest.v1",
             )
             self.assertEqual(len(summary["donor_banks"]), 1)
-            self.assertEqual(record["schema_version"], "eafd.synthetic_record.v4")
+            self.assertEqual(record["schema_version"], "eafd.synthetic_record.v5")
             self.assertEqual(record["background_sample_id"], "20_0_1")
             self.assertTrue(record["source_declared_clean"])
             self.assertEqual(
@@ -455,6 +455,45 @@ class CrossDatasetPipelineTests(unittest.TestCase):
                     manifest,
                     [frozen, copied],
                     root / "collision",
+                    config=config,
+                    count=1,
+                )
+
+    def test_one_empty_bank_in_a_mixed_bank_set_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = _config()
+            frozen = _donor(
+                root / "Frozen",
+                sample_id="-5_0_1",
+                factor="F",
+                width=64,
+                config=config,
+            )
+            empty = root / "empty_bank"
+            empty.mkdir()
+            empty_manifest = json.loads(
+                (frozen / "asset_manifest.json").read_text()
+            )
+            empty_manifest["assets"] = []
+            empty_manifest["asset_bank_fingerprint"] = asset_bank_fingerprint(
+                empty_manifest
+            )
+            write_json_atomic(empty / "asset_manifest.json", empty_manifest)
+            normal = root / "Normal"
+            normal.mkdir()
+            write_rgb(normal / "20_0_1.png", width=72, height=64)
+            background_work = root / "background_work"
+            prepare_background_manifest(normal, background_work)
+
+            with self.assertRaisesRegex(
+                InputContractError,
+                "DONOR_BANK_ASSETS_EMPTY",
+            ):
+                generate_dataset(
+                    background_work / "background_manifest.json",
+                    [frozen, empty],
+                    root / "out",
                     config=config,
                     count=1,
                 )

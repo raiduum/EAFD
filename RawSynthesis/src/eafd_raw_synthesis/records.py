@@ -139,7 +139,7 @@ class AssetRecord:
     source_specimen_area_fraction: float
     semantic_pixel_counts: dict[str, int]
     overlap_fractions: dict[str, float]
-    # The v4 bank persists source dataset/image identity. Bank and source-asset
+    # The v5 bank persists source dataset/image identity. Bank and source-asset
     # IDs remain runtime bindings so independently prepared banks can be routed
     # together without rewriting either bank on disk.
     source_dataset_fingerprint: str | None = None

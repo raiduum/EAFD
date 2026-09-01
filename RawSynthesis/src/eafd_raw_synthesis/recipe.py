@@ -11,6 +11,9 @@ from .errors import InputContractError
 from .records import AssetRecord, RawSampleRecord
 
 
+_ASSET_KINDS: tuple[str, str] = ("factor_patch", "composite_patch")
+
+
 def derive_seed(run_seed: int, synthetic_id: str, stage: str, attempt: int = 0) -> int:
     payload = f"{run_seed}|{synthetic_id}|{stage}|{attempt}".encode("utf-8")
     return int.from_bytes(hashlib.blake2b(payload, digest_size=8).digest(), "little")
@@ -28,6 +31,7 @@ class PlacementRecipe:
     rotation_degrees: float
     residual_strength: float
     z_order: int
+    asset_kind: str | None = None
     donor_dataset_fingerprint: str | None = None
     donor_bank_id: str | None = None
     source_asset_id: str | None = None
@@ -37,6 +41,7 @@ class PlacementRecipe:
         data = asdict(self)
         data["semantic_factors"] = list(self.semantic_factors)
         for key in (
+            "asset_kind",
             "donor_dataset_fingerprint",
             "donor_bank_id",
             "source_asset_id",
@@ -57,6 +62,11 @@ class SampleRecipe:
     attempt: int
     placements: tuple[PlacementRecipe, ...]
     observation: dict[str, float | bool]
+    background_schedule: str = ""
+    background_schedule_round: int = 0
+    background_schedule_position: int = 0
+    mode_seed: int = 0
+    observation_seed: int = 0
     observation_noise_seed: int = 0
     local_luminance_auxiliary_seed: int = 0
     local_luminance_selector_unit: float = 1.0
@@ -99,11 +109,19 @@ class RecipeSampler:
         self.config = config
         self.run_seed = int(config["seed"])
         self.synthesis = config["synthesis"]
+        self.background_schedule = str(
+            self.synthesis.get("background_schedule", "")
+        )
+        if self.background_schedule != "round_robin_v1":
+            raise InputContractError(
+                "unsupported synthesis background schedule: "
+                f"{self.background_schedule!r}"
+            )
         self.observation_config = config["observation"]
         self.assets_by_id = {asset.asset_id: asset for asset in self.assets}
         self.assets_by_factor = {
             factor: tuple(
-                asset for asset in self.assets if factor in asset.semantic_factors
+                asset for asset in self.assets if asset.primary_factor == factor
             )
             for factor in FACTORS
         }
@@ -173,6 +191,28 @@ class RecipeSampler:
         weights /= weights.sum()
         return pool[int(rng.choice(len(pool), p=weights))]
 
+    def _eligible_assets(
+        self,
+        candidates: Iterable[AssetRecord],
+        *,
+        background_sample_id: str,
+        background_image_sha256: str,
+        used_asset_ids: set[str],
+    ) -> tuple[AssetRecord, ...]:
+        return tuple(
+            asset
+            for asset in candidates
+            if asset.asset_id not in used_asset_ids
+            and (
+                not bool(self.synthesis["avoid_self_donor"])
+                or not self._is_self_asset(
+                    asset,
+                    background_sample_id=background_sample_id,
+                    background_image_sha256=background_image_sha256,
+                )
+            )
+        )
+
     def _is_self_asset(
         self,
         asset: AssetRecord,
@@ -216,32 +256,53 @@ class RecipeSampler:
         used_donors: set[tuple[str, str]] = set()
         background_image_sha256 = self.sample_image_sha256[background_sample_id]
         for _ in range(count):
-            eligible_factors = [
-                factor
-                for factor in self.available_factors
-                if any(
-                    asset.asset_id not in used_assets
-                    and (
-                        not bool(self.synthesis["avoid_self_donor"])
-                        or not self._is_self_asset(
-                            asset,
-                            background_sample_id=background_sample_id,
-                            background_image_sha256=background_image_sha256,
-                        )
+            eligible_by_kind_factor = {
+                kind: {
+                    factor: self._eligible_assets(
+                        (
+                            asset
+                            for asset in self.assets_by_factor[factor]
+                            if asset.asset_kind == kind
+                        ),
+                        background_sample_id=background_sample_id,
+                        background_image_sha256=background_image_sha256,
+                        used_asset_ids=used_assets,
                     )
-                    for asset in self.assets_by_factor[factor]
-                )
+                    for factor in self.available_factors
+                }
+                for kind in _ASSET_KINDS
+            }
+            available_kinds = [
+                kind
+                for kind in _ASSET_KINDS
+                if any(eligible_by_kind_factor[kind].values())
             ]
-            if not eligible_factors:
+            if not available_kinds:
                 if not selected and bool(self.synthesis["avoid_self_donor"]):
                     raise InputContractError(
                         "no eligible non-self factor asset satisfies this recipe"
                     )
                 break
+            preferred_kind = (
+                "composite_patch"
+                if rng.random()
+                < float(self.synthesis["composite_asset_probability"])
+                else "factor_patch"
+            )
+            selected_kind = (
+                preferred_kind
+                if preferred_kind in available_kinds
+                else next(kind for kind in _ASSET_KINDS if kind in available_kinds)
+            )
+            eligible_factors = [
+                factor
+                for factor in self.available_factors
+                if eligible_by_kind_factor[selected_kind][factor]
+            ]
             factor = str(rng.choice(eligible_factors))
             asset = self._choose_weighted(
                 rng,
-                self.assets_by_factor[factor],
+                eligible_by_kind_factor[selected_kind][factor],
                 background_sample_id=background_sample_id,
                 background_image_sha256=background_image_sha256,
                 used_asset_ids=used_assets,
@@ -283,16 +344,24 @@ class RecipeSampler:
             raise IndexError("synthetic index is outside the configured run")
         synthetic_id = self._synthetic_id(synthetic_index)
         sampling_id = self._sampling_id(synthetic_index)
-        seed = derive_seed(self.run_seed, sampling_id, "recipe", attempt)
-        rng = np.random.default_rng(seed)
-        per_background = int(self.synthesis["samples_per_background"])
-        background = self.samples[synthetic_index // per_background]
+        mode_seed = derive_seed(self.run_seed, sampling_id, "synthesis_mode")
+        mode_rng = np.random.default_rng(mode_seed)
+        composition_seed = derive_seed(
+            self.run_seed, sampling_id, "composition", attempt
+        )
+        composition_rng = np.random.default_rng(composition_seed)
+        observation_seed = derive_seed(self.run_seed, sampling_id, "observation")
+        observation_rng = np.random.default_rng(observation_seed)
+        background_round, background_position = divmod(
+            synthetic_index, len(self.samples)
+        )
+        background = self.samples[background_position]
         mode = (
             synthesis_mode_override
             if synthesis_mode_override is not None
-            else self._synthesis_mode(rng)
+            else self._synthesis_mode(mode_rng)
         )
-        assets = self._select_assets(rng, mode, background.sample_id)
+        assets = self._select_assets(composition_rng, mode, background.sample_id)
         min_scale, max_scale = map(float, self.synthesis["placement_scale_fraction"])
         min_center, max_center = map(float, self.synthesis["center_fraction"])
         min_rotation, max_rotation = map(float, self.synthesis["rotation_degrees"])
@@ -307,14 +376,23 @@ class RecipeSampler:
                 donor_sample_id=asset.source_sample_id,
                 semantic_factors=asset.semantic_factors,
                 semantic_factor_scores=dict(asset.semantic_factor_scores),
-                center_x_fraction=float(rng.uniform(min_center, max_center)),
-                center_y_fraction=float(rng.uniform(min_center, max_center)),
-                roi_size=self._bucket_size(
-                    float(rng.uniform(min_scale, max_scale)) * output_min
+                center_x_fraction=float(
+                    composition_rng.uniform(min_center, max_center)
                 ),
-                rotation_degrees=float(rng.uniform(min_rotation, max_rotation)),
-                residual_strength=float(rng.uniform(min_strength, max_strength)),
+                center_y_fraction=float(
+                    composition_rng.uniform(min_center, max_center)
+                ),
+                roi_size=self._bucket_size(
+                    float(composition_rng.uniform(min_scale, max_scale)) * output_min
+                ),
+                rotation_degrees=float(
+                    composition_rng.uniform(min_rotation, max_rotation)
+                ),
+                residual_strength=float(
+                    composition_rng.uniform(min_strength, max_strength)
+                ),
                 z_order=z_order,
+                asset_kind=asset.asset_kind,
                 donor_dataset_fingerprint=asset.source_dataset_fingerprint,
                 donor_bank_id=asset.source_bank_id,
                 source_asset_id=asset.source_asset_id,
@@ -323,28 +401,43 @@ class RecipeSampler:
             for z_order, asset in enumerate(assets)
         )
         observation = {
-            "brightness": float(rng.uniform(*self.observation_config["brightness"])),
-            "contrast": float(rng.uniform(*self.observation_config["contrast"])),
-            "gamma": float(rng.uniform(*self.observation_config["gamma"])),
-            "white_balance_r": float(rng.uniform(*self.observation_config["white_balance"])),
-            "white_balance_g": float(rng.uniform(*self.observation_config["white_balance"])),
-            "white_balance_b": float(rng.uniform(*self.observation_config["white_balance"])),
-            "noise_std": float(rng.uniform(*self.observation_config["gaussian_noise_std"])),
+            "brightness": float(
+                observation_rng.uniform(*self.observation_config["brightness"])
+            ),
+            "contrast": float(
+                observation_rng.uniform(*self.observation_config["contrast"])
+            ),
+            "gamma": float(
+                observation_rng.uniform(*self.observation_config["gamma"])
+            ),
+            "white_balance_r": float(
+                observation_rng.uniform(*self.observation_config["white_balance"])
+            ),
+            "white_balance_g": float(
+                observation_rng.uniform(*self.observation_config["white_balance"])
+            ),
+            "white_balance_b": float(
+                observation_rng.uniform(*self.observation_config["white_balance"])
+            ),
+            "noise_std": float(
+                observation_rng.uniform(
+                    *self.observation_config["gaussian_noise_std"]
+                )
+            ),
             "apply_blur": bool(
-                rng.random() < float(self.observation_config["blur_probability"])
+                observation_rng.random()
+                < float(self.observation_config["blur_probability"])
             ),
         }
         auxiliary_seed = derive_seed(
             self.run_seed,
             sampling_id,
             "local_luminance_auxiliary",
-            attempt,
         )
         observation_noise_seed = derive_seed(
             self.run_seed,
             sampling_id,
             "observation_noise",
-            attempt,
         )
         auxiliary_rng = np.random.default_rng(auxiliary_seed)
         selector_unit, magnitude_unit, gamma_unit = map(
@@ -355,10 +448,15 @@ class RecipeSampler:
             synthetic_index=synthetic_index,
             background_sample_id=background.sample_id,
             synthesis_mode=mode,
-            recipe_seed=seed,
+            recipe_seed=composition_seed,
             attempt=attempt,
             placements=placements,
             observation=observation,
+            background_schedule=self.background_schedule,
+            background_schedule_round=background_round,
+            background_schedule_position=background_position,
+            mode_seed=mode_seed,
+            observation_seed=observation_seed,
             observation_noise_seed=observation_noise_seed,
             local_luminance_auxiliary_seed=auxiliary_seed,
             local_luminance_selector_unit=selector_unit,

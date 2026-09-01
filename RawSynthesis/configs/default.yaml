@@ -26,7 +26,8 @@ assets:
     G: 32
     D: 24
   maximum_assets_per_factor_per_source: 32
-  overlap_semantic_fraction: 0.10
+  semantic_companion_policy: intersecting_component_iou_v1
+  overlap_semantic_fraction: 0.35
 
 harmonization:
   mode: relative_log_luminance_chroma_v1
@@ -55,9 +56,11 @@ synthesis:
   batch_size: 8
   output_height: 1024
   output_width: 1024
-  samples_per_background: 100
+  background_schedule: round_robin_v1
+  samples_per_background: 10
   max_injected_assets: 4
   avoid_self_donor: true
+  composite_asset_probability: 0.35
   recipe_probabilities:
     inject: 0.95
     no_injection: 0.05
@@ -72,6 +75,10 @@ synthesis:
   writer_workers: 4
   output_image_format: png
   output_mask_polarity: black_foreground
+  label_consistency:
+    policy_id: retry_inject_until_retained_eafd_v1
+    max_inject_attempts: 32
+    clip_unretained_injected_appearance: true
 
 observation:
   brightness: [0.88, 1.12]

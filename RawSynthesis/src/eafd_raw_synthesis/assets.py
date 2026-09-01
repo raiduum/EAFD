@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 from typing import Any
@@ -22,7 +23,9 @@ from .specimen_roi import load_sealed_production_specimen_roi
 from .utils import read_json, sha256_file, stable_digest, write_json_atomic
 
 
-ASSET_BANK_SCHEMA_VERSION = "eafd.factor_asset_bank.v4"
+ASSET_BANK_SCHEMA_VERSION = "eafd.factor_asset_bank.v5"
+_SEMANTIC_COMPANION_POLICY = "intersecting_component_iou_v1"
+_EIGHT_CONNECTED_STRUCTURE = np.ones((3, 3), dtype=np.uint8)
 _ASSET_BANK_FINGERPRINT_FIELDS: tuple[str, ...] = (
     "schema_version",
     "raw_dataset_fingerprint",
@@ -186,40 +189,146 @@ def _letterbox_asset(
     }
 
 
+def _primary_region_crop(
+    primary_factor: str,
+    masks: dict[str, np.ndarray],
+    crop_bbox: tuple[int, int, int, int],
+    region_bbox: tuple[int, int, int, int],
+    region_support: np.ndarray | None = None,
+) -> np.ndarray:
+    x0, y0, x1, y1 = crop_bbox
+    rx0, ry0, rx1, ry1 = region_bbox
+    primary_region = np.zeros_like(masks[primary_factor], dtype=bool)
+    if region_support is None:
+        selected = masks[primary_factor][ry0:ry1, rx0:rx1]
+    else:
+        selected = np.asarray(region_support, dtype=bool)
+        expected_shape = (ry1 - ry0, rx1 - rx0)
+        if selected.shape != expected_shape:
+            raise ValueError("region support and region bbox dimensions differ")
+        if np.any(selected & ~masks[primary_factor][ry0:ry1, rx0:rx1]):
+            raise ValueError("region support is not a subset of the primary mask")
+    primary_region[ry0:ry1, rx0:rx1] = selected
+    return np.ascontiguousarray(primary_region[y0:y1, x0:x1], dtype=bool)
+
+
+def _primary_only_semantic_planes(
+    primary_factor: str,
+    masks: dict[str, np.ndarray],
+    crop_bbox: tuple[int, int, int, int],
+    region_bbox: tuple[int, int, int, int],
+    region_support: np.ndarray | None = None,
+) -> tuple[np.ndarray, tuple[str, ...], dict[str, float]]:
+    """Return the mandatory base variant for one primary region.
+
+    D is structurally a subset of F throughout the four-factor contract.  Its
+    base variant therefore carries an identical F plane while remaining free
+    of any unrelated F component from the surrounding crop.
+    """
+    primary_crop = _primary_region_crop(
+        primary_factor,
+        masks,
+        crop_bbox,
+        region_bbox,
+        region_support,
+    )
+    planes = np.zeros(
+        (len(FACTORS), *primary_crop.shape),
+        dtype=bool,
+    )
+    planes[FACTORS.index(primary_factor)] = primary_crop
+    if primary_factor == "D":
+        planes[FACTORS.index("F")] = primary_crop
+    semantic_factors = tuple(
+        factor for index, factor in enumerate(FACTORS) if planes[index].any()
+    )
+    overlap_fractions = {factor: 1.0 for factor in semantic_factors}
+    return planes, semantic_factors, overlap_fractions
+
+
+def _qualifying_intersecting_components(
+    candidate: np.ndarray,
+    primary: np.ndarray,
+    *,
+    overlap_threshold: float,
+) -> tuple[np.ndarray, float]:
+    """Keep only 8-connected candidate components associated with primary.
+
+    Association is deliberately component-local: a component must intersect
+    the primary support and its intersection-over-union with that support must
+    meet the configured threshold.  Spatially unrelated components elsewhere
+    in the expanded crop can therefore never leak into a composite asset.
+    """
+    binary = np.asarray(candidate, dtype=bool)
+    labels, component_count = ndimage.label(
+        binary,
+        structure=_EIGHT_CONNECTED_STRUCTURE,
+    )
+    retained = np.zeros_like(binary)
+    maximum_iou = 0.0
+    for label_id in range(1, int(component_count) + 1):
+        component = labels == label_id
+        intersection = int(np.count_nonzero(component & primary))
+        if intersection == 0:
+            continue
+        union = int(np.count_nonzero(component | primary))
+        iou = intersection / float(max(union, 1))
+        maximum_iou = max(maximum_iou, iou)
+        if iou >= overlap_threshold:
+            retained |= component
+    return np.ascontiguousarray(retained), maximum_iou
+
+
 def _semantic_planes_for_region(
     primary_factor: str,
     masks: dict[str, np.ndarray],
     crop_bbox: tuple[int, int, int, int],
     region_bbox: tuple[int, int, int, int],
     *,
+    region_support: np.ndarray | None = None,
     overlap_threshold: float,
+    semantic_companion_policy: str = _SEMANTIC_COMPANION_POLICY,
 ) -> tuple[np.ndarray, tuple[str, ...], dict[str, float]]:
+    if semantic_companion_policy != _SEMANTIC_COMPANION_POLICY:
+        raise InputContractError(
+            "UNSUPPORTED_SEMANTIC_COMPANION_POLICY: "
+            f"{semantic_companion_policy}"
+        )
+    planes, _, overlap_fractions = _primary_only_semantic_planes(
+        primary_factor,
+        masks,
+        crop_bbox,
+        region_bbox,
+        region_support,
+    )
+    primary_crop = planes[FACTORS.index(primary_factor)]
     x0, y0, x1, y1 = crop_bbox
-    rx0, ry0, rx1, ry1 = region_bbox
-    primary_region = np.zeros_like(masks[primary_factor], dtype=bool)
-    primary_region[ry0:ry1, rx0:rx1] = masks[primary_factor][ry0:ry1, rx0:rx1]
-    primary_crop = primary_region[y0:y1, x0:x1]
-    primary_count = max(int(np.count_nonzero(primary_crop)), 1)
-    included: list[str] = [primary_factor]
-    overlap_fractions: dict[str, float] = {primary_factor: 1.0}
-    planes: list[np.ndarray] = []
-    for factor in FACTORS:
-        candidate = masks[factor][y0:y1, x0:x1]
+    for index, factor in enumerate(FACTORS):
         if factor == primary_factor:
-            plane = primary_crop
-        else:
-            intersection = int(np.count_nonzero(candidate & primary_crop))
-            denominator = max(
-                1,
-                min(primary_count, int(np.count_nonzero(candidate))),
-            )
-            fraction = intersection / float(denominator)
-            overlap_fractions[factor] = fraction
-            plane = candidate if fraction >= overlap_threshold else np.zeros_like(candidate)
-            if plane.any():
-                included.append(factor)
-        planes.append(np.ascontiguousarray(plane, dtype=bool))
-    return np.stack(planes, axis=0), tuple(included), overlap_fractions
+            continue
+        candidate = masks[factor][y0:y1, x0:x1]
+        plane, maximum_iou = _qualifying_intersecting_components(
+            candidate,
+            primary_crop,
+            overlap_threshold=overlap_threshold,
+        )
+        overlap_fractions[factor] = maximum_iou
+        if plane.any():
+            planes[index] |= plane
+
+    # Preserve the global D subset F invariant even when D entered as a
+    # qualified secondary companion rather than as the primary factor.
+    d_index = FACTORS.index("D")
+    f_index = FACTORS.index("F")
+    f_had_support = bool(planes[f_index].any())
+    if planes[d_index].any():
+        planes[f_index] |= planes[d_index]
+        if not f_had_support:
+            overlap_fractions["F"] = overlap_fractions.get("D", 0.0)
+    semantic_factors = tuple(
+        factor for index, factor in enumerate(FACTORS) if planes[index].any()
+    )
+    return planes, semantic_factors, overlap_fractions
 
 
 def _write_asset_npz(path: Path, arrays: dict[str, np.ndarray]) -> None:
@@ -264,6 +373,12 @@ def build_asset_bank(
     asset_config = config["assets"]
     harmonization_config = config["harmonization"]
     normalized_size = int(asset_config["normalized_size"])
+    semantic_companion_policy = str(asset_config["semantic_companion_policy"])
+    if semantic_companion_policy != _SEMANTIC_COMPANION_POLICY:
+        raise InputContractError(
+            "UNSUPPORTED_SEMANTIC_COMPANION_POLICY: "
+            f"{semantic_companion_policy}"
+        )
     overlap_threshold = float(asset_config["overlap_semantic_fraction"])
     config_fingerprint = stable_digest(
         {
@@ -337,14 +452,20 @@ def build_asset_bank(
             binary = masks[primary_factor]
             if not binary.any():
                 continue
+            maximum_assets = int(
+                asset_config["maximum_assets_per_factor_per_source"]
+            )
+            emitted_for_primary = 0
             regions = grouped_regions(
                 binary,
                 grouping_gap_pixels=int(
                     asset_config["grouping_gap_pixels"][primary_factor]
                 ),
                 minimum_pixels=int(asset_config["minimum_pixels"][primary_factor]),
-            )[: int(asset_config["maximum_assets_per_factor_per_source"])]
+            )[:maximum_assets]
             for region in regions:
+                if emitted_for_primary >= maximum_assets:
+                    break
                 margin = max(
                     int(asset_config["context_margin_min_pixels"]),
                     int(
@@ -360,16 +481,43 @@ def build_asset_bank(
                     height=height,
                     margin=margin,
                 )
-                semantic_masks, semantic_factors, overlap = _semantic_planes_for_region(
-                    primary_factor,
-                    masks,
-                    crop_bbox,
-                    region.bbox_xyxy,
-                    overlap_threshold=overlap_threshold,
+                primary_masks, primary_factors, primary_overlap = (
+                    _primary_only_semantic_planes(
+                        primary_factor,
+                        masks,
+                        crop_bbox,
+                        region.bbox_xyxy,
+                        region.support_mask,
+                    )
                 )
-                support = np.any(semantic_masks, axis=0)
-                if not support.any() or support.all():
-                    continue
+                composite_masks, composite_factors, composite_overlap = (
+                    _semantic_planes_for_region(
+                        primary_factor,
+                        masks,
+                        crop_bbox,
+                        region.bbox_xyxy,
+                        region_support=region.support_mask,
+                        overlap_threshold=overlap_threshold,
+                        semantic_companion_policy=semantic_companion_policy,
+                    )
+                )
+                variants = [
+                    (
+                        "primary_only",
+                        primary_masks,
+                        primary_factors,
+                        primary_overlap,
+                    )
+                ]
+                if not np.array_equal(composite_masks, primary_masks):
+                    variants.append(
+                        (
+                            "composite",
+                            composite_masks,
+                            composite_factors,
+                            composite_overlap,
+                        )
+                    )
                 x0, y0, x1, y1 = crop_bbox
                 donor_rgb = image[y0:y1, x0:x1]
                 donor_linear = srgb_to_linear(donor_rgb)
@@ -382,110 +530,130 @@ def build_asset_bank(
                 healthy_linear = _healthy_estimate(
                     donor_linear, context_exclusion
                 )
-                log_luminance_ratio, log_chroma_ratio = (
-                    extract_relative_log_appearance(
-                        donor_linear,
-                        healthy_linear,
-                        support,
-                        epsilon=float(harmonization_config["epsilon"]),
-                        shadow_chroma_floor=float(
-                            harmonization_config["shadow_chroma_floor"]
-                        ),
+
+                remaining_assets = maximum_assets - emitted_for_primary
+                for variant_kind, semantic_masks, semantic_factors, overlap in variants[
+                    :remaining_assets
+                ]:
+                    support = np.any(semantic_masks, axis=0)
+                    if not support.any() or support.all():
+                        continue
+                    log_luminance_ratio, log_chroma_ratio = (
+                        extract_relative_log_appearance(
+                            donor_linear,
+                            healthy_linear,
+                            support,
+                            epsilon=float(harmonization_config["epsilon"]),
+                            shadow_chroma_floor=float(
+                                harmonization_config["shadow_chroma_floor"]
+                            ),
+                        )
                     )
-                )
-                if primary_factor == "C":
-                    alpha = support.astype(np.float32)
-                else:
-                    inner_distance = ndimage.distance_transform_edt(support)
-                    feather = max(float(asset_config["feather_pixels"]), 1.0)
-                    alpha = np.where(
-                        support,
-                        np.clip(inner_distance / feather, 0.35, 1.0),
-                        0.0,
-                    ).astype(np.float32)
-                arrays = _letterbox_asset(
-                    donor_rgb,
-                    linear_to_srgb(healthy_linear),
-                    log_luminance_ratio,
-                    log_chroma_ratio,
-                    semantic_masks,
-                    alpha,
-                    normalized_size=normalized_size,
-                )
-                signature = stable_digest(
-                    {
-                        "source_dataset_fingerprint": manifest[
-                            "dataset_fingerprint"
-                        ],
-                        "sample": sample.sample_id,
-                        "source_image_sha256": sample.image_sha256,
-                        "primary": primary_factor,
-                        "bbox": list(crop_bbox),
-                        "semantics": list(semantic_factors),
-                        "semantic_scores": {
-                            factor: sample.masks[factor].score
-                            for factor in semantic_factors
-                        },
-                        "semantic_mask_sha256": {
-                            factor: sample.masks[factor].sha256
-                            for factor in semantic_factors
-                        },
-                        "config": config_fingerprint,
-                    }
-                )
-                if signature in dedupe:
-                    continue
-                dedupe.add(signature)
-                asset_id = f"asset_{signature}"
-                relative_path = Path("assets") / primary_factor / f"{asset_id}.npz"
-                asset_path = destination / relative_path
-                _write_asset_npz(asset_path, arrays)
-                semantic_pixel_counts = {
-                    factor: int(np.count_nonzero(semantic_masks[index]))
-                    for index, factor in enumerate(FACTORS)
-                    if semantic_masks[index].any()
-                }
-                records.append(
-                    AssetRecord(
-                        asset_id=asset_id,
-                        primary_factor=primary_factor,
-                        semantic_factors=semantic_factors,
-                        asset_kind=(
-                            "composite_patch"
-                            if len(semantic_factors) > 1
-                            else "factor_patch"
-                        ),
-                        source_sample_id=sample.sample_id,
-                        source_mask_path=sample.masks[primary_factor].path,
-                        source_level=str(sample.masks[primary_factor].level),
-                        source_score=float(sample.masks[primary_factor].score),
-                        sampling_weight=max(
-                            float(sample.masks[primary_factor].score), 0.25
-                        ),
-                        semantic_factor_scores={
-                            factor: float(sample.masks[factor].score)
-                            for factor in semantic_factors
-                        },
-                        path=relative_path.as_posix(),
-                        sha256=sha256_file(asset_path),
-                        source_bbox_xyxy=crop_bbox,
-                        source_pixel_count=region.pixel_count,
-                        source_width=width,
-                        source_height=height,
+                    if primary_factor == "C":
+                        alpha = support.astype(np.float32)
+                    else:
+                        inner_distance = ndimage.distance_transform_edt(support)
+                        feather = max(float(asset_config["feather_pixels"]), 1.0)
+                        alpha = np.where(
+                            support,
+                            np.clip(inner_distance / feather, 0.35, 1.0),
+                            0.0,
+                        ).astype(np.float32)
+                    arrays = _letterbox_asset(
+                        donor_rgb,
+                        linear_to_srgb(healthy_linear),
+                        log_luminance_ratio,
+                        log_chroma_ratio,
+                        semantic_masks,
+                        alpha,
                         normalized_size=normalized_size,
-                        source_specimen_area_fraction=(
-                            region.pixel_count / float(sample.specimen_pixel_count)
-                        ),
-                        semantic_pixel_counts=semantic_pixel_counts,
-                        overlap_fractions={
-                            key: float(value) for key, value in overlap.items()
-                        },
-                        source_dataset_fingerprint=manifest[
-                            "dataset_fingerprint"
-                        ],
-                        source_image_sha256=sample.image_sha256,
                     )
-                )
+                    signature = stable_digest(
+                        {
+                            "source_dataset_fingerprint": manifest[
+                                "dataset_fingerprint"
+                            ],
+                            "sample": sample.sample_id,
+                            "source_image_sha256": sample.image_sha256,
+                            "primary": primary_factor,
+                            "variant": variant_kind,
+                            "bbox": list(crop_bbox),
+                            "semantics": list(semantic_factors),
+                            "selected_semantic_geometry_sha256": hashlib.sha256(
+                                np.ascontiguousarray(
+                                    semantic_masks,
+                                    dtype=np.uint8,
+                                ).tobytes()
+                            ).hexdigest(),
+                            "semantic_scores": {
+                                factor: sample.masks[factor].score
+                                for factor in semantic_factors
+                            },
+                            "semantic_mask_sha256": {
+                                factor: sample.masks[factor].sha256
+                                for factor in semantic_factors
+                            },
+                            "config": config_fingerprint,
+                        }
+                    )
+                    if signature in dedupe:
+                        continue
+                    dedupe.add(signature)
+                    asset_id = f"asset_{signature}"
+                    relative_path = (
+                        Path("assets") / primary_factor / f"{asset_id}.npz"
+                    )
+                    asset_path = destination / relative_path
+                    _write_asset_npz(asset_path, arrays)
+                    semantic_pixel_counts = {
+                        factor: int(np.count_nonzero(semantic_masks[index]))
+                        for index, factor in enumerate(FACTORS)
+                        if semantic_masks[index].any()
+                    }
+                    records.append(
+                        AssetRecord(
+                            asset_id=asset_id,
+                            primary_factor=primary_factor,
+                            semantic_factors=semantic_factors,
+                            asset_kind=(
+                                "factor_patch"
+                                if variant_kind == "primary_only"
+                                else "composite_patch"
+                            ),
+                            source_sample_id=sample.sample_id,
+                            source_mask_path=sample.masks[primary_factor].path,
+                            source_level=str(sample.masks[primary_factor].level),
+                            source_score=float(sample.masks[primary_factor].score),
+                            sampling_weight=max(
+                                float(sample.masks[primary_factor].score), 0.25
+                            ),
+                            semantic_factor_scores={
+                                factor: float(sample.masks[factor].score)
+                                for factor in semantic_factors
+                            },
+                            path=relative_path.as_posix(),
+                            sha256=sha256_file(asset_path),
+                            source_bbox_xyxy=crop_bbox,
+                            source_pixel_count=region.pixel_count,
+                            source_width=width,
+                            source_height=height,
+                            normalized_size=normalized_size,
+                            source_specimen_area_fraction=(
+                                region.pixel_count
+                                / float(sample.specimen_pixel_count)
+                            ),
+                            semantic_pixel_counts=semantic_pixel_counts,
+                            overlap_fractions={
+                                key: float(value)
+                                for key, value in overlap.items()
+                            },
+                            source_dataset_fingerprint=manifest[
+                                "dataset_fingerprint"
+                            ],
+                            source_image_sha256=sample.image_sha256,
+                        )
+                    )
+                    emitted_for_primary += 1
 
     records.sort(key=lambda record: record.asset_id)
     asset_manifest = {

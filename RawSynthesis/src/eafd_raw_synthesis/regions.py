@@ -11,6 +11,7 @@ class MaskRegion:
     bbox_xyxy: tuple[int, int, int, int]
     pixel_count: int
     span_pixels: float
+    support_mask: np.ndarray
 
 
 def grouped_regions(
@@ -45,12 +46,17 @@ def grouped_regions(
             continue
         x0, x1 = int(xs.min()), int(xs.max()) + 1
         y0, y1 = int(ys.min()), int(ys.max()) + 1
+        region_support = np.ascontiguousarray(
+            assigned[y0:y1, x0:x1],
+            dtype=bool,
+        )
+        region_support.setflags(write=False)
         regions.append(
             MaskRegion(
                 bbox_xyxy=(x0, y0, x1, y1),
                 pixel_count=pixel_count,
                 span_pixels=float(np.hypot(x1 - x0, y1 - y0)),
+                support_mask=region_support,
             )
         )
     return sorted(regions, key=lambda item: (-item.pixel_count, item.bbox_xyxy))
-

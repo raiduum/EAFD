@@ -209,7 +209,7 @@ class HarmonizationConfigurationTests(unittest.TestCase):
             ),
         }
         asset = {
-            "schema_version": "eafd.factor_asset_bank.v4",
+            "schema_version": "eafd.factor_asset_bank.v5",
             "raw_dataset_fingerprint": raw_fingerprint,
             "source_annotation_manifest_sha256": annotation_sha256,
             "asset_config_fingerprint": stable_digest(
@@ -707,6 +707,87 @@ class LocalLuminanceAuxiliaryTests(unittest.TestCase):
         self.assertTrue(torch.equal(actual, expected))
         self.assertFalse(metadata[0]["effect_applied"])
         self.assertEqual(metadata[0]["resolution_reason"], "policy_disabled")
+
+    def test_finalize_clips_unretained_injected_appearance_before_augmentation(
+        self,
+    ) -> None:
+        composite = self._composite(
+            background_lstar=60.0,
+            current_lstar=58.0,
+            selector=0.0,
+        )
+        observation = dict(composite.recipes[0].observation)
+        observation["contrast"] = 1.2
+        observation["apply_blur"] = True
+        composite = replace(
+            composite,
+            recipes=(
+                replace(composite.recipes[0], observation=observation),
+            ),
+        )
+        retained = np.zeros((2, 2), dtype=bool)
+        retained[0, 0] = True
+        scoring = self._scoring(retained)
+
+        sanitized = composite.background_linear.clone()
+        sanitized[:, :, 0, 0] = composite.rgb_linear[:, :, 0, 0]
+        expected_composite = replace(composite, rgb_linear=sanitized)
+        expected_augmented, _ = self.compositor._apply_local_luminance_auxiliary(
+            expected_composite,
+            (scoring,),
+        )
+        observed_candidate = self.compositor._apply_observation(
+            expected_augmented,
+            expected_composite.recipes,
+        )
+        observed_background = self.compositor._apply_observation(
+            composite.background_linear,
+            expected_composite.recipes,
+        )
+        retained_tensor = torch.from_numpy(retained)[None, None]
+        expected = torch.where(
+            retained_tensor,
+            observed_candidate,
+            observed_background,
+        )
+
+        actual, metadata = self.compositor.finalize(composite, (scoring,))
+
+        self.assertTrue(torch.equal(actual, expected))
+        self.assertEqual(
+            metadata[0]["unretained_injected_pixel_count_clipped"],
+            3,
+        )
+        clip = metadata[0]["retained_eafd_appearance_clip"]
+        self.assertEqual(
+            clip["policy_id"],
+            "clip_injected_appearance_outside_retained_eafd_v1",
+        )
+        self.assertEqual(clip["preclip_injected_appearance_pixel_count"], 4)
+        self.assertEqual(clip["clipped_pixel_count"], 3)
+        self.assertEqual(
+            clip["postclip_outside_retained_eafd_pixel_count"],
+            0,
+        )
+        self.assertGreater(
+            clip[
+                "post_observation_preseal_outside_retained_eafd_pixel_count"
+            ],
+            0,
+        )
+        self.assertEqual(
+            clip[
+                "post_observation_postseal_outside_retained_eafd_pixel_count"
+            ],
+            0,
+        )
+        outside = torch.from_numpy(~retained)
+        self.assertTrue(
+            torch.equal(
+                actual[0, :, outside],
+                observed_background[0, :, outside],
+            )
+        )
 
     def test_observation_noise_is_stable_across_output_namespaces(self) -> None:
         observation = dict(self._recipe(0.0).observation)

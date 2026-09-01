@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter
+import copy
 from dataclasses import replace
 import math
 from pathlib import Path
@@ -143,8 +144,11 @@ def _validate_donor_asset_manifest(
     expected_bank_fingerprint = asset_bank_fingerprint(asset_manifest)
     if asset_manifest.get("asset_bank_fingerprint") != expected_bank_fingerprint:
         raise InputContractError("DONOR_BANK_FINGERPRINT_MISMATCH")
+    asset_items = asset_manifest.get("assets")
+    if not isinstance(asset_items, list):
+        raise InputContractError("DONOR_BANK_ASSETS_INVALID")
     asset_ids: set[str] = set()
-    for item in asset_manifest.get("assets", []):
+    for item in asset_items:
         record = AssetRecord.from_dict(item)
         if record.asset_id in asset_ids:
             raise InputContractError(f"DUPLICATE_ASSET_ID: {record.asset_id}")
@@ -163,6 +167,68 @@ def _validate_donor_asset_manifest(
         if record.source_bank_id is not None or record.source_asset_id is not None:
             raise InputContractError(
                 f"RUNTIME_ASSET_PROVENANCE_PERSISTED: {record.asset_id}"
+            )
+        canonical_semantics = tuple(
+            factor for factor in FACTORS if factor in record.semantic_factors
+        )
+        if record.semantic_factors != canonical_semantics:
+            raise InputContractError(
+                f"ASSET_SEMANTIC_FACTOR_ORDER_INVALID: {record.asset_id}"
+            )
+        if record.primary_factor not in record.semantic_factors:
+            raise InputContractError(
+                f"ASSET_PRIMARY_FACTOR_MISSING: {record.asset_id}"
+            )
+        if set(record.semantic_factor_scores) != set(record.semantic_factors):
+            raise InputContractError(
+                f"ASSET_SEMANTIC_SCORE_KEYS_INVALID: {record.asset_id}"
+            )
+        if set(record.semantic_pixel_counts) != set(record.semantic_factors):
+            raise InputContractError(
+                f"ASSET_SEMANTIC_PIXEL_KEYS_INVALID: {record.asset_id}"
+            )
+        if "D" in record.semantic_factors and "F" not in record.semantic_factors:
+            raise InputContractError(
+                f"ASSET_D_WITHOUT_STRUCTURAL_F: {record.asset_id}"
+            )
+        primary_only_semantics = (
+            ("F", "D")
+            if record.primary_factor == "D"
+            else (record.primary_factor,)
+        )
+        if record.asset_kind not in {"factor_patch", "composite_patch"}:
+            raise InputContractError(
+                f"ASSET_KIND_INVALID: {record.asset_id}"
+            )
+        if record.asset_kind == "factor_patch" and (
+            record.semantic_factors != primary_only_semantics
+        ):
+            raise InputContractError(
+                f"ASSET_KIND_SEMANTIC_MISMATCH: {record.asset_id}"
+            )
+        if record.asset_kind == "factor_patch" and record.primary_factor == "D":
+            if (
+                record.semantic_pixel_counts["F"]
+                != record.semantic_pixel_counts["D"]
+            ):
+                raise InputContractError(
+                    f"ASSET_KIND_SEMANTIC_MISMATCH: {record.asset_id}"
+                )
+        if record.asset_kind == "composite_patch" and (
+            record.semantic_factors == (record.primary_factor,)
+        ):
+            raise InputContractError(
+                f"ASSET_KIND_SEMANTIC_MISMATCH: {record.asset_id}"
+            )
+        if (
+            record.asset_kind == "composite_patch"
+            and record.primary_factor == "D"
+            and record.semantic_factors == primary_only_semantics
+            and record.semantic_pixel_counts["F"]
+            <= record.semantic_pixel_counts["D"]
+        ):
+            raise InputContractError(
+                f"ASSET_KIND_SEMANTIC_MISMATCH: {record.asset_id}"
             )
 
 
@@ -221,7 +287,7 @@ def _recipe_config_fingerprint(config: dict[str, Any]) -> str:
     }
     return stable_digest(
         {
-            "contract": "eafd.recipe_config.v2",
+            "contract": "eafd.recipe_config.v3",
             "config_version": config["version"],
             "seed": config["seed"],
             "harmonization": config["harmonization"],
@@ -254,6 +320,14 @@ def _composition_recipe_config_fingerprint(config: dict[str, Any]) -> str:
         for key, value in config["synthesis"].items()
         if key not in execution_only
     }
+    # Retry/exhaustion and post-score appearance clipping must not perturb the
+    # deterministic candidate stream for a synthetic index.  In particular,
+    # increasing the retry cap preserves candidates for all existing attempts.
+    synthesis = copy.deepcopy(synthesis)
+    synthesis.pop("label_consistency", None)
+    # This is a capacity limit only under round-robin scheduling; it does not
+    # alter the background or candidate recipe for any overlapping index.
+    synthesis.pop("samples_per_background", None)
     harmonization = {
         key: value
         for key, value in config["harmonization"].items()
@@ -261,7 +335,7 @@ def _composition_recipe_config_fingerprint(config: dict[str, Any]) -> str:
     }
     return stable_digest(
         {
-            "contract": "eafd.composition_recipe_config.v1",
+            "contract": "eafd.composition_recipe_config.v2",
             "config_version": config["version"],
             "seed": config["seed"],
             "harmonization": harmonization,
@@ -285,6 +359,8 @@ def _load_donor_banks(
             raise InputContractError(f"DONOR_BANK_MANIFEST_MISSING: {root}")
         manifest = read_json(manifest_path)
         _validate_donor_asset_manifest(manifest, config)
+        if not manifest["assets"]:
+            raise InputContractError(f"DONOR_BANK_ASSETS_EMPTY: {root}")
         fingerprint = str(manifest["asset_bank_fingerprint"])
         if fingerprint in seen_bank_fingerprints:
             raise InputContractError(
@@ -413,6 +489,135 @@ def _compose_batch(
     return outputs
 
 
+def _result_at(outputs: dict[str, Any], position: int) -> dict[str, Any]:
+    """Detach one ordered result from a composed batch."""
+
+    return {key: value[position] for key, value in outputs.items()}
+
+
+def _retained_injected_pixel_count(result: dict[str, Any]) -> int:
+    injected = np.asarray(result["injected_factor_visible"], dtype=bool)
+    retained = np.asarray(
+        result["scoring"]["retained_factor_masks"], dtype=bool
+    )
+    return int(np.count_nonzero(np.any(injected & retained, axis=0)))
+
+
+def _inject_result_is_accepted(
+    recipe: SampleRecipe, result: dict[str, Any]
+) -> bool:
+    """Require the injected appearance itself to survive four-factor scoring."""
+
+    scoring = result["scoring"]
+    injected = np.asarray(result["injected_factor_visible"], dtype=bool)
+    retained = np.asarray(scoring["retained_factor_masks"], dtype=bool)
+    return bool(
+        recipe.placements
+        and injected.any()
+        and scoring["eafd_level"] is not None
+        and np.asarray(scoring["eafd_mask"], dtype=bool).any()
+        and (injected & retained).any()
+    )
+
+
+def _resolve_label_consistent_batch(
+    indices: list[int],
+    *,
+    sampler: RecipeSampler,
+    backgrounds: BackgroundStore,
+    compositor: BatchCompositor,
+    max_inject_attempts: int,
+) -> tuple[list[SampleRecipe], list[dict[str, Any]]]:
+    """Resolve only failed inject positions while preserving output order.
+
+    The synthesis mode is sampled once at attempt zero.  Deliberate
+    ``no_injection`` negatives are accepted immediately; an ``inject`` recipe
+    is fail-closed unless at least one injected pixel remains in a retained
+    factor and therefore in the exact EAFD union.
+    """
+
+    recipes_by_position: list[SampleRecipe | None] = [
+        sampler.sample(index) for index in indices
+    ]
+    results_by_position: list[dict[str, Any] | None] = [None] * len(indices)
+    pending = list(range(len(indices)))
+
+    while pending:
+        pending_recipes = [
+            recipes_by_position[position] for position in pending
+        ]
+        if any(recipe is None for recipe in pending_recipes):  # pragma: no cover
+            raise RuntimeError("pending recipe state is incomplete")
+        concrete_recipes = [
+            recipe for recipe in pending_recipes if recipe is not None
+        ]
+        outputs = _compose_batch(
+            concrete_recipes,
+            backgrounds=backgrounds,
+            compositor=compositor,
+        )
+        retry_positions: list[int] = []
+        for batch_position, original_position in enumerate(pending):
+            recipe = concrete_recipes[batch_position]
+            result = _result_at(outputs, batch_position)
+            accepted = recipe.synthesis_mode == "no_injection" or (
+                recipe.synthesis_mode == "inject"
+                and _inject_result_is_accepted(recipe, result)
+            )
+            if accepted:
+                results_by_position[original_position] = result
+                continue
+
+            next_attempt = int(recipe.attempt) + 1
+            if next_attempt >= max_inject_attempts:
+                scoring = result["scoring"]
+                diagnostic = {
+                    "synthetic_id": recipe.synthetic_id,
+                    "synthetic_index": recipe.synthetic_index,
+                    "background_sample_id": recipe.background_sample_id,
+                    "attempts_evaluated": max_inject_attempts,
+                    "last_recipe_seed": recipe.recipe_seed,
+                    "last_injected_pixel_count": int(
+                        np.count_nonzero(
+                            np.any(
+                                np.asarray(
+                                    result["injected_factor_visible"],
+                                    dtype=bool,
+                                ),
+                                axis=0,
+                            )
+                        )
+                    ),
+                    "last_retained_injected_pixel_count": (
+                        _retained_injected_pixel_count(result)
+                    ),
+                    "last_factor_scores": scoring["factor_scores"],
+                    "last_factor_levels": scoring["factor_levels"],
+                    "last_eafd_score": scoring["eafd_score"],
+                    "last_eafd_level": scoring["eafd_level"],
+                }
+                raise InputContractError(
+                    "INJECT_RETRY_EXHAUSTED: "
+                    + str(diagnostic)
+                )
+            recipes_by_position[original_position] = sampler.sample(
+                indices[original_position],
+                attempt=next_attempt,
+                synthesis_mode_override="inject",
+            )
+            retry_positions.append(original_position)
+        pending = retry_positions
+
+    if any(recipe is None for recipe in recipes_by_position):  # pragma: no cover
+        raise RuntimeError("accepted recipe state is incomplete")
+    if any(result is None for result in results_by_position):  # pragma: no cover
+        raise RuntimeError("accepted result state is incomplete")
+    return (
+        [recipe for recipe in recipes_by_position if recipe is not None],
+        [result for result in results_by_position if result is not None],
+    )
+
+
 def _load_background_contract(
     value: str | Path | dict[str, Any],
     *,
@@ -490,6 +695,8 @@ def generate_dataset(
     assets, asset_roots_by_id, donor_banks, donor_bank_set_fingerprint = (
         _load_donor_banks(asset_bank_root, config=config)
     )
+    if not assets:
+        raise InputContractError("DONOR_BANK_ASSETS_EMPTY")
     background_dataset_fingerprint = str(background["dataset_fingerprint"])
     recipe_config_fingerprint = _recipe_config_fingerprint(config)
     composition_recipe_config_fingerprint = (
@@ -497,7 +704,7 @@ def generate_dataset(
     )
     synthesis_namespace_fingerprint = stable_digest(
         {
-            "contract": "eafd.synthesis_namespace.v3",
+            "contract": "eafd.synthesis_namespace.v4",
             "background_dataset_fingerprint": background_dataset_fingerprint,
             "donor_bank_set_fingerprint": donor_bank_set_fingerprint,
             "recipe_config_fingerprint": recipe_config_fingerprint,
@@ -505,7 +712,7 @@ def generate_dataset(
     )
     sampling_namespace_fingerprint = stable_digest(
         {
-            "contract": "eafd.composition_sampling_namespace.v1",
+            "contract": "eafd.composition_sampling_namespace.v2",
             "background_dataset_fingerprint": background_dataset_fingerprint,
             "donor_bank_set_fingerprint": donor_bank_set_fingerprint,
             "composition_recipe_config_fingerprint": (
@@ -553,9 +760,32 @@ def generate_dataset(
         asset_roots_by_id=asset_roots_by_id,
     )
     compositor = BatchCompositor(tensor_assets, config=config)
+    background_schedule_policy_id = str(config["synthesis"]["background_schedule"])
+    background_schedule_policy = {
+        "policy_id": background_schedule_policy_id,
+        "ordering": "sample_id_ascending",
+        "index_rule": "synthetic_index_mod_background_count",
+    }
+    background_schedule_policy_fingerprint = stable_digest(
+        background_schedule_policy
+    )
+    label_consistency_policy = dict(
+        config["synthesis"]["label_consistency"]
+    )
+    maximum_inject_attempts = int(
+        label_consistency_policy["max_inject_attempts"]
+    )
     writer: AsyncRunWriter | None = None
     level_counts: Counter[str] = Counter()
     donor_usage_by_bank_factor: Counter[tuple[str, str]] = Counter()
+    background_usage_by_sample_id: Counter[str] = Counter()
+    accepted_attempt_histogram: Counter[int] = Counter()
+    retried_sample_count = 0
+    rejected_attempt_count = 0
+    retained_injected_pixel_count = 0
+    clipped_unretained_injected_pixel_count = 0
+    post_observation_preseal_outside_pixel_count = 0
+    post_observation_postseal_outside_pixel_count = 0
     luminance_mode_counts: Counter[str] = Counter()
     luminance_support_pixels = 0
     luminance_added_delta_sum = 0.0
@@ -569,9 +799,12 @@ def generate_dataset(
     for batch_start in range(start_index, stop, batch_size):
         indices = list(range(batch_start, min(stop, batch_start + batch_size)))
         try:
-            recipes = [sampler.sample(index) for index in indices]
-            outputs = _compose_batch(
-                recipes, backgrounds=backgrounds, compositor=compositor
+            recipes, resolved_results = _resolve_label_consistent_batch(
+                indices,
+                sampler=sampler,
+                backgrounds=backgrounds,
+                compositor=compositor,
+                max_inject_attempts=maximum_inject_attempts,
             )
         except BaseException:
             if writer is not None:
@@ -579,7 +812,7 @@ def generate_dataset(
             raise
         for position, synthetic_index in enumerate(indices):
             recipe = recipes[position]
-            result = {key: value[position] for key, value in outputs.items()}
+            result = resolved_results[position]
             scoring = result["scoring"]
             gated_visible_contributor_scores = result[
                 "visible_source_factor_scores"
@@ -597,6 +830,30 @@ def generate_dataset(
             luminance_active_pixels += int(
                 luminance_metadata["active_pixel_count"]
             )
+            clip_metadata = luminance_metadata.get(
+                "retained_eafd_appearance_clip", {}
+            )
+            clipped_count = int(clip_metadata.get("clipped_pixel_count", 0))
+            clipped_unretained_injected_pixel_count += clipped_count
+            preseal_count = int(
+                clip_metadata.get(
+                    "post_observation_preseal_outside_retained_eafd_pixel_count",
+                    0,
+                )
+            )
+            postseal_count = int(
+                clip_metadata.get(
+                    "post_observation_postseal_outside_retained_eafd_pixel_count",
+                    0,
+                )
+            )
+            post_observation_preseal_outside_pixel_count += preseal_count
+            post_observation_postseal_outside_pixel_count += postseal_count
+            if postseal_count:
+                raise InputContractError(
+                    "POST_OBSERVATION_EAFD_SEAL_FAILED: "
+                    f"{recipe.synthetic_id}/{postseal_count}"
+                )
             support_pixels = int(luminance_metadata["support_pixel_count"])
             luminance_support_pixels += support_pixels
             luminance_added_delta_sum += (
@@ -612,6 +869,12 @@ def generate_dataset(
             )
             eafd_level = scoring["eafd_level"]
             level_counts[eafd_level or "omitted_below_0.25"] += 1
+            background_usage_by_sample_id[recipe.background_sample_id] += 1
+            accepted_attempt_histogram[int(recipe.attempt)] += 1
+            rejected_attempt_count += int(recipe.attempt)
+            retried_sample_count += int(recipe.attempt > 0)
+            retained_injected_pixels = _retained_injected_pixel_count(result)
+            retained_injected_pixel_count += retained_injected_pixels
             factor_counts = {
                 factor: int(
                     np.count_nonzero(scoring["retained_factor_masks"][index])
@@ -628,7 +891,7 @@ def generate_dataset(
                         (placement.donor_bank_id, factor)
                     ] += 1
             record = {
-                "schema_version": "eafd.synthetic_record.v4",
+                "schema_version": "eafd.synthetic_record.v5",
                 "synthetic_id": recipe.synthetic_id,
                 "synthetic_index": synthetic_index,
                 "background_sample_id": recipe.background_sample_id,
@@ -645,6 +908,36 @@ def generate_dataset(
                     else "annotated_damage_present"
                 ),
                 "synthesis_mode": recipe.synthesis_mode,
+                "background_schedule_policy_id": (
+                    background_schedule_policy_id
+                ),
+                "background_schedule_policy_fingerprint": (
+                    background_schedule_policy_fingerprint
+                ),
+                "background_schedule_round": int(
+                    recipe.background_schedule_round
+                ),
+                "background_schedule_position": int(
+                    recipe.background_schedule_position
+                ),
+                "label_consistency": {
+                    "policy_id": label_consistency_policy["policy_id"],
+                    "accepted_attempt": int(recipe.attempt),
+                    "attempts_evaluated": int(recipe.attempt) + 1,
+                    "rejected_attempt_count": int(recipe.attempt),
+                    "retained_injected_pixel_count": (
+                        retained_injected_pixels
+                    ),
+                    "unretained_injected_pixel_count_clipped": (
+                        clipped_count
+                    ),
+                    "post_observation_preseal_outside_retained_eafd_pixel_count": (
+                        preseal_count
+                    ),
+                    "post_observation_postseal_outside_retained_eafd_pixel_count": (
+                        postseal_count
+                    ),
+                },
                 "factor_scores": scoring["factor_scores"],
                 "factor_levels": scoring["factor_levels"],
                 "retained_factors": [
@@ -712,7 +1005,7 @@ def generate_dataset(
                 raise
 
     summary = {
-        "schema_version": "eafd.synthesis_run_summary.v4",
+        "schema_version": "eafd.synthesis_run_summary.v5",
         "background_manifest_schema_version": background["schema_version"],
         "background_manifest_sha256": background_manifest_sha256,
         "background_dataset_fingerprint": background_dataset_fingerprint,
@@ -729,6 +1022,28 @@ def generate_dataset(
         "recipe_config_fingerprint": recipe_config_fingerprint,
         "composition_recipe_config_fingerprint": (
             composition_recipe_config_fingerprint
+        ),
+        "background_schedule_policy": background_schedule_policy,
+        "background_schedule_policy_fingerprint": (
+            background_schedule_policy_fingerprint
+        ),
+        "background_count": len(sampler.samples),
+        "total_sample_capacity": sampler.total_samples,
+        "background_usage_by_sample_id": {
+            sample.sample_id: background_usage_by_sample_id[sample.sample_id]
+            for sample in sampler.samples
+        },
+        "distinct_background_count": sum(
+            background_usage_by_sample_id[sample.sample_id] > 0
+            for sample in sampler.samples
+        ),
+        "background_usage_min": min(
+            background_usage_by_sample_id[sample.sample_id]
+            for sample in sampler.samples
+        ),
+        "background_usage_max": max(
+            background_usage_by_sample_id[sample.sample_id]
+            for sample in sampler.samples
         ),
         "donor_usage_by_bank_factor": {
             bank["bank_fingerprint"]: {
@@ -747,6 +1062,32 @@ def generate_dataset(
         "run_config": config,
         "eafd_level_counts": dict(sorted(level_counts.items())),
         "scoring_policy": dict(config["scoring"]),
+        "label_consistency": {
+            "policy": label_consistency_policy,
+            "accepted_attempt_histogram": {
+                str(attempt): count
+                for attempt, count in sorted(
+                    accepted_attempt_histogram.items()
+                )
+            },
+            "retried_sample_count": retried_sample_count,
+            "rejected_attempt_count": rejected_attempt_count,
+            "maximum_accepted_attempt": max(
+                accepted_attempt_histogram, default=0
+            ),
+            "retained_injected_pixel_count": (
+                retained_injected_pixel_count
+            ),
+            "unretained_injected_pixel_count_clipped": (
+                clipped_unretained_injected_pixel_count
+            ),
+            "post_observation_preseal_outside_retained_eafd_pixel_count": (
+                post_observation_preseal_outside_pixel_count
+            ),
+            "post_observation_postseal_outside_retained_eafd_pixel_count": (
+                post_observation_postseal_outside_pixel_count
+            ),
+        },
         "local_luminance_auxiliary": {
             "policy": dict(
                 config["harmonization"]["local_luminance_auxiliary"]
