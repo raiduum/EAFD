@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 from collections import OrderedDict, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -74,6 +74,9 @@ def _linear_to_srgb_torch(value: Any) -> Any:
 
 _CIE_EPSILON = 216.0 / 24389.0
 _CIE_KAPPA = 24389.0 / 27.0
+RETAINED_EAFD_APPEARANCE_CLIP_POLICY_ID = (
+    "clip_injected_appearance_outside_retained_eafd_v1"
+)
 
 
 def _linear_luminance_to_lstar_torch(value: Any) -> Any:
@@ -693,18 +696,142 @@ class BatchCompositor:
             )
         return output, tuple(metadata)
 
+    def _clip_unretained_injected_appearance(
+        self,
+        composite: CompositeBatch,
+        scoring_results: tuple[dict[str, Any], ...],
+    ) -> tuple[Any, tuple[dict[str, Any], ...]]:
+        """Restore the untouched background outside the final retained EAFD.
+
+        ``rgb_linear`` differs from ``background_linear`` only through donor
+        injection at this stage. Restoring those differences before appearance
+        augmentation prevents a subthreshold semantic plane (or a resampling
+        halo around it) from surviving without final EAFD supervision.
+        """
+
+        torch = self.torch
+        if len(scoring_results) != len(composite.recipes):
+            raise ValueError("scoring and composite batch sizes differ")
+        output = composite.rgb_linear.clone()
+        metadata: list[dict[str, Any]] = []
+        expected_shape = tuple(int(value) for value in output.shape[-2:])
+        for index, scoring in enumerate(scoring_results):
+            retained_eafd_values = np.asarray(scoring["eafd_mask"], dtype=bool)
+            if retained_eafd_values.shape != expected_shape:
+                raise ValueError("retained EAFD and composite dimensions differ")
+            retained_eafd = torch.from_numpy(retained_eafd_values).to(
+                device=self.device,
+                dtype=torch.bool,
+            )
+            background = composite.background_linear[index]
+            preclip_changed = torch.any(output[index] != background, dim=0)
+            clipped = preclip_changed & ~retained_eafd
+            output[index] = torch.where(
+                retained_eafd[None],
+                output[index],
+                background,
+            )
+            postclip_outside = torch.any(
+                output[index] != background,
+                dim=0,
+            ) & ~retained_eafd
+            metadata.append(
+                {
+                    "policy_id": RETAINED_EAFD_APPEARANCE_CLIP_POLICY_ID,
+                    "preclip_injected_appearance_pixel_count": int(
+                        preclip_changed.count_nonzero().item()
+                    ),
+                    "clipped_pixel_count": int(clipped.count_nonzero().item()),
+                    "postclip_outside_retained_eafd_pixel_count": int(
+                        postclip_outside.count_nonzero().item()
+                    ),
+                }
+            )
+        return output, tuple(metadata)
+
     def finalize(
         self,
         composite: CompositeBatch,
         scoring_results: tuple[dict[str, Any], ...],
     ) -> tuple[Any, tuple[dict[str, Any], ...]]:
-        """Resolve appearance augmentation, then apply camera observations."""
+        """Clip unretained injection and seal the label after observation.
+
+        Observation effects such as contrast (global mean) and blur can carry
+        an otherwise clipped injection across the retained EAFD boundary.  We
+        therefore observe the augmented composite and its untouched background
+        with the same deterministic recipe, then keep the composite result only
+        inside the retained EAFD union.  Outside the label, output pixels are
+        exactly the observed-background baseline.
+        """
 
         with self.torch.inference_mode():
-            augmented, metadata = self._apply_local_luminance_auxiliary(
-                composite, scoring_results
+            clipped, clip_metadata = self._clip_unretained_injected_appearance(
+                composite,
+                scoring_results,
             )
-            observed = self._apply_observation(augmented, composite.recipes)
+            clipped_composite = replace(composite, rgb_linear=clipped)
+            augmented, luminance_metadata = self._apply_local_luminance_auxiliary(
+                clipped_composite,
+                scoring_results,
+            )
+            observed_candidate = self._apply_observation(
+                augmented,
+                composite.recipes,
+            )
+            observed_background = self._apply_observation(
+                composite.background_linear,
+                composite.recipes,
+            )
+            observed = observed_candidate.clone()
+            observation_clip_metadata: list[dict[str, int]] = []
+            for index, scoring in enumerate(scoring_results):
+                retained_values = np.asarray(scoring["eafd_mask"], dtype=bool)
+                retained = self.torch.from_numpy(retained_values).to(
+                    device=self.device,
+                    dtype=self.torch.bool,
+                )
+                difference = self.torch.any(
+                    observed_candidate[index] != observed_background[index],
+                    dim=0,
+                )
+                outside_before = difference & ~retained
+                observed[index] = self.torch.where(
+                    retained[None],
+                    observed_candidate[index],
+                    observed_background[index],
+                )
+                outside_after = self.torch.any(
+                    observed[index] != observed_background[index],
+                    dim=0,
+                ) & ~retained
+                observation_clip_metadata.append(
+                    {
+                        "post_observation_preseal_outside_retained_eafd_pixel_count": int(
+                            outside_before.count_nonzero().item()
+                        ),
+                        "post_observation_postseal_outside_retained_eafd_pixel_count": int(
+                            outside_after.count_nonzero().item()
+                        ),
+                    }
+                )
+            metadata = tuple(
+                {
+                    **luminance,
+                    "unretained_injected_pixel_count_clipped": clip[
+                        "clipped_pixel_count"
+                    ],
+                    "retained_eafd_appearance_clip": {
+                        **clip,
+                        **observation_clip,
+                    },
+                }
+                for luminance, clip, observation_clip in zip(
+                    luminance_metadata,
+                    clip_metadata,
+                    observation_clip_metadata,
+                    strict=True,
+                )
+            )
         return observed, metadata
 
     def compose(

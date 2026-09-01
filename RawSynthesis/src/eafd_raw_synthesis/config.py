@@ -46,7 +46,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "D": 24,
         },
         "maximum_assets_per_factor_per_source": 32,
-        "overlap_semantic_fraction": 0.10,
+        "semantic_companion_policy": "intersecting_component_iou_v1",
+        "overlap_semantic_fraction": 0.35,
     },
     "harmonization": {
         "mode": "relative_log_luminance_chroma_v1",
@@ -78,9 +79,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "batch_size": 8,
         "output_height": 1024,
         "output_width": 1024,
-        "samples_per_background": 100,
+        "background_schedule": "round_robin_v1",
+        "samples_per_background": 10,
         "max_injected_assets": 4,
         "avoid_self_donor": True,
+        "composite_asset_probability": 0.35,
         "recipe_probabilities": {"inject": 0.95, "no_injection": 0.05},
         "injected_asset_count": [1, 4],
         "placement_scale_fraction": [0.16, 0.46],
@@ -93,6 +96,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "writer_workers": 4,
         "output_image_format": "png",
         "output_mask_polarity": "black_foreground",
+        "label_consistency": {
+            "policy_id": "retry_inject_until_retained_eafd_v1",
+            "max_inject_attempts": 32,
+            "clip_unretained_injected_appearance": True,
+        },
     },
     "observation": {
         "brightness": [0.88, 1.12],
@@ -183,11 +191,33 @@ def validate_config(config: dict[str, Any]) -> None:
     assets = config["assets"]
     if int(assets["normalized_size"]) < 32:
         raise ConfigurationError("assets.normalized_size must be at least 32")
+    _positive_integer(
+        assets.get("maximum_assets_per_factor_per_source"),
+        "assets.maximum_assets_per_factor_per_source",
+    )
     for key in ("grouping_gap_pixels", "minimum_pixels"):
         if set(assets[key]) != set(FACTORS):
             raise ConfigurationError(f"assets.{key} must define C/F/G/D")
         if any(int(value) < 0 for value in assets[key].values()):
             raise ConfigurationError(f"assets.{key} values cannot be negative")
+    if assets.get("semantic_companion_policy") != (
+        "intersecting_component_iou_v1"
+    ):
+        raise ConfigurationError("unsupported semantic companion policy")
+    if isinstance(assets.get("overlap_semantic_fraction"), bool):
+        raise ConfigurationError(
+            "assets.overlap_semantic_fraction must be in (0, 1]"
+        )
+    try:
+        overlap_fraction = float(assets["overlap_semantic_fraction"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ConfigurationError(
+            "assets.overlap_semantic_fraction must be in (0, 1]"
+        ) from exc
+    if not math.isfinite(overlap_fraction) or not 0.0 < overlap_fraction <= 1.0:
+        raise ConfigurationError(
+            "assets.overlap_semantic_fraction must be in (0, 1]"
+        )
 
     harmonization = config["harmonization"]
     if harmonization["mode"] != "relative_log_luminance_chroma_v1":
@@ -292,6 +322,8 @@ def validate_config(config: dict[str, Any]) -> None:
         )
 
     synthesis = config["synthesis"]
+    if synthesis.get("background_schedule") != "round_robin_v1":
+        raise ConfigurationError("unsupported synthesis background schedule")
     for key in (
         "batch_size",
         "output_height",
@@ -299,14 +331,53 @@ def validate_config(config: dict[str, Any]) -> None:
         "samples_per_background",
         "max_injected_assets",
     ):
-        if int(synthesis[key]) < 1:
-            raise ConfigurationError(f"synthesis.{key} must be positive")
+        _positive_integer(synthesis.get(key), f"synthesis.{key}")
     buckets = [int(value) for value in synthesis["roi_buckets"]]
     if not buckets or buckets != sorted(set(buckets)) or buckets[0] < 16:
         raise ConfigurationError("synthesis.roi_buckets must be sorted unique sizes")
     threshold = float(synthesis["occlusion_alpha_threshold"])
     if not 0.0 <= threshold <= 1.0:
         raise ConfigurationError("occlusion_alpha_threshold must be in [0, 1]")
+    if isinstance(synthesis.get("composite_asset_probability"), bool):
+        raise ConfigurationError(
+            "synthesis.composite_asset_probability must be in [0, 1]"
+        )
+    try:
+        composite_probability = float(synthesis["composite_asset_probability"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ConfigurationError(
+            "synthesis.composite_asset_probability must be in [0, 1]"
+        ) from exc
+    if not math.isfinite(composite_probability) or not (
+        0.0 <= composite_probability <= 1.0
+    ):
+        raise ConfigurationError(
+            "synthesis.composite_asset_probability must be in [0, 1]"
+        )
+    consistency = synthesis.get("label_consistency")
+    expected_consistency_keys = {
+        "policy_id",
+        "max_inject_attempts",
+        "clip_unretained_injected_appearance",
+    }
+    if not isinstance(consistency, dict) or set(consistency) != (
+        expected_consistency_keys
+    ):
+        raise ConfigurationError("synthesis.label_consistency keys are invalid")
+    if consistency["policy_id"] != "retry_inject_until_retained_eafd_v1":
+        raise ConfigurationError("unsupported synthesis label consistency policy")
+    maximum_attempts = _positive_integer(
+        consistency["max_inject_attempts"],
+        "synthesis.label_consistency.max_inject_attempts",
+    )
+    if maximum_attempts > 128:
+        raise ConfigurationError(
+            "synthesis.label_consistency.max_inject_attempts must be <= 128"
+        )
+    if consistency["clip_unretained_injected_appearance"] is not True:
+        raise ConfigurationError(
+            "label consistency requires clip_unretained_injected_appearance=true"
+        )
     probabilities = synthesis["recipe_probabilities"]
     if set(probabilities) != {"inject", "no_injection"}:
         raise ConfigurationError("recipe_probabilities keys are invalid")

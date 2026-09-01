@@ -49,6 +49,7 @@ class AsyncRunWriter:
     def _write_files(
         self,
         synthetic_id: str,
+        synthesis_mode: str | None,
         rgb: np.ndarray,
         factor_masks: np.ndarray,
         factor_levels: dict[str, str | None],
@@ -96,6 +97,15 @@ class AsyncRunWriter:
         if total_level is not None and total_level not in LEVELS:
             raise RawSynthesisError(
                 f"invalid EAFD level {total_level!r}: {synthetic_id}"
+            )
+        if synthesis_mode not in {"inject", "no_injection"}:
+            raise RawSynthesisError(
+                f"invalid or missing synthesis mode {synthesis_mode!r}: "
+                f"{synthetic_id}"
+            )
+        if synthesis_mode == "inject" and total_level is None:
+            raise RawSynthesisError(
+                f"inject sample has no retained EAFD: {synthetic_id}"
             )
         if np.any(masks[3] & ~masks[1]):
             raise RawSynthesisError(f"D is not a subset of F: {synthetic_id}")
@@ -180,6 +190,7 @@ class AsyncRunWriter:
         future = self.executor.submit(
             self._write_files,
             record["synthetic_id"],
+            record.get("synthesis_mode"),
             np.array(rgb, copy=True),
             np.array(factor_masks, copy=True),
             dict(factor_levels),

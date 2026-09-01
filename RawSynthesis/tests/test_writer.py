@@ -21,6 +21,7 @@ class WriterContractTests(unittest.TestCase):
         total_mask: np.ndarray,
         total_level: str | None,
         message: str,
+        synthesis_mode: str | None = "no_injection",
     ) -> None:
         with tempfile.TemporaryDirectory() as directory:
             writer = AsyncRunWriter(
@@ -29,8 +30,11 @@ class WriterContractTests(unittest.TestCase):
                 image_format="png",
                 mask_polarity="black_foreground",
             )
+            record = {"synthetic_id": "syn_invalid"}
+            if synthesis_mode is not None:
+                record["synthesis_mode"] = synthesis_mode
             writer.submit(
-                record={"synthetic_id": "syn_invalid"},
+                record=record,
                 rgb=np.full((*total_mask.shape, 3), 0.5, dtype=np.float32),
                 factor_masks=masks,
                 factor_levels=levels,
@@ -53,7 +57,7 @@ class WriterContractTests(unittest.TestCase):
                 mask_polarity="black_foreground",
             )
             writer.submit(
-                record={"synthetic_id": "syn_test"},
+                record={"synthetic_id": "syn_test", "synthesis_mode": "inject"},
                 rgb=np.full((16, 16, 3), 0.5, dtype=np.float32),
                 factor_masks=masks,
                 factor_levels=levels,
@@ -69,6 +73,72 @@ class WriterContractTests(unittest.TestCase):
             self.assertEqual(record["mask_status"]["C"], "omitted_below_0.25")
             self.assertEqual(record["mask_status"]["F"], "emitted")
             self.assertEqual(set(record["mask_paths"]), {"F", "EAFD"})
+
+    def test_inject_without_retained_eafd_is_rejected(self) -> None:
+        masks = np.zeros((4, 16, 16), dtype=bool)
+        self._assert_write_fails(
+            masks=masks,
+            levels={factor: None for factor in FACTORS},
+            total_mask=masks.any(axis=0),
+            total_level=None,
+            synthesis_mode="inject",
+            message="inject sample has no retained EAFD",
+        )
+
+    def test_missing_synthesis_mode_is_rejected(self) -> None:
+        masks = np.zeros((4, 16, 16), dtype=bool)
+        self._assert_write_fails(
+            masks=masks,
+            levels={factor: None for factor in FACTORS},
+            total_mask=masks.any(axis=0),
+            total_level=None,
+            synthesis_mode=None,
+            message="invalid or missing synthesis mode",
+        )
+
+    def test_unknown_synthesis_mode_is_rejected(self) -> None:
+        masks = np.zeros((4, 16, 16), dtype=bool)
+        self._assert_write_fails(
+            masks=masks,
+            levels={factor: None for factor in FACTORS},
+            total_mask=masks.any(axis=0),
+            total_level=None,
+            synthesis_mode="typo",
+            message="invalid or missing synthesis mode",
+        )
+
+    def test_no_injection_without_retained_eafd_is_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "run"
+            masks = np.zeros((4, 16, 16), dtype=bool)
+            writer = AsyncRunWriter(
+                output,
+                workers=1,
+                image_format="png",
+                mask_polarity="black_foreground",
+            )
+            writer.submit(
+                record={
+                    "synthetic_id": "syn_no_injection",
+                    "synthesis_mode": "no_injection",
+                },
+                rgb=np.full((16, 16, 3), 0.5, dtype=np.float32),
+                factor_masks=masks,
+                factor_levels={factor: None for factor in FACTORS},
+                total_mask=masks.any(axis=0),
+                total_level=None,
+            )
+            writer.close({"schema_version": "test"})
+
+            self.assertTrue((output / "images" / "syn_no_injection.png").is_file())
+            self.assertEqual(list((output / "masks").iterdir()), [])
+            record = json.loads(
+                (output / "synthetic_manifest.jsonl").read_text().strip()
+            )
+            self.assertEqual(
+                set(record["mask_status"].values()),
+                {"omitted_below_0.25"},
+            )
 
     def test_only_h_m_l_levels_are_accepted(self) -> None:
         masks = np.zeros((4, 16, 16), dtype=bool)

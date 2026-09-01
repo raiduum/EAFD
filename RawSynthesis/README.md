@@ -1,10 +1,11 @@
 # EAFD Raw Synthesis
 
 `eafd-raw-synth` builds deterministic synthetic RGB data from the current EAFD
-four-factor masks. Version 0.5 separates clean recipient backgrounds from
+four-factor masks. Version 0.6 separates clean recipient backgrounds from
 annotated damage donors, supports one or more independently prepared donor
-banks, adds a bounded stochastic local-luminance auxiliary, and records both
-provenance chains in every run. Legacy five-factor
+banks, balances recipient use with a deterministic round-robin schedule,
+enforces RGB/label consistency for injected samples, adds a bounded stochastic
+local-luminance auxiliary, and records both provenance chains in every run. Legacy five-factor
 names, annotation-confidence labels, confirmation suffixes, and the
 `definite/possible` C gate are not supported.
 
@@ -169,7 +170,7 @@ Validate Frozen and build its four-plane donor bank once:
 eafd-raw-synth prepare-donors \
   --raw-dir /data/Raw_data/Frozen \
   --annotation-manifest /data/Raw_data/Frozen/EAFD_all_mask_manifest.json \
-  --work-dir /data/Raw_data/eafd_work/Frozen
+  --work-dir /data/Raw_data/eafd_work_v060/Frozen
 ```
 
 Prepare source-only Normal RGB images once. This creates
@@ -193,8 +194,8 @@ Apply Frozen donor factors to Normal backgrounds:
 ```bash
 eafd-raw-synth generate \
   --background-manifest /data/Raw_data/eafd_work/Normal/background_manifest.json \
-  --asset-bank /data/Raw_data/eafd_work/Frozen/asset_bank \
-  --output /data/Raw_data/synthetic_output/normal_frozen_001 \
+  --asset-bank /data/Raw_data/eafd_work_v060/Frozen/asset_bank \
+  --output /data/Raw_data/synthetic_output/normal_frozen_v060_001 \
   --start-index 0 --count 1000
 ```
 
@@ -206,13 +207,13 @@ duplicate banks are rejected:
 eafd-raw-synth prepare-donors \
   --raw-dir /data/Raw_data/Ambiguous \
   --annotation-manifest /data/Raw_data/Ambiguous/EAFD_ambiguous_mask_manifest.json \
-  --work-dir /data/Raw_data/eafd_work/Ambiguous
+  --work-dir /data/Raw_data/eafd_work_v060/Ambiguous
 
 eafd-raw-synth generate \
   --background-manifest /data/Raw_data/eafd_work/Normal/background_manifest.json \
-  --asset-bank /data/Raw_data/eafd_work/Frozen/asset_bank \
-  --asset-bank /data/Raw_data/eafd_work/Ambiguous/asset_bank \
-  --output /data/Raw_data/synthetic_output/normal_mixed_001
+  --asset-bank /data/Raw_data/eafd_work_v060/Frozen/asset_bank \
+  --asset-bank /data/Raw_data/eafd_work_v060/Ambiguous/asset_bank \
+  --output /data/Raw_data/synthetic_output/normal_mixed_v060_001
 ```
 
 `prepare` remains a deprecated alias for `prepare-donors`. The legacy `run`
@@ -225,6 +226,40 @@ companion rule. `no_injection` changes only observation conditions; it does not
 force a clean label when the background is already damaged. All final labels
 are derived after compositing.
 
+Recipient assignment is deterministic round-robin over `sample_id`-sorted
+backgrounds. `samples_per_background` is the number of complete rounds and
+therefore also sets capacity. With 115 Normal images and the default 10 rounds,
+capacity is 1,150; `--count 1000` uses all 115 backgrounds either eight or nine
+times instead of consuming one background in a block of 100. `start-index`
+selects from the same absolute schedule, so batch size and partial runs do not
+change recipient identity.
+
+The default 5% `no_injection` share is the only intended source of empty-label
+negatives on declared-clean Normal backgrounds. For an `inject` recipe, donor
+selection and placement are retried deterministically until injected pixels
+survive the 0.25 factor threshold and the aggregate EAFD threshold. The mode is
+never silently downgraded. Exhausting the configured 32 attempts aborts the run
+with `INJECT_RETRY_EXHAUSTED` instead of publishing a shortened or mislabeled
+dataset. Before observation augmentation, injected RGB changes outside the
+final retained `EAFD == C | F | G | D` union are restored from the untouched
+background. After global observation, the result is sealed once more against
+the identically observed clean background, so contrast and blur cannot leak a
+donor-dependent signal outside EAFD. Accepted attempt counts and pre-observation
+and post-observation seal counts are recorded in each sample and in
+`run_summary.json`.
+
+Donor preparation always emits a primary-factor variant and emits an additional
+composite variant only for locally intersecting companion components that pass
+the configured overlap rule. Disconnected regions elsewhere in the same crop
+cannot ride along. Generation first chooses factor-only versus composite asset
+kind (default composite probability 0.35) and then chooses a weighted asset, so
+multi-factor assets no longer gain accidental multiplicity merely by being
+indexed under several factor names. D remains structurally contained in F.
+The structural F copy in a primary-D-only variant is still a `factor_patch`;
+only a qualifying expanded F or another local companion creates a
+`composite_patch`. `maximum_assets_per_factor_per_source` caps the resulting
+base-plus-composite records, not merely the number of candidate regions.
+
 ## Local luminance auxiliary signal
 
 The donor's measured relative luminance/chroma remains the primary appearance
@@ -236,8 +271,10 @@ in the EAFD union.
 The operation order is fixed:
 
 ```text
-donor appearance -> final mask/score retention -> local L* auxiliary ->
-global brightness/contrast/gamma/white-balance/noise/blur
+donor appearance -> final mask/score retention -> restore injected RGB outside
+retained EAFD -> local L* auxiliary -> global
+brightness/contrast/gamma/white-balance/noise/blur -> final observed-background
+seal outside retained EAFD
 ```
 
 Only the exact final retained **injected** factor support is eligible. The local
@@ -247,8 +284,9 @@ request. Because D is contractually contained in F, F/D evidence is merged by
 maximum before overlap is evaluated and is never counted twice. Donor
 darkening already present is measured against the recipient background, and
 additional darkening is limited so total pre-observation darkening never gains
-more than 4.5 L* from this policy. The global observation stage remains last,
-so illumination can attenuate or hide the cue.
+more than 4.5 L* from this policy. Global observation still follows the local
+cue, so illumination can attenuate or hide it; the final seal only restores
+outside-EAFD pixels to their identically observed background values.
 
 Defaults deliberately retain counterexamples: only 20% of L, 35% of M, and 50%
 of H outputs are selected for reinforcement. Selected caps are sampled from
@@ -256,8 +294,8 @@ overlapping bounded ranges (`L: 0.25-1.50`, `M: 0.50-3.00`,
 `H: 1.00-4.50 L*`). Selection, magnitude, and local-gamma unit draws use a
 dedicated deterministic recipe seed and are recorded together with realized
 effect statistics. Filenames, temperature, exposure time, and dataset folder
-names are not inputs. Existing donor banks remain compatible because the
-policy is a post-composite operation. The full policy remains part of the
+names are not inputs. The local-luminance policy by itself does not require a
+donor-bank rebuild because it is a post-composite operation. The full policy remains part of the
 output/provenance namespace, while a separate composition-sampling namespace
 excludes this appearance-only policy. Consequently, enabled/disabled A/B runs
 have distinct output identities but retain the same donor choices, geometry,
@@ -282,9 +320,9 @@ Current incompatible schemas are:
 ```text
 eafd.raw_manifest.v3
 eafd.background_manifest.v1
-eafd.factor_asset_bank.v4
-eafd.synthetic_record.v4
-eafd.synthesis_run_summary.v4
+eafd.factor_asset_bank.v5
+eafd.synthetic_record.v5
+eafd.synthesis_run_summary.v5
 ```
 
 Asset banks from earlier versions must be rebuilt; authoritative annotation
@@ -303,3 +341,10 @@ Canonical manifest content is used for provenance, so passing the same
 background manifest by path or as a parsed object is identical. Execution-only
 settings such as device, batch size, cache size, and writer count do not alter
 synthetic IDs or recipe seeds.
+
+For the v5 migration, rebuild Frozen and Ambiguous donor banks into fresh work
+directories (for example `eafd_work_v060/Frozen` and
+`eafd_work_v060/Ambiguous`). The existing Normal
+`background_manifest.json` remains compatible and need not be prepared again,
+provided its Normal RGB tree and sealed ROI artifacts have not moved relative
+to the manifest bundle.
