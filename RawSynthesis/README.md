@@ -1,12 +1,12 @@
 # EAFD Raw Synthesis
 
 `eafd-raw-synth` builds deterministic synthetic RGB data from the current EAFD
-four-factor masks. Version 0.6 separates clean recipient backgrounds from
-annotated damage donors, supports one or more independently prepared donor
-banks, balances recipient use with a deterministic round-robin schedule,
-enforces RGB/label consistency for injected samples, adds a bounded stochastic
-local-luminance auxiliary, and records both provenance chains in every run. Legacy five-factor
-names, annotation-confidence labels, confirmation suffixes, and the
+four-factor masks. Version 0.7 adds retention-profile and target-factor sampling
+that deliberately makes surface-damage outputs the majority while preserving
+the clean-recipient/donor separation, deterministic round-robin schedule,
+RGB/label consistency, bounded stochastic local-luminance auxiliary, and full
+provenance introduced in version 0.6. Legacy five-factor names,
+annotation-confidence labels, confirmation suffixes, and the
 `definite/possible` C gate are not supported.
 
 ## Authoritative input contract
@@ -189,19 +189,26 @@ therefore does not require another prepare pass. Moving only one of those trees
 breaks the declared layout and is rejected rather than silently reading a
 different source.
 
+Version 0.7 accepts the existing `eafd.factor_asset_bank.v5` donor banks and
+`eafd.background_manifest.v1` background manifest. If these inputs were already
+prepared under version 0.6, keep the `eafd_work_v060` donor-bank directories and
+the existing Normal background bundle; do **not** run either prepare command
+again. Run only `generate`, writing to a new version 0.7 output directory so the
+older synthetic output remains immutable and auditable.
+
 Apply Frozen donor factors to Normal backgrounds:
 
 ```bash
 eafd-raw-synth generate \
   --background-manifest /data/Raw_data/eafd_work/Normal/background_manifest.json \
   --asset-bank /data/Raw_data/eafd_work_v060/Frozen/asset_bank \
-  --output /data/Raw_data/synthetic_output/normal_frozen_v060_001 \
+  --output /data/Raw_data/synthetic_output/normal_frozen_v070_001 \
   --start-index 0 --count 1000
 ```
 
-To use both Frozen and Ambiguous donors, prepare Ambiguous in its own work
-directory and repeat `--asset-bank`. Bank order is semantically irrelevant and
-duplicate banks are rejected:
+To use both Frozen and Ambiguous donors, repeat `--asset-bank`. Run the shown
+Ambiguous preparation command only if its version 5 bank does not already
+exist. Bank order is semantically irrelevant and duplicate banks are rejected:
 
 ```bash
 eafd-raw-synth prepare-donors \
@@ -213,7 +220,8 @@ eafd-raw-synth generate \
   --background-manifest /data/Raw_data/eafd_work/Normal/background_manifest.json \
   --asset-bank /data/Raw_data/eafd_work_v060/Frozen/asset_bank \
   --asset-bank /data/Raw_data/eafd_work_v060/Ambiguous/asset_bank \
-  --output /data/Raw_data/synthetic_output/normal_mixed_v060_001
+  --output /data/Raw_data/synthetic_output/normal_mixed_v070_001 \
+  --start-index 0 --count 1000
 ```
 
 `prepare` remains a deprecated alias for `prepare-donors`. The legacy `run`
@@ -221,10 +229,39 @@ command remains available only for annotated same-dataset background/donor
 runs; cross-dataset runs use the explicit preparation and `generate` commands
 above.
 
-`inject` recipes select one or more real C/F/G/D assets without imposing a C
-companion rule. `no_injection` changes only observation conditions; it does not
-force a clean label when the background is already damaged. All final labels
-are derived after compositing.
+`inject` recipes select one or more real C/F/G/D assets according to the fixed
+retention profiles below. C is not treated as a universal physical prerequisite,
+but most C-targeted recipes now require a retained F/G/D companion. The
+`no_injection` mode changes only observation conditions; it does not force a
+clean label when the background is already damaged. All final labels are
+derived after compositing.
+
+For each `inject` recipe, version 0.7 first chooses one retention profile using
+the following defaults:
+
+```text
+C_ONLY             0.05
+C_WITH_SURFACE     0.35
+SURFACE_ONLY       0.60
+```
+
+The 5% `C_ONLY` share is an intentional minority used to retain valid isolated-C
+examples; it is not evidence that C has been omitted or under-detected. For a
+profile with surface damage, the target factor is selected with `F/G/D` weights
+of `0.25/0.40/0.35`. These probabilities are renormalized only when a background
+has no eligible non-self asset for a configured profile or factor; the realized
+counts are written to `run_summary.json`. Surface-targeted sampling favors
+semantically denser assets and places them at a larger fixed scale. The selected
+profile and target factor are fixed for all deterministic retry attempts of
+that sample, so a failed G attempt, for example, cannot silently become an
+easier C or F sample. An attempt is accepted only when every required factor has
+both nonempty injected support and nonempty final retained support after
+scoring. Thus `C_WITH_SURFACE` requires both C and its selected surface factor.
+
+These profiles rebalance synthesized examples; they do not change the physical
+label contract. Factor scores still use the same H/M/L bands and the same 0.25
+retention cutoff, `D` remains a subset of `F`, and `EAFD` remains the exact union
+of all retained `C/F/G/D` masks.
 
 Recipient assignment is deterministic round-robin over `sample_id`-sorted
 backgrounds. `samples_per_background` is the number of complete rounds and
@@ -236,29 +273,33 @@ change recipient identity.
 
 The default 5% `no_injection` share is the only intended source of empty-label
 negatives on declared-clean Normal backgrounds. For an `inject` recipe, donor
-selection and placement are retried deterministically until injected pixels
-survive the 0.25 factor threshold and the aggregate EAFD threshold. The mode is
-never silently downgraded. Exhausting the configured 32 attempts aborts the run
-with `INJECT_RETRY_EXHAUSTED` instead of publishing a shortened or mislabeled
-dataset. Before observation augmentation, injected RGB changes outside the
-final retained `EAFD == C | F | G | D` union are restored from the untouched
-background. After global observation, the result is sealed once more against
-the identically observed clean background, so contrast and blur cannot leak a
-donor-dependent signal outside EAFD. Accepted attempt counts and pre-observation
-and post-observation seal counts are recorded in each sample and in
-`run_summary.json`.
+selection and placement are retried deterministically until the fixed target
+has nonempty injected support and remains nonempty after factor retention, and
+the aggregate EAFD score also survives its threshold. The mode, retention
+profile, and target are never silently downgraded. Exhausting the configured 32
+attempts aborts the run with `INJECT_RETRY_EXHAUSTED` instead of publishing a
+shortened or mislabeled dataset. Before observation augmentation, injected RGB
+changes outside the final retained `EAFD == C | F | G | D` union are restored
+from the untouched background. After global observation, the result is sealed
+once more against the identically observed clean background, so contrast and
+blur cannot leak a donor-dependent signal outside EAFD. Accepted attempt counts
+and pre-observation and post-observation seal counts are recorded in each sample
+and in `run_summary.json`.
 
 Donor preparation always emits a primary-factor variant and emits an additional
 composite variant only for locally intersecting companion components that pass
 the configured overlap rule. Disconnected regions elsewhere in the same crop
-cannot ride along. Generation first chooses factor-only versus composite asset
-kind (default composite probability 0.35) and then chooses a weighted asset, so
-multi-factor assets no longer gain accidental multiplicity merely by being
-indexed under several factor names. D remains structurally contained in F.
-The structural F copy in a primary-D-only variant is still a `factor_patch`;
-only a qualifying expanded F or another local companion creates a
-`composite_patch`. `maximum_assets_per_factor_per_source` caps the resulting
-base-plus-composite records, not merely the number of candidate regions.
+cannot ride along. `C_ONLY` selects only C `factor_patch` assets;
+`C_WITH_SURFACE` first prefers a C composite anchor already containing the
+selected surface factor, then falls back to a C factor patch. Surface placement
+slots choose between available factor and composite pools using the configured
+composite probability (default 0.35), then select a weighted asset. Multi-factor
+assets therefore do not gain accidental multiplicity merely by being indexed
+under several factor names. D remains structurally contained in F. The
+structural F copy in a primary-D-only variant is still a `factor_patch`; only a
+qualifying expanded F or another local companion creates a `composite_patch`.
+`maximum_assets_per_factor_per_source` caps the resulting base-plus-composite
+records, not merely the number of candidate regions.
 
 ## Local luminance auxiliary signal
 
@@ -315,25 +356,29 @@ synthetic_manifest.jsonl
 run_summary.json
 ```
 
-Current incompatible schemas are:
+Current contract schema IDs are:
 
 ```text
 eafd.raw_manifest.v3
 eafd.background_manifest.v1
 eafd.factor_asset_bank.v5
-eafd.synthetic_record.v5
-eafd.synthesis_run_summary.v5
+eafd.synthetic_record.v6
+eafd.synthesis_run_summary.v6
 ```
 
-Asset banks from earlier versions must be rebuilt; authoritative annotation
-manifests and masks do not need to be relabeled. Synthetic records preserve
+Version 0.7 directly reuses version 0.6's `eafd.factor_asset_bank.v5` donor
+banks and `eafd.background_manifest.v1` background manifests; no donor or
+background re-prepare is required. Donor banks older than v5 remain
+incompatible. Authoritative annotation manifests and masks do not need to be
+relabeled. Synthetic records preserve
 factor scores and levels, EAFD score and level, source-score snapshots,
 specimen pixel count, scoring policy IDs, local-luminance selection and realized
-L* statistics, recipes, and file hashes for replay and audit. Each placement
-identifies its donor dataset, bank, source image, and source asset. The run
-summary stores the background manifest, ordered donor-bank set, full effective
-configuration, seed, local-luminance aggregate statistics, and stable synthesis
-namespace. Raw
+L* statistics, selected retention profile and target factor, recipes, and file
+hashes for replay and audit. Each placement identifies its donor dataset, bank,
+source image, and source asset. The run summary stores the background manifest,
+ordered donor-bank set, full effective configuration, seed, profile/target
+aggregate statistics, local-luminance aggregate statistics, and stable
+synthesis namespace. Raw
 RGB, retained masks, sealed production ROI artifacts, DINO QA dependency
 artifacts, and NPZ factor assets are hash-checked again when consumed.
 Post-prepare mutation therefore fails instead of silently changing a run.
@@ -342,9 +387,10 @@ background manifest by path or as a parsed object is identical. Execution-only
 settings such as device, batch size, cache size, and writer count do not alter
 synthetic IDs or recipe seeds.
 
-For the v5 migration, rebuild Frozen and Ambiguous donor banks into fresh work
-directories (for example `eafd_work_v060/Frozen` and
-`eafd_work_v060/Ambiguous`). The existing Normal
-`background_manifest.json` remains compatible and need not be prepared again,
-provided its Normal RGB tree and sealed ROI artifacts have not moved relative
-to the manifest bundle.
+For the version 0.7 migration, retain the existing prepared inputs (for example
+`eafd_work_v060/Frozen`, `eafd_work_v060/Ambiguous`, and the version 1 Normal
+`background_manifest.json`) provided their source RGB trees and sealed ROI
+artifacts have not moved relative to their manifest bundles. Reinstall the
+version 0.7 package and rerun only `generate` into a fresh output directory such
+as `synthetic_output/normal_mixed_v070_001`; do not overwrite a version 0.6
+synthetic output or rerun preparation merely to adopt the new retention policy.

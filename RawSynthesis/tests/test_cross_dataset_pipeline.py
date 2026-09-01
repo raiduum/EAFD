@@ -45,6 +45,11 @@ def _config() -> dict:
             "residual_strength": [1.0, 1.0],
         }
     )
+    config["synthesis"]["retention_targets"]["profile_probabilities"] = {
+        "C_ONLY": 0.0,
+        "C_WITH_SURFACE": 0.0,
+        "SURFACE_ONLY": 1.0,
+    }
     config["observation"].update(
         {
             "brightness": [1.0, 1.0],
@@ -146,13 +151,13 @@ class CrossDatasetPipelineTests(unittest.TestCase):
                 (root / "out" / "synthetic_manifest.jsonl").read_text()
             )
 
-            self.assertEqual(summary["schema_version"], "eafd.synthesis_run_summary.v5")
+            self.assertEqual(summary["schema_version"], "eafd.synthesis_run_summary.v6")
             self.assertEqual(
                 summary["background_manifest_schema_version"],
                 "eafd.background_manifest.v1",
             )
             self.assertEqual(len(summary["donor_banks"]), 1)
-            self.assertEqual(record["schema_version"], "eafd.synthetic_record.v5")
+            self.assertEqual(record["schema_version"], "eafd.synthetic_record.v6")
             self.assertEqual(record["background_sample_id"], "20_0_1")
             self.assertTrue(record["source_declared_clean"])
             self.assertEqual(

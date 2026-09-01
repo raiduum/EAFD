@@ -75,8 +75,22 @@ synthesis:
   writer_workers: 4
   output_image_format: png
   output_mask_polarity: black_foreground
+  retention_targets:
+    policy_id: deterministic_retained_factor_target_v1
+    profile_probabilities:
+      C_ONLY: 0.05
+      C_WITH_SURFACE: 0.35
+      SURFACE_ONLY: 0.60
+    surface_factor_probabilities:
+      F: 0.25
+      G: 0.40
+      D: 0.35
+    semantic_density_weight_power: 2.0
+    surface_target_min_scale_fraction: 0.46
+    surface_target_center_fraction: [0.28, 0.72]
+    prefer_same_source_companion: true
   label_consistency:
-    policy_id: retry_inject_until_retained_eafd_v1
+    policy_id: retry_inject_until_retention_target_v2
     max_inject_attempts: 32
     clip_unretained_injected_appearance: true
 

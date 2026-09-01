@@ -96,8 +96,25 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "writer_workers": 4,
         "output_image_format": "png",
         "output_mask_polarity": "black_foreground",
+        "retention_targets": {
+            "policy_id": "deterministic_retained_factor_target_v1",
+            "profile_probabilities": {
+                "C_ONLY": 0.05,
+                "C_WITH_SURFACE": 0.35,
+                "SURFACE_ONLY": 0.60,
+            },
+            "surface_factor_probabilities": {
+                "F": 0.25,
+                "G": 0.40,
+                "D": 0.35,
+            },
+            "semantic_density_weight_power": 2.0,
+            "surface_target_min_scale_fraction": 0.46,
+            "surface_target_center_fraction": [0.28, 0.72],
+            "prefer_same_source_companion": True,
+        },
         "label_consistency": {
-            "policy_id": "retry_inject_until_retained_eafd_v1",
+            "policy_id": "retry_inject_until_retention_target_v2",
             "max_inject_attempts": 32,
             "clip_unretained_injected_appearance": True,
         },
@@ -164,6 +181,40 @@ def _positive_integer(value: Any, path: str) -> int:
     if not math.isfinite(number) or not number.is_integer() or number < 1:
         raise ConfigurationError(f"{path} must be a positive integer")
     return int(number)
+
+
+def _finite_number(value: Any, path: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigurationError(f"{path} must be a finite number")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ConfigurationError(f"{path} must be a finite number")
+    return number
+
+
+def _probability_mapping(
+    value: Any,
+    expected_keys: tuple[str, ...],
+    path: str,
+) -> dict[str, float]:
+    if not isinstance(value, dict) or set(value) != set(expected_keys):
+        raise ConfigurationError(
+            f"{path} must define exactly {','.join(expected_keys)}"
+        )
+    probabilities = {
+        key: _finite_number(value[key], f"{path}.{key}")
+        for key in expected_keys
+    }
+    if any(probability < 0.0 for probability in probabilities.values()):
+        raise ConfigurationError(f"{path} probabilities cannot be negative")
+    if not math.isclose(
+        sum(probabilities.values()),
+        1.0,
+        rel_tol=0.0,
+        abs_tol=1e-9,
+    ):
+        raise ConfigurationError(f"{path} probabilities must sum to 1")
+    return probabilities
 
 
 def validate_config(config: dict[str, Any]) -> None:
@@ -354,6 +405,95 @@ def validate_config(config: dict[str, Any]) -> None:
         raise ConfigurationError(
             "synthesis.composite_asset_probability must be in [0, 1]"
         )
+    retention_targets = synthesis.get("retention_targets")
+    expected_retention_target_keys = {
+        "policy_id",
+        "profile_probabilities",
+        "surface_factor_probabilities",
+        "semantic_density_weight_power",
+        "surface_target_min_scale_fraction",
+        "surface_target_center_fraction",
+        "prefer_same_source_companion",
+    }
+    if not isinstance(retention_targets, dict) or set(retention_targets) != (
+        expected_retention_target_keys
+    ):
+        raise ConfigurationError("synthesis.retention_targets keys are invalid")
+    if retention_targets["policy_id"] != (
+        "deterministic_retained_factor_target_v1"
+    ):
+        raise ConfigurationError("unsupported retention target policy")
+    profile_probabilities = _probability_mapping(
+        retention_targets["profile_probabilities"],
+        ("C_ONLY", "C_WITH_SURFACE", "SURFACE_ONLY"),
+        "synthesis.retention_targets.profile_probabilities",
+    )
+    _probability_mapping(
+        retention_targets["surface_factor_probabilities"],
+        ("F", "G", "D"),
+        "synthesis.retention_targets.surface_factor_probabilities",
+    )
+    density_power = _finite_number(
+        retention_targets["semantic_density_weight_power"],
+        "synthesis.retention_targets.semantic_density_weight_power",
+    )
+    if not 0.0 <= density_power <= 4.0:
+        raise ConfigurationError(
+            "semantic_density_weight_power must be in [0, 4]"
+        )
+    minimum_scale = _finite_number(
+        retention_targets["surface_target_min_scale_fraction"],
+        "synthesis.retention_targets.surface_target_min_scale_fraction",
+    )
+    if not 0.0 < minimum_scale <= 1.0:
+        raise ConfigurationError(
+            "surface_target_min_scale_fraction must be in (0, 1]"
+        )
+    target_center = retention_targets["surface_target_center_fraction"]
+    if not isinstance(target_center, list) or len(target_center) != 2:
+        raise ConfigurationError(
+            "surface_target_center_fraction must contain exactly two values"
+        )
+    target_center_low = _finite_number(
+        target_center[0],
+        "synthesis.retention_targets.surface_target_center_fraction[0]",
+    )
+    target_center_high = _finite_number(
+        target_center[1],
+        "synthesis.retention_targets.surface_target_center_fraction[1]",
+    )
+    if not (
+        0.0 <= target_center_low <= target_center_high <= 1.0
+    ):
+        raise ConfigurationError(
+            "surface_target_center_fraction must be an ordered range in [0, 1]"
+        )
+    surface_profiles_enabled = any(
+        profile_probabilities[profile] > 0.0
+        for profile in ("C_WITH_SURFACE", "SURFACE_ONLY")
+    )
+    if surface_profiles_enabled:
+        base_center_low, base_center_high = _range(
+            config, "synthesis.center_fraction"
+        )
+        if not all(
+            math.isfinite(value)
+            for value in (base_center_low, base_center_high)
+        ):
+            raise ConfigurationError(
+                "synthesis.center_fraction must contain finite values"
+            )
+        if max(base_center_low, target_center_low) > min(
+            base_center_high, target_center_high
+        ):
+            raise ConfigurationError(
+                "surface_target_center_fraction must intersect "
+                "synthesis.center_fraction when a surface profile is enabled"
+            )
+    if not isinstance(retention_targets["prefer_same_source_companion"], bool):
+        raise ConfigurationError(
+            "prefer_same_source_companion must be boolean"
+        )
     consistency = synthesis.get("label_consistency")
     expected_consistency_keys = {
         "policy_id",
@@ -364,7 +504,7 @@ def validate_config(config: dict[str, Any]) -> None:
         expected_consistency_keys
     ):
         raise ConfigurationError("synthesis.label_consistency keys are invalid")
-    if consistency["policy_id"] != "retry_inject_until_retained_eafd_v1":
+    if consistency["policy_id"] != "retry_inject_until_retention_target_v2":
         raise ConfigurationError("unsupported synthesis label consistency policy")
     maximum_attempts = _positive_integer(
         consistency["max_inject_attempts"],
@@ -389,6 +529,13 @@ def validate_config(config: dict[str, Any]) -> None:
     if injected_low < 1 or injected_high > int(synthesis["max_injected_assets"]):
         raise ConfigurationError(
             "injected_asset_count must be within [1, max_injected_assets]"
+        )
+    if (
+        profile_probabilities["C_WITH_SURFACE"] > 0.0
+        and injected_high < 2.0
+    ):
+        raise ConfigurationError(
+            "C_WITH_SURFACE requires injected_asset_count upper bound >= 2"
         )
     if synthesis["output_mask_polarity"] != "black_foreground":
         raise ConfigurationError(
