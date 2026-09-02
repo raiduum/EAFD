@@ -25,7 +25,10 @@ except ImportError:  # pragma: no cover
 
 def _config() -> dict:
     config = load_config()
-    config["assets"]["normalized_size"] = 64
+    # v10 surface donors are coherent whole-specimen atlases.  Keep their
+    # production 512 px representation even though these contract fixtures
+    # synthesize tiny 64 px outputs.
+    config["assets"]["normalized_size"] = 512
     config["assets"]["maximum_assets_per_factor_per_source"] = 4
     config["synthesis"].update(
         {
@@ -50,13 +53,34 @@ def _config() -> dict:
         "C_WITH_SURFACE": 0.0,
         "SURFACE_ONLY": 1.0,
     }
-    # These compact fixtures intentionally use one specimen-scale donor mask;
-    # production defaults exercise the local-surface gate separately.
+    # These tests exercise cross-dataset path/provenance contracts with tiny,
+    # flat-color fixtures.  Production appearance-support floors are covered
+    # independently and would make this synthetic fixture the subject under
+    # test instead of the manifest behavior.
+    appearance = config["synthesis"]["label_consistency"][
+        "preobservation_appearance_support"
+    ]
+    appearance["minimum_eafd_delta_e_support_fraction"] = 0.0
+    appearance["minimum_factor_delta_e_support_fraction"] = 0.0
+    appearance["minimum_factor_strength_support_fraction"] = 0.0
+    postseal = config["synthesis"]["label_consistency"][
+        "recipient_surface_appearance_feather"
+    ]
+    postseal["minimum_eafd_delta_e_support_fraction"] = 0.0
+    postseal["minimum_factor_delta_e_support_fraction"] = 0.0
+    # These compact fixtures intentionally use one specimen-scale donor atlas;
+    # production alignment checks still require its exact recipient center and
+    # recipient-diameter ROI.
     config["synthesis"]["retention_targets"].update(
         {
             "surface_asset_maximum_source_specimen_area_fraction": 1.0,
             "surface_asset_maximum_source_dimension_fraction": 1.0,
             "surface_asset_maximum_semantic_bbox_fraction": 1.0,
+            "surface_asset_maximum_rotation_invariant_straight_boundary_fraction": (
+                1.0
+            ),
+            "surface_asset_maximum_axis_aligned_boundary_run_fraction": 1.0,
+            "surface_asset_maximum_robust_straight_boundary_fraction": 1.0,
             "asset_count_by_profile": {
                 **config["synthesis"]["retention_targets"][
                     "asset_count_by_profile"
@@ -166,13 +190,13 @@ class CrossDatasetPipelineTests(unittest.TestCase):
                 (root / "out" / "synthetic_manifest.jsonl").read_text()
             )
 
-            self.assertEqual(summary["schema_version"], "eafd.synthesis_run_summary.v7")
+            self.assertEqual(summary["schema_version"], "eafd.synthesis_run_summary.v10")
             self.assertEqual(
                 summary["background_manifest_schema_version"],
                 "eafd.background_manifest.v1",
             )
             self.assertEqual(len(summary["donor_banks"]), 1)
-            self.assertEqual(record["schema_version"], "eafd.synthetic_record.v7")
+            self.assertEqual(record["schema_version"], "eafd.synthetic_record.v10")
             self.assertEqual(record["background_sample_id"], "20_0_1")
             self.assertTrue(record["source_declared_clean"])
             self.assertEqual(
@@ -183,6 +207,8 @@ class CrossDatasetPipelineTests(unittest.TestCase):
             self.assertGreater(record["injected_factor_pixel_counts"]["F"], 0)
             self.assertEqual(len(record["recipe"]["placements"]), 1)
             placement = record["recipe"]["placements"][0]
+            self.assertEqual(placement["asset_kind"], "surface_atlas")
+            self.assertEqual(placement["semantic_factors"], ["F"])
             self.assertEqual(
                 placement["donor_bank_id"],
                 summary["donor_banks"][0]["bank_fingerprint"],

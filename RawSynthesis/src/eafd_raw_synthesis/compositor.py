@@ -4,16 +4,27 @@ import hashlib
 import math
 from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, replace
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Iterable
 
+import cv2
 import numpy as np
+from scipy import ndimage
 
+from .assets import (
+    _normalized_semantic_union_maximum_axis_aligned_boundary_run_fraction,
+    _normalized_semantic_union_maximum_rotation_invariant_straight_boundary_fraction,
+)
 from .constants import FACTORS
 from .evidence import evaluate_connected_microcrack
 from .errors import BackendUnavailableError, InputContractError
 from .recipe import SampleRecipe, derive_seed
 from .records import AssetRecord
+from .surface_geometry import (
+    binary_surface_primitive_metrics,
+    binary_surface_shape_metrics,
+)
 from .utils import sha256_file, stable_digest
 
 
@@ -73,11 +84,110 @@ def _linear_to_srgb_torch(value: Any) -> Any:
     )
 
 
+def _recipient_surface_inner_feather(
+    surface_mask: np.ndarray,
+    *,
+    width_pixels: float,
+) -> np.ndarray:
+    """Return a cosine ramp inside the sealed recipient specimen boundary.
+
+    The sealed ROI is the score denominator, but it can conservatively sit a
+    few pixels inside a visibly irregular physical specimen edge.  A hard
+    appearance clip at that smooth ROI can therefore draw an artificial
+    horizontal or vertical seam on the concrete.  This weight keeps the label
+    and denominator unchanged while bringing only the RGB residual smoothly
+    to zero before it reaches the sealed boundary.
+    """
+
+    surface = np.asarray(surface_mask, dtype=bool)
+    if surface.ndim != 2:
+        raise ValueError("recipient surface mask must be two-dimensional")
+    if not np.isfinite(width_pixels) or width_pixels <= 0.0:
+        raise ValueError("recipient surface feather width must be positive")
+    if not surface.any():
+        return np.zeros(surface.shape, dtype=np.float32)
+    # A full-frame ROI has no visible in-frame specimen/background boundary.
+    # Leaving it at one also keeps small synthetic unit fixtures well-defined.
+    if surface.all():
+        return np.ones(surface.shape, dtype=np.float32)
+    # OpenCV's precise Euclidean transform is numerically equivalent to the
+    # SciPy EDT here but avoids about 1 hour of repeated CPU work in a 100k,
+    # 1024 px run. The uint8 input is strictly binary by construction.
+    distance = cv2.distanceTransform(
+        surface.astype(np.uint8),
+        cv2.DIST_L2,
+        cv2.DIST_MASK_PRECISE,
+    )
+    phase = np.clip((distance - 0.5) / float(width_pixels), 0.0, 1.0)
+    weight = 0.5 - 0.5 * np.cos(np.pi * phase)
+    weight[~surface] = 0.0
+    return np.ascontiguousarray(weight, dtype=np.float32)
+
+
 _CIE_EPSILON = 216.0 / 24389.0
 _CIE_KAPPA = 24389.0 / 27.0
 RETAINED_EAFD_APPEARANCE_CLIP_POLICY_ID = (
     "clip_injected_appearance_outside_retained_eafd_v1"
 )
+# OpenCV contour primitives can vary by a few ulps between macOS and Linux
+# builds.  The attestation remains strict enough to detect material mutation,
+# while allowing a prepared bank to be moved across the supported platforms.
+_SHAPE_ATTESTATION_RELATIVE_TOLERANCE = 1e-6
+_SHAPE_ATTESTATION_ABSOLUTE_TOLERANCE = 1e-6
+_LOSSLESS_ROTATION_GUARD_PIXELS = 1
+_SEMANTIC_COVERAGE_THRESHOLD = 0.10
+
+
+def _lossless_rotation_canvas_size(
+    nominal_size: int,
+    *,
+    guard_pixels: int = _LOSSLESS_ROTATION_GUARD_PIXELS,
+) -> int:
+    """Return a centered square that contains every rotation of a nominal ROI.
+
+    Matching the nominal canvas parity is important: it keeps the nominal and
+    padded pixel centers coincident.  Consequently, the unrotated nominal ROI
+    maps to exactly the same global pixels as it did before padding.
+    """
+
+    size = int(nominal_size)
+    guard = int(guard_pixels)
+    if size <= 0:
+        raise ValueError("nominal_size must be positive")
+    if guard < 0:
+        raise ValueError("guard_pixels must be nonnegative")
+    padded = int(math.ceil(math.hypot(size, size))) + 2 * guard
+    if padded % 2 != size % 2:
+        padded += 1
+    return padded
+
+
+def _centered_canvas_axis_placement(
+    center_fraction: float,
+    output_extent: int,
+    canvas_size: int,
+) -> tuple[int, float, float]:
+    """Resolve an integer paste origin and its true geometric center.
+
+    An even canvas has a half-integer pixel center. Resolving its integer
+    origin directly avoids the one-pixel shift that can occur when the
+    requested center is rounded before subtracting ``canvas_size // 2``.
+    """
+
+    fraction = float(center_fraction)
+    extent = int(output_extent)
+    size = int(canvas_size)
+    if not np.isfinite(fraction):
+        raise ValueError("center_fraction must be finite")
+    if extent <= 0:
+        raise ValueError("output_extent must be positive")
+    if size <= 0:
+        raise ValueError("canvas_size must be positive")
+    requested_center = fraction * float(extent - 1)
+    half_extent = 0.5 * float(size - 1)
+    origin = int(round(requested_center - half_extent))
+    realized_center = float(origin) + half_extent
+    return origin, realized_center, requested_center
 
 
 def _linear_luminance_to_lstar_torch(value: Any) -> Any:
@@ -104,6 +214,58 @@ def _lstar_to_linear_luminance_torch(value: Any) -> Any:
     ).clamp(0.0, 1.0)
 
 
+def _linear_rgb_to_lab_torch(value: Any) -> Any:
+    """Convert D65 linear RGB to CIE Lab without an sRGB transfer pass."""
+
+    torch = _torch()
+    if value.ndim < 3 or int(value.shape[-3]) != 3:
+        raise ValueError("linear RGB input must have a three-channel axis")
+    red, green, blue = value.clamp(0.0, 1.0).unbind(dim=-3)
+    x = (
+        0.4124564 * red
+        + 0.3575761 * green
+        + 0.1804375 * blue
+    ) / 0.95047
+    y = 0.2126729 * red + 0.7151522 * green + 0.0721750 * blue
+    z = (
+        0.0193339 * red
+        + 0.1191920 * green
+        + 0.9503041 * blue
+    ) / 1.08883
+
+    def pivot(component: Any) -> Any:
+        return torch.where(
+            component > _CIE_EPSILON,
+            torch.pow(component.clamp_min(0.0), 1.0 / 3.0),
+            (_CIE_KAPPA * component + 16.0) / 116.0,
+        )
+
+    fx = pivot(x)
+    fy = pivot(y)
+    fz = pivot(z)
+    return torch.stack(
+        (
+            116.0 * fy - 16.0,
+            500.0 * (fx - fy),
+            200.0 * (fy - fz),
+        ),
+        dim=-3,
+    )
+
+
+def _count_meets_fraction_floor(
+    supported_count: int,
+    total_count: int,
+    minimum_fraction: float,
+) -> bool:
+    """Compare an integer support ratio without float boundary ambiguity."""
+
+    if total_count <= 0:
+        return False
+    floor = Fraction(str(float(minimum_fraction)))
+    return supported_count * floor.denominator >= total_count * floor.numerator
+
+
 class AssetTensorStore:
     def __init__(
         self,
@@ -128,6 +290,8 @@ class AssetTensorStore:
             ).resolve()
             for record in records
         }
+        self.paths: dict[str, Path] = {}
+        self.physical_keys: dict[str, tuple[str, str]] = {}
         for record in records:
             record_root = self.roots[record.asset_id]
             resolved = (record_root / record.path).resolve()
@@ -162,43 +326,105 @@ class AssetTensorStore:
                 raise InputContractError(
                     f"INVALID_ASSET_FACTOR_CONTRACT: {record.asset_id}"
                 )
+            self.paths[record.asset_id] = resolved
+            # Surface-atlas F/G/D aliases intentionally point at the same NPZ.
+            # The resolved path prevents spelling differences from producing
+            # duplicate cache entries, while the digest keeps different
+            # immutable file revisions distinct.
+            self.physical_keys[record.asset_id] = (
+                str(resolved),
+                asset_sha256,
+            )
         self.cache_items = max(1, int(cache_items))
         self.cache: OrderedDict[
-            str,
-            tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+            tuple[str, str],
+            tuple[
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+            ],
         ] = OrderedDict()
+        self.validated_asset_ids: set[str] = set()
 
     def _load(
-        self, asset_id: str
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        self,
+        asset_id: str,
+        *,
+        physical_value: tuple[
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+        ]
+        | None = None,
+    ) -> tuple[
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+    ]:
         record = self.assets[asset_id]
-        asset_path = self.roots[asset_id] / record.path
-        if not asset_path.is_file():
-            raise InputContractError(f"ASSET_FILE_MISSING: {record.path}")
-        if sha256_file(asset_path) != record.sha256:
-            raise InputContractError(f"ASSET_HASH_MISMATCH: {record.path}")
-        with np.load(asset_path, allow_pickle=False) as payload:
-            required = {
-                "relative_log_luminance",
-                "relative_log_chroma",
-                "soft_alpha",
-                "semantic_masks",
-            }
-            missing = required.difference(payload.files)
-            if missing:
-                raise InputContractError(
-                    "factor asset bank predates relative color harmonization; "
-                    "rebuild it with build-assets (missing: "
-                    + ", ".join(sorted(missing))
-                    + ")"
+        if physical_value is None:
+            asset_path = self.paths[asset_id]
+            if not asset_path.is_file():
+                raise InputContractError(f"ASSET_FILE_MISSING: {record.path}")
+            if sha256_file(asset_path) != record.sha256:
+                raise InputContractError(f"ASSET_HASH_MISMATCH: {record.path}")
+            with np.load(asset_path, allow_pickle=False) as payload:
+                required = {
+                    "relative_log_luminance",
+                    "relative_log_chroma",
+                    "soft_alpha",
+                    "semantic_masks",
+                }
+                missing = required.difference(payload.files)
+                if missing:
+                    raise InputContractError(
+                        "factor asset bank predates relative color harmonization; "
+                        "rebuild it with build-assets (missing: "
+                        + ", ".join(sorted(missing))
+                        + ")"
+                    )
+                luminance = np.asarray(
+                    payload["relative_log_luminance"], dtype=np.float32
                 )
-            luminance = np.asarray(
-                payload["relative_log_luminance"], dtype=np.float32
+                chroma = np.asarray(
+                    payload["relative_log_chroma"], dtype=np.float32
+                )
+                alpha = np.asarray(payload["soft_alpha"], dtype=np.float32)
+                semantic_raw = np.asarray(payload["semantic_masks"])
+                semantic = np.asarray(semantic_raw, dtype=np.uint8)
+                if record.asset_kind == "surface_atlas":
+                    if "specimen_roi" not in payload.files:
+                        raise InputContractError(
+                            "ASSET_SURFACE_ATLAS_SPECIMEN_ROI_MISSING: "
+                            f"{record.path}"
+                        )
+                    specimen_domain_raw = np.asarray(payload["specimen_roi"])
+                else:
+                    specimen_domain_raw = None
+        else:
+            # The physical NPZ was already read and hash-verified through a
+            # sibling alias.  Reconstruct its persisted layouts so every alias
+            # still runs the complete record-specific metadata validation.
+            luminance = np.asarray(physical_value[0][0], dtype=np.float32)
+            chroma = np.asarray(
+                physical_value[1].transpose(1, 2, 0), dtype=np.float32
             )
-            chroma = np.asarray(payload["relative_log_chroma"], dtype=np.float32)
-            alpha = np.asarray(payload["soft_alpha"], dtype=np.float32)
-            semantic_raw = np.asarray(payload["semantic_masks"])
+            alpha = np.asarray(physical_value[2][0], dtype=np.float32)
+            semantic_raw = np.asarray(physical_value[3])
             semantic = np.asarray(semantic_raw, dtype=np.uint8)
+            # Physical cache entries store the validated normalized source
+            # specimen domain. The configured safe erosion is applied later,
+            # immediately before the exact placement transform.
+            specimen_domain_raw = None
+            specimen_domain = np.asarray(
+                physical_value[4][0], dtype=np.uint8
+            )
         size = int(record.normalized_size)
         expected_shapes = {
             "relative_log_luminance": ((size, size), luminance.shape),
@@ -212,6 +438,50 @@ class AssetTensorStore:
                     f"ASSET_SHAPE_MISMATCH: {record.path}/{name}: "
                     f"{actual} != {expected}"
                 )
+        if physical_value is None:
+            if record.asset_kind == "surface_atlas":
+                if specimen_domain_raw is None:  # pragma: no cover
+                    raise InputContractError(
+                        "ASSET_SURFACE_ATLAS_SPECIMEN_ROI_MISSING: "
+                        f"{record.path}"
+                    )
+                if specimen_domain_raw.shape != (size, size):
+                    raise InputContractError(
+                        "ASSET_SURFACE_ATLAS_SPECIMEN_ROI_SHAPE_MISMATCH: "
+                        f"{record.path}/{specimen_domain_raw.shape} != "
+                        f"{(size, size)}"
+                    )
+                if not np.all(
+                    (specimen_domain_raw == 0) | (specimen_domain_raw == 1)
+                ):
+                    raise InputContractError(
+                        "ASSET_SURFACE_ATLAS_SPECIMEN_ROI_NONBINARY: "
+                        f"{record.path}"
+                    )
+                specimen_domain = np.asarray(
+                    specimen_domain_raw, dtype=bool
+                ).astype(np.uint8)
+            else:
+                specimen_domain = np.zeros(
+                    (size, size), dtype=np.uint8
+                )
+        if specimen_domain.shape != (size, size):
+            raise InputContractError(
+                "ASSET_SURFACE_ATLAS_SPECIMEN_DOMAIN_SHAPE_MISMATCH: "
+                f"{record.path}/{specimen_domain.shape} != {(size, size)}"
+            )
+        if not np.all(
+            (specimen_domain == 0) | (specimen_domain == 1)
+        ):
+            raise InputContractError(
+                f"ASSET_SURFACE_ATLAS_SPECIMEN_DOMAIN_NONBINARY: {record.path}"
+            )
+        if record.asset_kind == "surface_atlas" and not np.any(
+            specimen_domain
+        ):
+            raise InputContractError(
+                f"ASSET_SURFACE_ATLAS_SPECIMEN_DOMAIN_EMPTY: {record.path}"
+            )
         if not (
             np.isfinite(luminance).all()
             and np.isfinite(chroma).all()
@@ -236,10 +506,170 @@ class AssetTensorStore:
             raise InputContractError(
                 f"ASSET_NORMALIZED_UNION_COUNT_MISMATCH: {record.path}"
             )
+        if record.asset_kind == "surface_atlas" and np.any(
+            union & ~np.asarray(specimen_domain, dtype=bool)
+        ):
+            raise InputContractError(
+                "ASSET_SURFACE_ATLAS_SEMANTIC_OUTSIDE_SPECIMEN_DOMAIN: "
+                f"{record.path}"
+            )
         if np.any(np.asarray(alpha[~union], dtype=np.float32) != 0.0):
             raise InputContractError(
                 f"ASSET_ALPHA_OUTSIDE_SEMANTIC_UNION: {record.path}"
             )
+        if np.any(np.asarray(luminance[~union], dtype=np.float32) != 0.0) or np.any(
+            np.asarray(chroma[~union], dtype=np.float32) != 0.0
+        ):
+            raise InputContractError(
+                f"ASSET_APPEARANCE_OUTSIDE_SEMANTIC_UNION: {record.path}"
+            )
+        boundary_run_metadata = (
+            record.normalized_semantic_union_maximum_axis_aligned_boundary_run_fraction
+        )
+        try:
+            union_boundary_run = float(boundary_run_metadata)
+        except (TypeError, ValueError):
+            union_boundary_run = float("nan")
+        if (
+            isinstance(boundary_run_metadata, bool)
+            or not math.isfinite(union_boundary_run)
+            or not 0.0 <= union_boundary_run <= 1.0
+        ):
+            raise InputContractError(
+                f"ASSET_NORMALIZED_UNION_BOUNDARY_RUN_INVALID: {record.path}"
+            )
+        actual_union_boundary_run = (
+            _normalized_semantic_union_maximum_axis_aligned_boundary_run_fraction(
+                union
+            )
+        )
+        if not math.isclose(
+            union_boundary_run,
+            actual_union_boundary_run,
+            rel_tol=0.0,
+            abs_tol=1e-12,
+        ):
+            raise InputContractError(
+                f"ASSET_NORMALIZED_UNION_BOUNDARY_RUN_MISMATCH: {record.path}"
+            )
+        straight_boundary_metadata = (
+            record.normalized_semantic_union_maximum_rotation_invariant_straight_boundary_fraction
+        )
+        try:
+            straight_boundary = float(straight_boundary_metadata)
+        except (TypeError, ValueError):
+            straight_boundary = float("nan")
+        if (
+            isinstance(straight_boundary_metadata, bool)
+            or not math.isfinite(straight_boundary)
+            or not 0.0 <= straight_boundary <= math.sqrt(2.0)
+        ):
+            raise InputContractError(
+                "ASSET_NORMALIZED_UNION_STRAIGHT_BOUNDARY_INVALID: "
+                f"{record.path}"
+            )
+        actual_straight_boundary = (
+            _normalized_semantic_union_maximum_rotation_invariant_straight_boundary_fraction(
+                union
+            )
+        )
+        if not math.isclose(
+            straight_boundary,
+            actual_straight_boundary,
+            rel_tol=_SHAPE_ATTESTATION_RELATIVE_TOLERANCE,
+            abs_tol=_SHAPE_ATTESTATION_ABSOLUTE_TOLERANCE,
+        ):
+            raise InputContractError(
+                "ASSET_NORMALIZED_UNION_STRAIGHT_BOUNDARY_MISMATCH: "
+                f"{record.path}"
+            )
+        union_shape = binary_surface_shape_metrics(union)
+        for label, metadata, measured in (
+            (
+                "COMPACTNESS",
+                record.normalized_semantic_union_compactness,
+                union_shape["largest_component_compactness"],
+            ),
+            (
+                "FERET_OVER_MEAN_INTERIOR_THICKNESS",
+                record.normalized_semantic_union_feret_over_mean_interior_thickness,
+                union_shape[
+                    "largest_component_feret_over_mean_interior_thickness"
+                ],
+            ),
+        ):
+            try:
+                numeric_metadata = float(metadata)
+            except (TypeError, ValueError):
+                numeric_metadata = float("nan")
+            if (
+                isinstance(metadata, bool)
+                or not math.isfinite(numeric_metadata)
+                or numeric_metadata <= 0.0
+            ):
+                raise InputContractError(
+                    f"ASSET_NORMALIZED_UNION_{label}_INVALID: {record.path}"
+                )
+            if not math.isclose(
+                numeric_metadata,
+                float(measured),
+                rel_tol=_SHAPE_ATTESTATION_RELATIVE_TOLERANCE,
+                abs_tol=_SHAPE_ATTESTATION_ABSOLUTE_TOLERANCE,
+            ):
+                raise InputContractError(
+                    f"ASSET_NORMALIZED_UNION_{label}_MISMATCH: {record.path}"
+                )
+        union_primitives = binary_surface_primitive_metrics(union)
+        for label, metadata, measured in (
+            (
+                "ROBUST_STRAIGHT_BOUNDARY_FRACTION",
+                record.normalized_semantic_union_robust_straight_boundary_fraction,
+                union_primitives["robust_straight_boundary_fraction"],
+            ),
+            (
+                "ORIENTED_ASPECT_RATIO",
+                record.normalized_semantic_union_oriented_aspect_ratio,
+                union_primitives["oriented_aspect_ratio"],
+            ),
+            (
+                "SOLIDITY",
+                record.normalized_semantic_union_solidity,
+                union_primitives["solidity"],
+            ),
+            (
+                "CONVEXITY",
+                record.normalized_semantic_union_convexity,
+                union_primitives["convexity"],
+            ),
+            (
+                "MAXIMUM_CONVEXITY_DEFECT_DEPTH_OVER_FERET",
+                record.normalized_semantic_union_maximum_convexity_defect_depth_over_feret,
+                union_primitives[
+                    "maximum_convexity_defect_depth_over_feret"
+                ],
+            ),
+        ):
+            try:
+                numeric_metadata = float(metadata)
+            except (TypeError, ValueError):
+                numeric_metadata = float("nan")
+            if (
+                isinstance(metadata, bool)
+                or not math.isfinite(numeric_metadata)
+                or numeric_metadata < 0.0
+            ):
+                raise InputContractError(
+                    f"ASSET_NORMALIZED_UNION_{label}_INVALID: {record.path}"
+                )
+            if not math.isclose(
+                numeric_metadata,
+                float(measured),
+                rel_tol=_SHAPE_ATTESTATION_RELATIVE_TOLERANCE,
+                abs_tol=_SHAPE_ATTESTATION_ABSOLUTE_TOLERANCE,
+            ):
+                raise InputContractError(
+                    f"ASSET_NORMALIZED_UNION_{label}_MISMATCH: {record.path}"
+                )
         primary = semantic[FACTORS.index(record.primary_factor)] > 0
         frame_run = max(
             self._longest_true_run(primary[0]) / max(size, 1),
@@ -275,6 +705,7 @@ class AssetTensorStore:
             np.ascontiguousarray(chroma.transpose(2, 0, 1)),
             np.ascontiguousarray(alpha[None]),
             np.ascontiguousarray(semantic),
+            np.ascontiguousarray(specimen_domain[None]),
         )
 
     @staticmethod
@@ -290,34 +721,52 @@ class AssetTensorStore:
 
     def get(
         self, asset_id: str
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        if asset_id in self.cache:
-            value = self.cache.pop(asset_id)
-            self.cache[asset_id] = value
+    ) -> tuple[
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+    ]:
+        physical_key = self.physical_keys[asset_id]
+        if physical_key in self.cache:
+            value = self.cache.pop(physical_key)
+            self.cache[physical_key] = value
+            if asset_id not in self.validated_asset_ids:
+                self._load(asset_id, physical_value=value)
+                self.validated_asset_ids.add(asset_id)
             return value
         value = self._load(asset_id)
-        self.cache[asset_id] = value
+        self.validated_asset_ids.add(asset_id)
+        self.cache[physical_key] = value
         while len(self.cache) > self.cache_items:
             self.cache.popitem(last=False)
         return value
 
-    def batch(self, asset_ids: list[str], device: Any) -> tuple[Any, Any, Any, Any]:
+    def batch(
+        self, asset_ids: list[str], device: Any
+    ) -> tuple[Any, Any, Any, Any, Any]:
         torch = _torch()
         values = [self.get(asset_id) for asset_id in asset_ids]
         luminance = torch.from_numpy(np.stack([value[0] for value in values]))
         chroma = torch.from_numpy(np.stack([value[1] for value in values]))
         alpha = torch.from_numpy(np.stack([value[2] for value in values]))
         semantic = torch.from_numpy(np.stack([value[3] for value in values]))
+        specimen_domain = torch.from_numpy(
+            np.stack([value[4] for value in values])
+        )
         if device.type == "cuda":
             luminance = luminance.pin_memory()
             chroma = chroma.pin_memory()
             alpha = alpha.pin_memory()
             semantic = semantic.pin_memory()
+            specimen_domain = specimen_domain.pin_memory()
         return (
             luminance.to(device=device, non_blocking=True),
             chroma.to(device=device, non_blocking=True),
             alpha.to(device=device, non_blocking=True),
             semantic.to(device=device, non_blocking=True),
+            specimen_domain.to(device=device, non_blocking=True),
         )
 
 
@@ -337,9 +786,11 @@ class CompositeBatch:
     verified_clean: Any
     source_factor_scores: Any
     visible_source_factor_scores: Any
+    transformed_source_specimen_domains: Any | None = None
+    transformed_source_specimen_domain_present: Any | None = None
 
     def cpu_numpy(self) -> dict[str, Any]:
-        return {
+        outputs = {
             "raw_factor_visible": self.raw_factor_visible.detach().cpu().numpy(),
             "injected_factor_visible": (
                 self.injected_factor_visible.detach().cpu().numpy()
@@ -353,6 +804,17 @@ class CompositeBatch:
             "source_factor_scores": self.source_factor_scores.detach().cpu().numpy(),
             "visible_source_factor_scores": self.visible_source_factor_scores.detach().cpu().numpy(),
         }
+        if self.transformed_source_specimen_domains is not None:
+            outputs["transformed_source_specimen_domains"] = (
+                self.transformed_source_specimen_domains.detach().cpu().numpy()
+            )
+        if self.transformed_source_specimen_domain_present is not None:
+            outputs["transformed_source_specimen_domain_present"] = (
+                self.transformed_source_specimen_domain_present.detach()
+                .cpu()
+                .numpy()
+            )
+        return outputs
 
 
 class BatchCompositor:
@@ -377,12 +839,41 @@ class BatchCompositor:
         asset_ids: list[str],
         angles_degrees: list[float],
         roi_size: int,
-    ) -> tuple[Any, Any, Any, Any]:
+    ) -> tuple[Any, Any, Any, Any, Any, int]:
         torch = self.torch
         F = self.functional
-        luminance, chroma, alpha, semantic = self.asset_store.batch(
-            asset_ids, self.device
+        transform_policy = getattr(self, "config", {}).get(
+            "synthesis", {}
+        ).get("placement_transform", {})
+        guard_pixels = int(
+            transform_policy.get(
+                "canvas_guard_pixels", _LOSSLESS_ROTATION_GUARD_PIXELS
+            )
         )
+        semantic_threshold = float(
+            transform_policy.get(
+                "semantic_coverage_threshold", _SEMANTIC_COVERAGE_THRESHOLD
+            )
+        )
+        source_domain_erosion_pixels = int(
+            transform_policy.get(
+                "surface_atlas_source_domain_erosion_pixels", 2
+            )
+        )
+        source_domain_coverage_threshold = float(
+            transform_policy.get(
+                "surface_atlas_source_domain_coverage_threshold",
+                1.0 - 1e-6,
+            )
+        )
+        luminance, chroma, alpha, semantic, specimen_domain = (
+            self.asset_store.batch(
+                asset_ids, self.device
+            )
+        )
+        source_size = int(semantic.shape[-1])
+        if int(semantic.shape[-2]) != source_size:
+            raise ValueError("factor assets must use square semantic canvases")
         luminance = F.interpolate(
             luminance,
             size=(roi_size, roi_size),
@@ -395,8 +886,60 @@ class BatchCompositor:
         alpha = F.interpolate(
             alpha, size=(roi_size, roi_size), mode="bilinear", align_corners=False
         )
-        semantic = F.interpolate(
-            semantic.float(), size=(roi_size, roi_size), mode="nearest"
+        specimen_domain = specimen_domain.float()
+        if source_domain_erosion_pixels > 0:
+            erosion = source_domain_erosion_pixels
+            specimen_domain = -F.max_pool2d(
+                -F.pad(
+                    specimen_domain,
+                    (erosion, erosion, erosion, erosion),
+                    mode="constant",
+                    value=0.0,
+                ),
+                kernel_size=2 * erosion + 1,
+                stride=1,
+            )
+        specimen_domain = F.interpolate(
+            specimen_domain,
+            size=(roi_size, roi_size),
+            mode="bilinear",
+            align_corners=False,
+        )
+        if roi_size < source_size:
+            # Area resampling preserves small annotated supports during a
+            # downscale without turning every interpolation trace into a label.
+            # PyTorch/MPS does not implement adaptive area pooling for every
+            # non-divisible input/output pair.  Keep the exact same area
+            # kernel and threshold, but execute this small label-only resize
+            # on CPU before returning the result to the configured device.
+            semantic_source = semantic.float()
+            if semantic_source.device.type == "mps":
+                semantic_source = semantic_source.cpu()
+            semantic = F.interpolate(
+                semantic_source, size=(roi_size, roi_size), mode="area"
+            ).to(device=self.device) > semantic_threshold
+        else:
+            semantic = F.interpolate(
+                semantic.float(), size=(roi_size, roi_size), mode="nearest"
+            ) > 0.5
+
+        f_index = FACTORS.index("F")
+        d_index = FACTORS.index("D")
+        semantic[:, f_index] |= semantic[:, d_index]
+
+        canvas_size = _lossless_rotation_canvas_size(
+            roi_size, guard_pixels=guard_pixels
+        )
+        symmetric_pad = (canvas_size - roi_size) // 2
+        padding = (symmetric_pad, symmetric_pad, symmetric_pad, symmetric_pad)
+        luminance = F.pad(luminance, padding, mode="constant", value=0.0)
+        chroma = F.pad(chroma, padding, mode="constant", value=0.0)
+        alpha = F.pad(alpha, padding, mode="constant", value=0.0)
+        semantic = F.pad(
+            semantic.float(), padding, mode="constant", value=0.0
+        )
+        specimen_domain = F.pad(
+            specimen_domain, padding, mode="constant", value=0.0
         )
         radians = torch.tensor(
             [math.radians(value) for value in angles_degrees],
@@ -411,40 +954,111 @@ class BatchCompositor:
         theta[:, 1, 1] = cosine
         grid = F.affine_grid(
             theta,
-            size=(len(asset_ids), 1, roi_size, roi_size),
+            size=(len(asset_ids), 1, canvas_size, canvas_size),
             align_corners=False,
         )
-        return (
-            F.grid_sample(
-                luminance,
-                grid,
-                mode="bilinear",
-                padding_mode="zeros",
-                align_corners=False,
-            ),
-            F.grid_sample(
-                chroma,
-                grid,
-                mode="bilinear",
-                padding_mode="zeros",
-                align_corners=False,
-            ),
-            F.grid_sample(
-                alpha,
-                grid,
-                mode="bilinear",
-                padding_mode="zeros",
-                align_corners=False,
-            ).clamp(0.0, 1.0),
-            F.grid_sample(
-                semantic,
-                grid,
-                mode="nearest",
-                padding_mode="zeros",
-                align_corners=False,
-            )
-            > 0.5,
+        rotated_luminance = F.grid_sample(
+            luminance,
+            grid,
+            mode="bilinear",
+            padding_mode="zeros",
+            align_corners=False,
         )
+        rotated_chroma = F.grid_sample(
+            chroma,
+            grid,
+            mode="bilinear",
+            padding_mode="zeros",
+            align_corners=False,
+        )
+        rotated_alpha = F.grid_sample(
+            alpha,
+            grid,
+            mode="bilinear",
+            padding_mode="zeros",
+            align_corners=False,
+        ).clamp(0.0, 1.0)
+        rotated_semantic = F.grid_sample(
+            semantic,
+            grid,
+            mode="bilinear",
+            padding_mode="zeros",
+            align_corners=False,
+        ) > semantic_threshold
+        rotated_specimen_domain = F.grid_sample(
+            specimen_domain,
+            grid,
+            mode="bilinear",
+            padding_mode="zeros",
+            align_corners=False,
+        ) >= source_domain_coverage_threshold
+        rotated_semantic[:, f_index] |= rotated_semantic[:, d_index]
+        semantic_union = rotated_semantic.any(dim=1, keepdim=True)
+        rotated_luminance *= semantic_union.to(dtype=rotated_luminance.dtype)
+        rotated_chroma *= semantic_union.to(dtype=rotated_chroma.dtype)
+        rotated_alpha *= semantic_union.to(dtype=rotated_alpha.dtype)
+        return (
+            rotated_luminance,
+            rotated_chroma,
+            rotated_alpha,
+            rotated_semantic,
+            rotated_specimen_domain,
+            canvas_size,
+        )
+
+    def _apply_c_factor_patch_visibility_floor(
+        self,
+        asset_id: str,
+        log_luminance_ratio: Any,
+        alpha: Any,
+        semantic: Any,
+        *,
+        residual_strength: float,
+    ) -> tuple[Any, Any]:
+        """Keep local C labels minimally visible after resampling.
+
+        C factor patches are thin, so bilinear rotation can retain semantic
+        coverage while reducing alpha at their edge.  Real connected cracks
+        still require visible RGB contrast; this bounded floor guarantees only
+        a modest effective darkening and does not affect specimen-scale
+        F/G/D atlases or the stochastic regional luminance auxiliary.
+        """
+
+        record = getattr(self.asset_store, "assets", {}).get(asset_id)
+        if (
+            record is None
+            or record.asset_kind != "factor_patch"
+            or record.primary_factor != "C"
+        ):
+            return log_luminance_ratio, alpha
+        c_mask = semantic[FACTORS.index("C") : FACTORS.index("C") + 1]
+        if not bool(c_mask.any()):
+            return log_luminance_ratio, alpha
+        policy = self.config["harmonization"][
+            "c_factor_patch_visibility_floor"
+        ]
+        minimum_alpha = float(policy["minimum_alpha_on_semantic"])
+        maximum_effective_log_ratio = float(
+            policy["maximum_effective_log_luminance_ratio"]
+        )
+        adjusted_alpha = self.torch.where(
+            c_mask,
+            self.torch.maximum(
+                alpha,
+                alpha.new_full((), minimum_alpha),
+            ),
+            alpha,
+        )
+        effective_strength = (
+            adjusted_alpha * float(residual_strength)
+        ).clamp_min(float(self.config["harmonization"]["epsilon"]))
+        required_raw_ratio = maximum_effective_log_ratio / effective_strength
+        adjusted_luminance = self.torch.where(
+            c_mask,
+            self.torch.minimum(log_luminance_ratio, required_raw_ratio),
+            log_luminance_ratio,
+        )
+        return adjusted_luminance, adjusted_alpha
 
     def _apply_relative_appearance(
         self,
@@ -811,6 +1425,291 @@ class BatchCompositor:
             )
         return output, tuple(metadata)
 
+    def measure_preobservation_appearance_support(
+        self,
+        composite: CompositeBatch,
+        scoring_results: tuple[dict[str, Any], ...],
+    ) -> tuple[dict[str, Any], ...]:
+        """Audit whether retained injected labels have visible donor support.
+
+        Measurements are taken before the stochastic local-luminance auxiliary
+        and before global observation.  Only retained pixels that came from an
+        injected semantic plane enter a denominator, so legacy annotated
+        background damage cannot make an otherwise valid injection fail.
+        """
+
+        if len(scoring_results) != len(composite.recipes):
+            raise ValueError("scoring and composite batch sizes differ")
+        policy = self.config["synthesis"]["label_consistency"][
+            "preobservation_appearance_support"
+        ]
+        delta_e_threshold = float(policy["delta_e_threshold"])
+        minimum_delta_e_support = float(
+            policy["minimum_eafd_delta_e_support_fraction"]
+        )
+        minimum_factor_delta_e_support = float(
+            policy["minimum_factor_delta_e_support_fraction"]
+        )
+        strength_thresholds = {
+            factor: float(policy["factor_strength_thresholds"][factor])
+            for factor in FACTORS
+        }
+        minimum_strength_support = float(
+            policy["minimum_factor_strength_support_fraction"]
+        )
+
+        with self.torch.inference_mode():
+            candidate_lab = _linear_rgb_to_lab_torch(composite.rgb_linear)
+            background_lab = _linear_rgb_to_lab_torch(
+                composite.background_linear
+            )
+            delta_e = self.torch.sqrt(
+                self.torch.sum(
+                    self.torch.square(candidate_lab - background_lab),
+                    dim=1,
+                ).clamp_min(0.0)
+            )
+            metadata: list[dict[str, Any]] = []
+            expected_shape = tuple(
+                int(value) for value in composite.rgb_linear.shape[-2:]
+            )
+            for sample_index, scoring in enumerate(scoring_results):
+                retained_values = np.asarray(
+                    scoring["retained_factor_masks"], dtype=bool
+                )
+                if retained_values.shape != (len(FACTORS), *expected_shape):
+                    raise ValueError(
+                        "retained factor masks and composite dimensions differ"
+                    )
+                retained = self.torch.from_numpy(retained_values).to(
+                    device=self.device,
+                    dtype=self.torch.bool,
+                )
+                retained_injected = (
+                    retained & composite.injected_factor_visible[sample_index]
+                )
+                retained_injected_eafd = retained_injected.any(dim=0)
+                retained_eafd_pixels = int(
+                    retained_injected_eafd.count_nonzero().item()
+                )
+                delta_e_values = delta_e[sample_index]
+                delta_e_supported_pixels = int(
+                    (
+                        retained_injected_eafd
+                        & (delta_e_values >= delta_e_threshold)
+                    )
+                    .count_nonzero()
+                    .item()
+                )
+                delta_e_accepted = _count_meets_fraction_floor(
+                    delta_e_supported_pixels,
+                    retained_eafd_pixels,
+                    minimum_delta_e_support,
+                )
+                if retained_eafd_pixels:
+                    retained_delta_e = (
+                        delta_e_values[retained_injected_eafd]
+                        .detach()
+                        .cpu()
+                        .numpy()
+                        .astype(np.float64, copy=False)
+                    )
+                    delta_e_quantiles = {
+                        "p10": float(np.quantile(retained_delta_e, 0.10)),
+                        "p50": float(np.quantile(retained_delta_e, 0.50)),
+                        "p90": float(np.quantile(retained_delta_e, 0.90)),
+                    }
+                else:
+                    delta_e_quantiles = {
+                        "p10": None,
+                        "p50": None,
+                        "p90": None,
+                    }
+
+                strength_factors: dict[str, dict[str, Any]] = {}
+                delta_e_factors: dict[str, dict[str, Any]] = {}
+                failing_strength_factors: list[str] = []
+                failing_delta_e_factors: list[str] = []
+                for factor_index, factor in enumerate(FACTORS):
+                    factor_support = retained_injected[factor_index]
+                    factor_pixels = int(factor_support.count_nonzero().item())
+                    factor_delta_e_supported_pixels = int(
+                        (
+                            factor_support
+                            & (delta_e_values >= delta_e_threshold)
+                        )
+                        .count_nonzero()
+                        .item()
+                    )
+                    factor_delta_e_accepted = (
+                        True
+                        if factor_pixels == 0
+                        else _count_meets_fraction_floor(
+                            factor_delta_e_supported_pixels,
+                            factor_pixels,
+                            minimum_factor_delta_e_support,
+                        )
+                    )
+                    factor_strength = composite.injected_factor_strength[
+                        sample_index, factor_index
+                    ]
+                    strength_threshold = strength_thresholds[factor]
+                    strength_supported_pixels = int(
+                        (
+                            factor_support
+                            & (factor_strength >= strength_threshold)
+                        )
+                        .count_nonzero()
+                        .item()
+                    )
+                    factor_strength_accepted = (
+                        True
+                        if factor_pixels == 0
+                        else _count_meets_fraction_floor(
+                            strength_supported_pixels,
+                            factor_pixels,
+                            minimum_strength_support,
+                        )
+                    )
+                    if factor_pixels:
+                        strength_values = (
+                            factor_strength[factor_support]
+                            .detach()
+                            .cpu()
+                            .numpy()
+                            .astype(np.float64, copy=False)
+                        )
+                        strength_statistics = {
+                            "mean": float(np.mean(strength_values)),
+                            "p10": float(np.quantile(strength_values, 0.10)),
+                            "p50": float(np.quantile(strength_values, 0.50)),
+                        }
+                    else:
+                        strength_statistics = {
+                            "mean": None,
+                            "p10": None,
+                            "p50": None,
+                        }
+                    if not factor_strength_accepted:
+                        failing_strength_factors.append(factor)
+                    if not factor_delta_e_accepted:
+                        failing_delta_e_factors.append(factor)
+                    strength_factors[factor] = {
+                        "strength_threshold": strength_threshold,
+                        "minimum_support_fraction": minimum_strength_support,
+                        "retained_injected_pixel_count": factor_pixels,
+                        "supported_pixel_count": strength_supported_pixels,
+                        "unsupported_pixel_count": (
+                            factor_pixels - strength_supported_pixels
+                        ),
+                        "support_fraction": (
+                            strength_supported_pixels / factor_pixels
+                            if factor_pixels
+                            else None
+                        ),
+                        **strength_statistics,
+                        "accepted": factor_strength_accepted,
+                    }
+                    delta_e_factors[factor] = {
+                        "threshold": delta_e_threshold,
+                        "minimum_support_fraction": (
+                            minimum_factor_delta_e_support
+                        ),
+                        "retained_injected_pixel_count": factor_pixels,
+                        "supported_pixel_count": (
+                            factor_delta_e_supported_pixels
+                        ),
+                        "unsupported_pixel_count": (
+                            factor_pixels - factor_delta_e_supported_pixels
+                        ),
+                        "support_fraction": (
+                            factor_delta_e_supported_pixels / factor_pixels
+                            if factor_pixels
+                            else None
+                        ),
+                        "accepted": factor_delta_e_accepted,
+                    }
+
+                factor_blend_accepted = not failing_strength_factors
+                factor_delta_e_accepted = not failing_delta_e_factors
+                failure_reasons: list[str] = []
+                if not delta_e_accepted:
+                    failure_reasons.append(
+                        "eafd_change_support_below_floor"
+                    )
+                if not factor_blend_accepted:
+                    failure_reasons.append(
+                        "factor_blend_support_below_floor"
+                    )
+                if not factor_delta_e_accepted:
+                    failure_reasons.append(
+                        "factor_delta_e_support_below_floor"
+                    )
+                metadata.append(
+                    {
+                        "policy_id": policy["policy_id"],
+                        "reference": (
+                            "retained_injected_clipped_composed_linear_vs_"
+                            "clean_background_linear"
+                        ),
+                        "observation_included": False,
+                        "local_luminance_included": False,
+                        "delta_e": {
+                            "color_space": "CIE_Lab_D65",
+                            "metric": "delta_e_76",
+                            "threshold": delta_e_threshold,
+                            "minimum_support_fraction": (
+                                minimum_delta_e_support
+                            ),
+                            "retained_injected_eafd_pixel_count": (
+                                retained_eafd_pixels
+                            ),
+                            "supported_pixel_count": (
+                                delta_e_supported_pixels
+                            ),
+                            "unsupported_pixel_count": (
+                                retained_eafd_pixels
+                                - delta_e_supported_pixels
+                            ),
+                            "support_fraction": (
+                                delta_e_supported_pixels
+                                / retained_eafd_pixels
+                                if retained_eafd_pixels
+                                else None
+                            ),
+                            **delta_e_quantiles,
+                            "accepted": delta_e_accepted,
+                        },
+                        "factor_blend_support": {
+                            "strength_definition": (
+                                "max_over_placements(semantic_x_clamp("
+                                "rotated_soft_alpha_x_residual_strength,0,1))"
+                            ),
+                            "factors": strength_factors,
+                            "failing_factors": failing_strength_factors,
+                            "accepted": factor_blend_accepted,
+                        },
+                        "factor_delta_e_support": {
+                            "color_space": "CIE_Lab_D65",
+                            "metric": "delta_e_76",
+                            "threshold": delta_e_threshold,
+                            "minimum_support_fraction": (
+                                minimum_factor_delta_e_support
+                            ),
+                            "factors": delta_e_factors,
+                            "failing_factors": failing_delta_e_factors,
+                            "accepted": factor_delta_e_accepted,
+                        },
+                        "failure_reasons": failure_reasons,
+                        "accepted": bool(
+                            delta_e_accepted
+                            and factor_blend_accepted
+                            and factor_delta_e_accepted
+                        ),
+                    }
+                )
+        return tuple(metadata)
+
     def finalize(
         self,
         composite: CompositeBatch,
@@ -821,9 +1720,10 @@ class BatchCompositor:
         Observation effects such as contrast (global mean) and blur can carry
         an otherwise clipped injection across the retained EAFD boundary.  We
         therefore observe the augmented composite and its untouched background
-        with the same deterministic recipe, then keep the composite result only
-        inside the retained EAFD union.  Outside the label, output pixels are
-        exactly the observed-background baseline.
+        with the same deterministic recipe.  The residual remains exactly zero
+        outside the retained EAFD union and is cosine-feathered only where that
+        union reaches the sealed recipient specimen boundary, preventing the
+        conservative score denominator from becoming a visible RGB seam.
         """
 
         with self.torch.inference_mode():
@@ -845,27 +1745,166 @@ class BatchCompositor:
                 composite.recipes,
             )
             observed = observed_candidate.clone()
-            observation_clip_metadata: list[dict[str, int]] = []
+            observation_clip_metadata: list[dict[str, Any]] = []
+            recipient_feather_policy = self.config["synthesis"][
+                "label_consistency"
+            ]["recipient_surface_appearance_feather"]
+            recipient_feather_width_fraction = float(
+                recipient_feather_policy[
+                    "width_fraction_of_min_output_dimension"
+                ]
+            )
+            recipient_feather_width = max(
+                1.0,
+                min(composite.surface_mask.shape[-2:])
+                * recipient_feather_width_fraction,
+            )
+            postseal_delta_e_threshold = float(
+                recipient_feather_policy["delta_e_threshold"]
+            )
+            postseal_minimum_eafd_support = float(
+                recipient_feather_policy[
+                    "minimum_eafd_delta_e_support_fraction"
+                ]
+            )
+            postseal_minimum_factor_support = float(
+                recipient_feather_policy[
+                    "minimum_factor_delta_e_support_fraction"
+                ]
+            )
             for index, scoring in enumerate(scoring_results):
                 retained_values = np.asarray(scoring["eafd_mask"], dtype=bool)
                 retained = self.torch.from_numpy(retained_values).to(
                     device=self.device,
                     dtype=self.torch.bool,
                 )
+                recipient_feather_values = _recipient_surface_inner_feather(
+                    composite.surface_mask[index].detach().cpu().numpy(),
+                    width_pixels=recipient_feather_width,
+                )
+                recipient_feather = self.torch.from_numpy(
+                    recipient_feather_values
+                ).to(device=self.device, dtype=observed.dtype)
+                retained_feather = (
+                    retained.to(dtype=observed.dtype) * recipient_feather
+                )
                 difference = self.torch.any(
                     observed_candidate[index] != observed_background[index],
                     dim=0,
                 )
                 outside_before = difference & ~retained
+                blended = (
+                    observed_background[index]
+                    + retained_feather[None]
+                    * (
+                        observed_candidate[index]
+                        - observed_background[index]
+                    )
+                ).clamp(0.0, 1.0)
                 observed[index] = self.torch.where(
-                    retained[None],
-                    observed_candidate[index],
-                    observed_background[index],
+                    retained[None], blended, observed_background[index]
                 )
                 outside_after = self.torch.any(
                     observed[index] != observed_background[index],
                     dim=0,
                 ) & ~retained
+                feathered = retained & (recipient_feather < 1.0)
+                # Measure the exact 8-bit-visible result that will be written,
+                # not the stronger pre-observation tensor used by the retry
+                # gate above.  Small rim-touching C patches therefore cannot
+                # silently keep a positive label after boundary feathering has
+                # made them visually disappear.
+                quantized_observed = (
+                    self.torch.round(observed[index] * 255.0) / 255.0
+                )
+                quantized_background = (
+                    self.torch.round(observed_background[index] * 255.0)
+                    / 255.0
+                )
+                observed_lab = _linear_rgb_to_lab_torch(
+                    _srgb_to_linear_torch(quantized_observed)
+                )
+                background_lab = _linear_rgb_to_lab_torch(
+                    _srgb_to_linear_torch(quantized_background)
+                )
+                postseal_delta_e = self.torch.linalg.vector_norm(
+                    observed_lab - background_lab,
+                    dim=0,
+                )
+                retained_factor_values = np.asarray(
+                    scoring["retained_factor_masks"], dtype=bool
+                )
+                retained_factors = self.torch.from_numpy(
+                    retained_factor_values
+                ).to(device=self.device, dtype=self.torch.bool)
+                retained_injected = (
+                    retained_factors
+                    & composite.injected_factor_visible[index]
+                )
+                retained_injected_union = retained_injected.any(dim=0)
+                union_pixels = int(
+                    retained_injected_union.count_nonzero().item()
+                )
+                union_supported = int(
+                    (
+                        retained_injected_union
+                        & (postseal_delta_e >= postseal_delta_e_threshold)
+                    ).count_nonzero().item()
+                )
+                union_accepted = (
+                    True
+                    if union_pixels == 0
+                    else _count_meets_fraction_floor(
+                        union_supported,
+                        union_pixels,
+                        postseal_minimum_eafd_support,
+                    )
+                )
+                factor_support: dict[str, dict[str, Any]] = {}
+                failing_factors: list[str] = []
+                for factor_index, factor in enumerate(FACTORS):
+                    factor_mask = retained_injected[factor_index]
+                    factor_pixels = int(factor_mask.count_nonzero().item())
+                    supported = int(
+                        (
+                            factor_mask
+                            & (postseal_delta_e >= postseal_delta_e_threshold)
+                        ).count_nonzero().item()
+                    )
+                    factor_accepted = (
+                        True
+                        if factor_pixels == 0
+                        else _count_meets_fraction_floor(
+                            supported,
+                            factor_pixels,
+                            postseal_minimum_factor_support,
+                        )
+                    )
+                    if not factor_accepted:
+                        failing_factors.append(factor)
+                    factor_support[factor] = {
+                        "retained_injected_pixel_count": factor_pixels,
+                        "supported_pixel_count": supported,
+                        "unsupported_pixel_count": factor_pixels - supported,
+                        "support_fraction": (
+                            supported / factor_pixels if factor_pixels else None
+                        ),
+                        "feathered_pixel_count": int(
+                            (
+                                factor_mask & (recipient_feather < 1.0)
+                            ).count_nonzero().item()
+                        ),
+                        "accepted": factor_accepted,
+                    }
+                postseal_failure_reasons: list[str] = []
+                if not union_accepted:
+                    postseal_failure_reasons.append(
+                        "postseal_eafd_delta_e_support_below_floor"
+                    )
+                if failing_factors:
+                    postseal_failure_reasons.append(
+                        "postseal_factor_delta_e_support_below_floor"
+                    )
                 observation_clip_metadata.append(
                     {
                         "post_observation_preseal_outside_retained_eafd_pixel_count": int(
@@ -874,6 +1913,60 @@ class BatchCompositor:
                         "post_observation_postseal_outside_retained_eafd_pixel_count": int(
                             outside_after.count_nonzero().item()
                         ),
+                        "recipient_surface_boundary_feather": {
+                            "policy_id": str(
+                                recipient_feather_policy["policy_id"]
+                            ),
+                            "width_pixels": recipient_feather_width,
+                            "width_fraction_of_min_output_dimension": (
+                                recipient_feather_width_fraction
+                            ),
+                            "retained_eafd_feathered_pixel_count": int(
+                                feathered.count_nonzero().item()
+                            ),
+                            "minimum_retained_weight": (
+                                float(recipient_feather[retained].min().item())
+                                if bool(retained.any())
+                                else None
+                            ),
+                            "maximum_retained_weight": (
+                                float(recipient_feather[retained].max().item())
+                                if bool(retained.any())
+                                else None
+                            ),
+                            "postseal_8bit_delta_e": {
+                                "color_space": "CIE_Lab_D65",
+                                "metric": "delta_e_76",
+                                "threshold": postseal_delta_e_threshold,
+                                "minimum_eafd_support_fraction": (
+                                    postseal_minimum_eafd_support
+                                ),
+                                "minimum_factor_support_fraction": (
+                                    postseal_minimum_factor_support
+                                ),
+                                "retained_injected_eafd_pixel_count": (
+                                    union_pixels
+                                ),
+                                "supported_pixel_count": union_supported,
+                                "unsupported_pixel_count": (
+                                    union_pixels - union_supported
+                                ),
+                                "support_fraction": (
+                                    union_supported / union_pixels
+                                    if union_pixels
+                                    else None
+                                ),
+                                "factors": factor_support,
+                                "failing_factors": failing_factors,
+                                "accepted": bool(
+                                    union_accepted and not failing_factors
+                                ),
+                            },
+                            "failure_reasons": postseal_failure_reasons,
+                            "accepted": bool(
+                                union_accepted and not failing_factors
+                            ),
+                        },
                     }
                 )
             metadata = tuple(
@@ -960,6 +2053,21 @@ class BatchCompositor:
             maximum_slots = max(
                 (len(recipe.placements) for recipe in recipes_tuple), default=0
             )
+            transformed_source_specimen_domains = torch.zeros(
+                (
+                    len(recipes_tuple),
+                    maximum_slots,
+                    height,
+                    width,
+                ),
+                dtype=torch.bool,
+                device=self.device,
+            )
+            transformed_source_specimen_domain_present = torch.zeros(
+                (len(recipes_tuple), maximum_slots),
+                dtype=torch.bool,
+                device=self.device,
+            )
             threshold = float(
                 self.config["synthesis"]["occlusion_alpha_threshold"]
             )
@@ -970,24 +2078,54 @@ class BatchCompositor:
                         placement = recipe.placements[slot]
                         grouped[int(placement.roi_size)].append((batch_index, placement))
                 for roi_size, entries in grouped.items():
-                    luminance, chroma, alpha, semantic = self._rotate_bucket(
+                    (
+                        luminance,
+                        chroma,
+                        alpha,
+                        semantic,
+                        specimen_domain,
+                        canvas_size,
+                    ) = self._rotate_bucket(
                         [entry[1].asset_id for entry in entries],
                         [entry[1].rotation_degrees for entry in entries],
                         roi_size,
                     )
                     for local_index, (batch_index, placement) in enumerate(entries):
-                        center_x = int(round(placement.center_x_fraction * (width - 1)))
-                        center_y = int(round(placement.center_y_fraction * (height - 1)))
-                        x0 = center_x - roi_size // 2
-                        y0 = center_y - roi_size // 2
-                        x1, y1 = x0 + roi_size, y0 + roi_size
+                        is_surface_atlas = placement.asset_kind == "surface_atlas"
+                        if is_surface_atlas:
+                            transformed_source_specimen_domain_present[
+                                batch_index, slot
+                            ] = True
+                        x0, _, _ = _centered_canvas_axis_placement(
+                            placement.center_x_fraction,
+                            width,
+                            canvas_size,
+                        )
+                        y0, _, _ = _centered_canvas_axis_placement(
+                            placement.center_y_fraction,
+                            height,
+                            canvas_size,
+                        )
+                        x1, y1 = x0 + canvas_size, y0 + canvas_size
                         source_x0, source_y0 = max(0, -x0), max(0, -y0)
-                        source_x1 = roi_size - max(0, x1 - width)
-                        source_y1 = roi_size - max(0, y1 - height)
+                        source_x1 = canvas_size - max(0, x1 - width)
+                        source_y1 = canvas_size - max(0, y1 - height)
                         target_x0, target_y0 = max(0, x0), max(0, y0)
                         target_x1, target_y1 = min(width, x1), min(height, y1)
                         if target_x0 >= target_x1 or target_y0 >= target_y1:
                             continue
+                        if is_surface_atlas:
+                            transformed_source_specimen_domains[
+                                batch_index,
+                                slot,
+                                target_y0:target_y1,
+                                target_x0:target_x1,
+                            ] = specimen_domain[
+                                local_index,
+                                0,
+                                source_y0:source_y1,
+                                source_x0:source_x1,
+                            ]
                         target_surface = surface[
                             batch_index, target_y0:target_y1, target_x0:target_x1
                         ]
@@ -1073,6 +2211,17 @@ class BatchCompositor:
                             source_y0:source_y1,
                             source_x0:source_x1,
                         ]
+                        local_luminance, local_alpha = (
+                            self._apply_c_factor_patch_visibility_floor(
+                                placement.asset_id,
+                                local_luminance,
+                                local_alpha,
+                                local_semantic,
+                                residual_strength=float(
+                                    placement.residual_strength
+                                ),
+                            )
+                        )
                         harmonized = self._apply_relative_appearance(
                             target_base,
                             local_luminance,
@@ -1122,4 +2271,10 @@ class BatchCompositor:
                 verified_clean=verified_clean,
                 source_factor_scores=source_factor_scores,
                 visible_source_factor_scores=visible_source_factor_scores,
+                transformed_source_specimen_domains=(
+                    transformed_source_specimen_domains
+                ),
+                transformed_source_specimen_domain_present=(
+                    transformed_source_specimen_domain_present
+                ),
             )

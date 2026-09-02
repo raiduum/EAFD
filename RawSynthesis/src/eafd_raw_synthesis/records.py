@@ -139,18 +139,32 @@ class AssetRecord:
     source_specimen_area_fraction: float
     semantic_pixel_counts: dict[str, int]
     overlap_fractions: dict[str, float]
-    # Geometry audit fields persisted by the v6 donor-bank contract.  They
-    # describe the normalized primary plane actually consumed by synthesis,
-    # rather than an approximation from the source-resolution bounding box.
+    # Geometry audit fields introduced by v8 and retained by the v9/v10
+    # contracts. They describe the normalized primary plane actually consumed
+    # by synthesis, rather than an approximation from the source-resolution
+    # bounding box.
     normalized_primary_support_fraction: float
     normalized_semantic_pixel_counts: dict[str, int]
     normalized_semantic_union_pixel_count: int
+    normalized_semantic_union_maximum_axis_aligned_boundary_run_fraction: float
+    normalized_semantic_union_maximum_rotation_invariant_straight_boundary_fraction: float
     primary_normalized_frame_maximum_run_fraction: float
     transfer_crop_xyxy: tuple[int, int, int, int]
     transfer_zoom_factor: float
     surface_transfer_applied: bool
     transfer_geometry_policy_id: str
     transfer_geometry_sha256: str
+    # v9 introduced a conservative compact-and-thin donor guard. Defaults keep
+    # focused unit-test records concise; persisted v10 banks attest these fields.
+    normalized_semantic_union_compactness: float = 0.0
+    normalized_semantic_union_feret_over_mean_interior_thickness: float = 0.0
+    normalized_semantic_union_robust_straight_boundary_fraction: float = 0.0
+    normalized_semantic_union_oriented_aspect_ratio: float = 1.0
+    normalized_semantic_union_solidity: float = 0.0
+    normalized_semantic_union_convexity: float = 0.0
+    normalized_semantic_union_maximum_convexity_defect_depth_over_feret: float = (
+        0.0
+    )
     # The v5 bank persists source dataset/image identity. Bank and source-asset
     # IDs remain runtime bindings so independently prepared banks can be routed
     # together without rewriting either bank on disk.
