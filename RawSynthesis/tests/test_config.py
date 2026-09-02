@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import copy
 import unittest
+from pathlib import Path
 
-from eafd_raw_synthesis.config import DEFAULT_CONFIG, validate_config
+import yaml
+
+from eafd_raw_synthesis.config import DEFAULT_CONFIG, load_config, validate_config
 from eafd_raw_synthesis.errors import ConfigurationError
 
 
@@ -65,6 +68,37 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
                 config = self._retention_config()
                 config["synthesis"]["output_image_format"] = value
                 validate_config(config)
+
+    def test_public_defaults_hide_locked_legacy_noop_controls(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        public_path = root / "configs" / "default.yaml"
+        resource_path = (
+            root
+            / "src"
+            / "eafd_raw_synthesis"
+            / "resources"
+            / "default.yaml"
+        )
+        self.assertEqual(public_path.read_bytes(), resource_path.read_bytes())
+        public = yaml.safe_load(public_path.read_text(encoding="utf-8"))
+        targets = public["synthesis"]["retention_targets"]
+        self.assertNotIn("semantic_density_weight_power", targets)
+        self.assertNotIn("surface_target_scale_fractions", targets)
+        self.assertNotIn("prefer_same_source_companion", targets)
+        self.assertNotIn(
+            "surface_asset_maximum_effective_linear_magnification",
+            targets,
+        )
+        self.assertNotIn(
+            "composite_asset_probability",
+            public["synthesis"],
+        )
+        self.assertEqual(
+            set(public["assets"]["grouping_gap_pixels"]),
+            {"C"},
+        )
+        self.assertNotIn("surface_transfer_geometry", public["assets"])
+        self.assertEqual(load_config(public_path), DEFAULT_CONFIG)
 
     def test_retention_target_defaults_and_label_policy_are_fixed(self) -> None:
         config = self._retention_config()
@@ -497,36 +531,25 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ConfigurationError):
                 validate_config(config)
 
-    def test_surface_target_scale_plan_is_validated(self) -> None:
-        valid_plans = (
+    def test_legacy_local_surface_scale_plan_is_compatibility_locked(self) -> None:
+        alternative_plans = (
             ([0.25, 0.50], [0.25, 0.75]),
             ([0.125, 0.25, 0.50], [0.0, 0.5, 0.5]),
-        )
-        for scales, probabilities in valid_plans:
-            config = self._retention_config()
-            targets = config["synthesis"]["retention_targets"]
-            targets["surface_target_scale_fractions"] = scales
-            targets["surface_target_scale_probabilities"] = probabilities
-            validate_config(config)
-
-        invalid_plans = (
             ([0.25], [1.0]),
-            ([0.25, 0.25], [0.5, 0.5]),
-            ([0.50, 0.25], [0.5, 0.5]),
-            ([0.0, 0.25], [0.5, 0.5]),
-            ([0.25, 1.01], [0.5, 0.5]),
-            ([0.25, 0.50], [0.5]),
-            ([0.25, 0.50], [-0.1, 1.1]),
-            ([0.25, 0.50], [0.4, 0.5]),
         )
-        for scales, probabilities in invalid_plans:
+        for scales, probabilities in alternative_plans:
             config = self._retention_config()
             targets = config["synthesis"]["retention_targets"]
             targets["surface_target_scale_fractions"] = scales
             targets["surface_target_scale_probabilities"] = probabilities
-            with self.subTest(scales=scales, probabilities=probabilities):
-                with self.assertRaises(ConfigurationError):
-                    validate_config(config)
+            with (
+                self.subTest(scales=scales, probabilities=probabilities),
+                self.assertRaisesRegex(
+                    ConfigurationError,
+                    "legacy local-surface retention overrides",
+                ),
+            ):
+                validate_config(config)
 
     def test_surface_area_periphery_and_coupling_controls_are_bounded(self) -> None:
         scalar_cases = (
@@ -691,19 +714,29 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
                 with self.assertRaises(ConfigurationError):
                     validate_config(config)
 
-    def test_probabilities_and_overlap_are_bounded(self) -> None:
-        for value in (-0.1, 1.1, True, float("nan"), "invalid"):
+    def test_legacy_composite_and_overlap_controls_are_locked(self) -> None:
+        for value in (0.0, 0.5, 1.0, True, float("nan"), "invalid"):
             config = copy.deepcopy(DEFAULT_CONFIG)
             config["synthesis"]["composite_asset_probability"] = value
             with self.subTest(kind="composite", value=value):
                 with self.assertRaises(ConfigurationError):
                     validate_config(config)
-        for value in (0.0, -0.1, 1.1, True, float("nan"), "invalid"):
+        for value in (0.0, 0.5, 1.0, True, float("nan"), "invalid"):
             config = copy.deepcopy(DEFAULT_CONFIG)
             config["assets"]["overlap_semantic_fraction"] = value
             with self.subTest(kind="overlap", value=value):
                 with self.assertRaises(ConfigurationError):
                     validate_config(config)
+
+        config = copy.deepcopy(DEFAULT_CONFIG)
+        config["assets"]["grouping_gap_pixels"]["F"] = 9
+        with self.assertRaisesRegex(ConfigurationError, "legacy F/G/D local"):
+            validate_config(config)
+
+        config = copy.deepcopy(DEFAULT_CONFIG)
+        config["assets"]["surface_transfer_geometry"]["maximum_zoom"] = 1.5
+        with self.assertRaisesRegex(ConfigurationError, "legacy local-surface"):
+            validate_config(config)
 
     def test_maximum_assets_per_factor_per_source_is_positive_integer(self) -> None:
         for value in (0, -1, 1.5, True, float("inf"), "invalid"):

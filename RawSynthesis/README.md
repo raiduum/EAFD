@@ -260,6 +260,14 @@ The default `samples_per_background` is 10. If the available Normal count makes
 capacity smaller than 1,000, raise it in a version-4 YAML override and pass the
 same file with `--config` before `generate`.
 
+The public default YAML exposes only controls that affect the v0.10 atlas or
+local-C pipeline. Legacy local F/G/D patch-selection, multi-slot scale,
+periphery/coupling, composite-patch, and tight-crop fields are intentionally
+omitted. The resolver retains their historical constants internally only so
+existing v0.10 bank, recipe, and RNG fingerprints remain stable; attempting to
+override one is a configuration error. Remove such fields when migrating a
+copied v0.9-era configuration.
+
 ## Scale to 100,000 images
 
 First review the 1,000-image validation set and its `run_summary.json`. For the

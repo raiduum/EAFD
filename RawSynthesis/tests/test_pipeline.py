@@ -13,6 +13,7 @@ import numpy as np
 
 from eafd_raw_synthesis.assets import asset_bank_fingerprint, build_asset_bank
 from eafd_raw_synthesis.config import load_config, validate_config
+from eafd_raw_synthesis.constants import SPECIMEN_ROI_POLICY
 from eafd_raw_synthesis.errors import InputContractError
 from eafd_raw_synthesis.indexer import index_raw_folder
 from eafd_raw_synthesis.pipeline import (
@@ -30,6 +31,7 @@ from eafd_raw_synthesis.recipe import (
     RetentionTarget,
     SampleRecipe,
 )
+from eafd_raw_synthesis.utils import stable_digest
 
 from helpers import write_complete_sample
 
@@ -840,6 +842,31 @@ class LabelConsistencyRetryTests(unittest.TestCase):
 
     def test_retry_cap_changes_output_identity_not_candidate_stream(self) -> None:
         first = load_config()
+        self.assertEqual(
+            _recipe_config_fingerprint(first),
+            "ef71b784ca922128c13ed195bde9b24731ac791bb7e7e553f9e5501c30ebaef6",
+        )
+        self.assertEqual(
+            _composition_recipe_config_fingerprint(first),
+            "bfb0034ba5cc508aef86d59698ee6518fbfa59bdbc48987db17e357eb2939770",
+        )
+        self.assertEqual(
+            stable_digest(
+                {
+                    "assets": first["assets"],
+                    "appearance_encoding": {
+                        "mode": first["harmonization"]["mode"],
+                        "epsilon": first["harmonization"]["epsilon"],
+                        "shadow_chroma_floor": first["harmonization"][
+                            "shadow_chroma_floor"
+                        ],
+                    },
+                    "scoring": first["scoring"],
+                    "specimen_roi": SPECIMEN_ROI_POLICY,
+                }
+            ),
+            "a88aeeb5733e4c87ef48a38d04d24626f2e5401c6d364b6bc5aa008c657d0dcc",
+        )
         second = load_config()
         second["synthesis"]["label_consistency"][
             "max_inject_attempts"
@@ -1435,9 +1462,8 @@ class PipelineSmokeTests(unittest.TestCase):
                 factor_masks={"C": retained_low_c},
                 c_score=0.30,
             )
-            # C_ONLY permits one or two local C factors.  Supply two eligible
-            # non-self donors so the strict v10 profile-capacity contract is
-            # satisfied regardless of the deterministic sampled count.
+            # Keep a second eligible non-self donor so this end-to-end fixture
+            # still exercises deterministic choice among multiple C assets.
             write_complete_sample(
                 raw,
                 "0_1_3",

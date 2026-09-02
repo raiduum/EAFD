@@ -17,21 +17,9 @@ assets:
   feather_pixels: 2.0
   grouping_gap_pixels:
     C: 1
-    F: 8
-    G: 8
-    D: 6
   minimum_pixels:
     C: 8
-    F: 32
-    G: 32
-    D: 24
   maximum_assets_per_factor_per_source: 32
-  semantic_companion_policy: intersecting_component_iou_v1
-  overlap_semantic_fraction: 0.35
-  surface_transfer_geometry:
-    policy_id: semantic_union_tight_crop_max2x_v1
-    safety_border_pixels: 4
-    maximum_zoom: 2.0
 
 harmonization:
   mode: relative_log_luminance_chroma_v1
@@ -68,7 +56,6 @@ synthesis:
   samples_per_background: 10
   max_injected_assets: 2
   avoid_self_donor: true
-  composite_asset_probability: 0.35
   recipe_probabilities:
     inject: 0.95
     no_injection: 0.05
@@ -107,54 +94,11 @@ synthesis:
       F: 0.25
       G: 0.40
       D: 0.35
-    semantic_density_weight_power: 0.0
     surface_asset_locality_policy_id: whole_specimen_surface_atlas_v1
-    surface_asset_minimum_normalized_primary_support_fraction:
-      F: 0.20
-      G: 0.20
-      D: 0.10
-    surface_asset_maximum_source_specimen_area_fraction: 0.10
-    surface_asset_maximum_source_dimension_fraction: 0.50
-    surface_asset_maximum_semantic_bbox_fraction: 0.25
-    surface_asset_maximum_content_edge_run_fraction: 0.20
-    surface_asset_maximum_axis_aligned_boundary_run_fraction: 0.10
-    surface_asset_maximum_rotation_invariant_straight_boundary_fraction: 0.11
-    surface_asset_maximum_robust_straight_boundary_fraction: 0.35
-    surface_asset_compact_thin_guard_minimum_compactness: 15.0
-    surface_asset_compact_thin_guard_minimum_feret_over_mean_interior_thickness: 23.5
-    surface_asset_maximum_effective_linear_magnification: 2.5
-    surface_asset_primitive_guard_minimum_effective_linear_magnification: 2.0
-    surface_asset_capsule_guard_maximum_compactness: 5.0
-    surface_asset_capsule_guard_minimum_oriented_aspect_ratio: 2.2
-    surface_asset_capsule_guard_minimum_solidity: 0.695
-    surface_asset_capsule_guard_minimum_convexity: 0.65
-    surface_asset_u_guard_maximum_compactness: 6.0
-    surface_asset_u_guard_minimum_solidity: 0.60
-    surface_asset_u_guard_maximum_solidity: 0.75
-    surface_asset_u_guard_minimum_convexity: 0.55
-    surface_asset_u_guard_minimum_convexity_defect_depth_over_feret: 0.22
-    surface_asset_u_guard_minimum_oriented_aspect_ratio: 1.6
-    surface_asset_ribbon_guard_minimum_oriented_aspect_ratio: 4.0
-    surface_asset_ribbon_guard_minimum_solidity: 0.60
-    surface_asset_ribbon_guard_minimum_feret_over_mean_interior_thickness: 15.0
-    surface_asset_thin_d_guard_minimum_compactness: 11.0
-    surface_asset_thin_d_guard_minimum_feret_over_mean_interior_thickness: 26.0
-    surface_target_minimum_total_roi_area_fraction_by_factor:
-      F: 0.75
-      G: 0.75
-      D: 0.40
-    surface_target_minimum_center_distance_fraction: 0.18
     asset_count_by_profile:
       C_ONLY: [1, 2]
       C_WITH_SURFACE: [1, 1]
       SURFACE_ONLY: [1, 1]
-    surface_target_scale_fractions: [0.25, 0.375, 0.50]
-    surface_target_scale_probabilities: [0.10, 0.60, 0.30]
-    surface_target_periphery_probability: 0.35
-    surface_target_periphery_band_fraction: 0.25
-    c_surface_spatial_coupling_probability: 0.60
-    c_surface_spatial_coupling_distance_fraction: [0.02, 0.16]
-    prefer_same_source_companion: true
   label_consistency:
     policy_id: retry_inject_until_retention_appearance_and_atlas_alignment_v10
     max_inject_attempts: 32

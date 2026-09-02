@@ -148,13 +148,7 @@ class GeometryDiversityTests(unittest.TestCase):
         self,
     ) -> None:
         config = load_config()
-        targets = config["synthesis"]["retention_targets"]
         _force_profile(config, "SURFACE_ONLY")
-        targets["surface_target_scale_fractions"] = [0.25, 0.50]
-        targets["surface_target_scale_probabilities"] = [1.0, 0.0]
-        targets[
-            "surface_target_minimum_total_roi_area_fraction_by_factor"
-        ]["G"] = 0.75
         validate_config(config)
         sampler = _sampler(config, _assets("G"), _elliptical_specimen_roi())
 

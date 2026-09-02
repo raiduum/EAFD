@@ -14,6 +14,61 @@ from .constants import (
     FACTORS,
 )
 from .errors import ConfigurationError
+from .utils import stable_digest
+
+
+# These fields were user-tunable local F/G/D patch-selection controls before
+# the v0.10 whole-specimen atlas contract.  They remain in the resolved config
+# at their historical values solely to preserve existing recipe fingerprints
+# and deterministic RNG namespaces.  They are deliberately absent from the
+# public YAML and validation rejects any attempted override.
+_LEGACY_LOCAL_SURFACE_COMPATIBILITY: dict[str, Any] = {
+    "semantic_density_weight_power": 0.0,
+    "surface_asset_minimum_normalized_primary_support_fraction": {
+        "F": 0.20,
+        "G": 0.20,
+        "D": 0.10,
+    },
+    "surface_asset_maximum_source_specimen_area_fraction": 0.10,
+    "surface_asset_maximum_source_dimension_fraction": 0.50,
+    "surface_asset_maximum_semantic_bbox_fraction": 0.25,
+    "surface_asset_maximum_content_edge_run_fraction": 0.20,
+    "surface_asset_maximum_axis_aligned_boundary_run_fraction": 0.10,
+    "surface_asset_maximum_rotation_invariant_straight_boundary_fraction": 0.11,
+    "surface_asset_maximum_robust_straight_boundary_fraction": 0.35,
+    "surface_asset_compact_thin_guard_minimum_compactness": 15.0,
+    "surface_asset_compact_thin_guard_minimum_feret_over_mean_interior_thickness": 23.5,
+    "surface_asset_maximum_effective_linear_magnification": 2.5,
+    "surface_asset_primitive_guard_minimum_effective_linear_magnification": 2.0,
+    "surface_asset_capsule_guard_maximum_compactness": 5.0,
+    "surface_asset_capsule_guard_minimum_oriented_aspect_ratio": 2.2,
+    "surface_asset_capsule_guard_minimum_solidity": 0.695,
+    "surface_asset_capsule_guard_minimum_convexity": 0.65,
+    "surface_asset_u_guard_maximum_compactness": 6.0,
+    "surface_asset_u_guard_minimum_solidity": 0.60,
+    "surface_asset_u_guard_maximum_solidity": 0.75,
+    "surface_asset_u_guard_minimum_convexity": 0.55,
+    "surface_asset_u_guard_minimum_convexity_defect_depth_over_feret": 0.22,
+    "surface_asset_u_guard_minimum_oriented_aspect_ratio": 1.6,
+    "surface_asset_ribbon_guard_minimum_oriented_aspect_ratio": 4.0,
+    "surface_asset_ribbon_guard_minimum_solidity": 0.60,
+    "surface_asset_ribbon_guard_minimum_feret_over_mean_interior_thickness": 15.0,
+    "surface_asset_thin_d_guard_minimum_compactness": 11.0,
+    "surface_asset_thin_d_guard_minimum_feret_over_mean_interior_thickness": 26.0,
+    "surface_target_minimum_total_roi_area_fraction_by_factor": {
+        "F": 0.75,
+        "G": 0.75,
+        "D": 0.40,
+    },
+    "surface_target_minimum_center_distance_fraction": 0.18,
+    "surface_target_scale_fractions": [0.25, 0.375, 0.50],
+    "surface_target_scale_probabilities": [0.10, 0.60, 0.30],
+    "surface_target_periphery_probability": 0.35,
+    "surface_target_periphery_band_fraction": 0.25,
+    "c_surface_spatial_coupling_probability": 0.60,
+    "c_surface_spatial_coupling_distance_fraction": [0.02, 0.16],
+    "prefer_same_source_companion": True,
+}
 
 
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -133,57 +188,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
                 "G": 0.40,
                 "D": 0.35,
             },
-            "semantic_density_weight_power": 0.0,
+            **copy.deepcopy(_LEGACY_LOCAL_SURFACE_COMPATIBILITY),
             "surface_asset_locality_policy_id": "whole_specimen_surface_atlas_v1",
-            "surface_asset_minimum_normalized_primary_support_fraction": {
-                "F": 0.20,
-                "G": 0.20,
-                "D": 0.10,
-            },
-            "surface_asset_maximum_source_specimen_area_fraction": 0.10,
-            "surface_asset_maximum_source_dimension_fraction": 0.50,
-            "surface_asset_maximum_semantic_bbox_fraction": 0.25,
-            "surface_asset_maximum_content_edge_run_fraction": 0.20,
-            "surface_asset_maximum_axis_aligned_boundary_run_fraction": 0.10,
-            "surface_asset_maximum_rotation_invariant_straight_boundary_fraction": 0.11,
-            "surface_asset_maximum_robust_straight_boundary_fraction": 0.35,
-            "surface_asset_compact_thin_guard_minimum_compactness": 15.0,
-            "surface_asset_compact_thin_guard_minimum_feret_over_mean_interior_thickness": 23.5,
-            "surface_asset_maximum_effective_linear_magnification": 2.5,
-            "surface_asset_primitive_guard_minimum_effective_linear_magnification": 2.0,
-            "surface_asset_capsule_guard_maximum_compactness": 5.0,
-            "surface_asset_capsule_guard_minimum_oriented_aspect_ratio": 2.2,
-            "surface_asset_capsule_guard_minimum_solidity": 0.695,
-            "surface_asset_capsule_guard_minimum_convexity": 0.65,
-            "surface_asset_u_guard_maximum_compactness": 6.0,
-            "surface_asset_u_guard_minimum_solidity": 0.60,
-            "surface_asset_u_guard_maximum_solidity": 0.75,
-            "surface_asset_u_guard_minimum_convexity": 0.55,
-            "surface_asset_u_guard_minimum_convexity_defect_depth_over_feret": 0.22,
-            "surface_asset_u_guard_minimum_oriented_aspect_ratio": 1.6,
-            "surface_asset_ribbon_guard_minimum_oriented_aspect_ratio": 4.0,
-            "surface_asset_ribbon_guard_minimum_solidity": 0.60,
-            "surface_asset_ribbon_guard_minimum_feret_over_mean_interior_thickness": 15.0,
-            "surface_asset_thin_d_guard_minimum_compactness": 11.0,
-            "surface_asset_thin_d_guard_minimum_feret_over_mean_interior_thickness": 26.0,
-            "surface_target_minimum_total_roi_area_fraction_by_factor": {
-                "F": 0.75,
-                "G": 0.75,
-                "D": 0.40,
-            },
-            "surface_target_minimum_center_distance_fraction": 0.18,
             "asset_count_by_profile": {
                 "C_ONLY": [1, 2],
                 "C_WITH_SURFACE": [1, 1],
                 "SURFACE_ONLY": [1, 1],
             },
-            "surface_target_scale_fractions": [0.25, 0.375, 0.50],
-            "surface_target_scale_probabilities": [0.10, 0.60, 0.30],
-            "surface_target_periphery_probability": 0.35,
-            "surface_target_periphery_band_fraction": 0.25,
-            "c_surface_spatial_coupling_probability": 0.60,
-            "c_surface_spatial_coupling_distance_fraction": [0.02, 0.16],
-            "prefer_same_source_companion": True,
         },
         "label_consistency": {
             "policy_id": "retry_inject_until_retention_appearance_and_atlas_alignment_v10",
@@ -350,50 +361,51 @@ def validate_config(config: dict[str, Any]) -> None:
             raise ConfigurationError(f"assets.{key} must define C/F/G/D")
         if any(int(value) < 0 for value in assets[key].values()):
             raise ConfigurationError(f"assets.{key} values cannot be negative")
+    legacy_surface_region_controls = {
+        "grouping_gap_pixels": {
+            factor: assets["grouping_gap_pixels"][factor]
+            for factor in ("F", "G", "D")
+        },
+        "minimum_pixels": {
+            factor: assets["minimum_pixels"][factor]
+            for factor in ("F", "G", "D")
+        },
+    }
+    expected_legacy_surface_region_controls = {
+        "grouping_gap_pixels": {"F": 8, "G": 8, "D": 6},
+        "minimum_pixels": {"F": 32, "G": 32, "D": 24},
+    }
+    if stable_digest(legacy_surface_region_controls) != stable_digest(
+        expected_legacy_surface_region_controls
+    ):
+        raise ConfigurationError(
+            "v0.10 whole-specimen atlases do not support legacy F/G/D local "
+            "region overrides; remove those fields from the user config"
+        )
     if assets.get("semantic_companion_policy") != (
         "intersecting_component_iou_v1"
     ):
         raise ConfigurationError("unsupported semantic companion policy")
-    if isinstance(assets.get("overlap_semantic_fraction"), bool):
+    if stable_digest(assets.get("overlap_semantic_fraction")) != stable_digest(
+        0.35
+    ):
         raise ConfigurationError(
-            "assets.overlap_semantic_fraction must be in (0, 1]"
-        )
-    try:
-        overlap_fraction = float(assets["overlap_semantic_fraction"])
-    except (KeyError, TypeError, ValueError) as exc:
-        raise ConfigurationError(
-            "assets.overlap_semantic_fraction must be in (0, 1]"
-        ) from exc
-    if not math.isfinite(overlap_fraction) or not 0.0 < overlap_fraction <= 1.0:
-        raise ConfigurationError(
-            "assets.overlap_semantic_fraction must be in (0, 1]"
+            "v0.10 whole-specimen atlases require the legacy no-op "
+            "assets.overlap_semantic_fraction compatibility value 0.35"
         )
     transfer_geometry = assets.get("surface_transfer_geometry")
-    if not isinstance(transfer_geometry, dict) or set(transfer_geometry) != {
-        "policy_id",
-        "safety_border_pixels",
-        "maximum_zoom",
-    }:
+    expected_legacy_surface_transfer = {
+        "policy_id": "semantic_union_tight_crop_max2x_v1",
+        "safety_border_pixels": 4,
+        "maximum_zoom": 2.0,
+    }
+    if stable_digest(transfer_geometry) != stable_digest(
+        expected_legacy_surface_transfer
+    ):
         raise ConfigurationError(
-            "assets.surface_transfer_geometry keys are invalid"
-        )
-    if transfer_geometry["policy_id"] != "semantic_union_tight_crop_max2x_v1":
-        raise ConfigurationError("unsupported surface transfer geometry policy")
-    transfer_border = _positive_integer(
-        transfer_geometry["safety_border_pixels"],
-        "assets.surface_transfer_geometry.safety_border_pixels",
-    )
-    if transfer_border > int(assets["normalized_size"]) // 8:
-        raise ConfigurationError(
-            "surface transfer safety border is too large"
-        )
-    transfer_zoom = _finite_number(
-        transfer_geometry["maximum_zoom"],
-        "assets.surface_transfer_geometry.maximum_zoom",
-    )
-    if not 1.0 <= transfer_zoom <= 2.0:
-        raise ConfigurationError(
-            "surface transfer maximum_zoom must be in [1, 2]"
+            "v0.10 whole-specimen atlases do not support legacy local-surface "
+            "transfer overrides; remove assets.surface_transfer_geometry "
+            "from the user config"
         )
 
     harmonization = config["harmonization"]
@@ -585,67 +597,21 @@ def validate_config(config: dict[str, Any]) -> None:
     threshold = float(synthesis["occlusion_alpha_threshold"])
     if not 0.0 <= threshold <= 1.0:
         raise ConfigurationError("occlusion_alpha_threshold must be in [0, 1]")
-    if isinstance(synthesis.get("composite_asset_probability"), bool):
-        raise ConfigurationError(
-            "synthesis.composite_asset_probability must be in [0, 1]"
-        )
-    try:
-        composite_probability = float(synthesis["composite_asset_probability"])
-    except (KeyError, TypeError, ValueError) as exc:
-        raise ConfigurationError(
-            "synthesis.composite_asset_probability must be in [0, 1]"
-        ) from exc
-    if not math.isfinite(composite_probability) or not (
-        0.0 <= composite_probability <= 1.0
+    if stable_digest(synthesis.get("composite_asset_probability")) != stable_digest(
+        0.35
     ):
         raise ConfigurationError(
-            "synthesis.composite_asset_probability must be in [0, 1]"
+            "v0.10 does not sample legacy composite surface patches; remove "
+            "synthesis.composite_asset_probability from the user config"
         )
     retention_targets = synthesis.get("retention_targets")
     expected_retention_target_keys = {
         "policy_id",
         "profile_probabilities",
         "surface_factor_probabilities",
-        "semantic_density_weight_power",
         "surface_asset_locality_policy_id",
-        "surface_asset_minimum_normalized_primary_support_fraction",
-        "surface_asset_maximum_source_specimen_area_fraction",
-        "surface_asset_maximum_source_dimension_fraction",
-        "surface_asset_maximum_semantic_bbox_fraction",
-        "surface_asset_maximum_content_edge_run_fraction",
-        "surface_asset_maximum_axis_aligned_boundary_run_fraction",
-        "surface_asset_maximum_rotation_invariant_straight_boundary_fraction",
-        "surface_asset_maximum_robust_straight_boundary_fraction",
-        "surface_asset_compact_thin_guard_minimum_compactness",
-        "surface_asset_compact_thin_guard_minimum_feret_over_mean_interior_thickness",
-        "surface_asset_maximum_effective_linear_magnification",
-        "surface_asset_primitive_guard_minimum_effective_linear_magnification",
-        "surface_asset_capsule_guard_maximum_compactness",
-        "surface_asset_capsule_guard_minimum_oriented_aspect_ratio",
-        "surface_asset_capsule_guard_minimum_solidity",
-        "surface_asset_capsule_guard_minimum_convexity",
-        "surface_asset_u_guard_maximum_compactness",
-        "surface_asset_u_guard_minimum_solidity",
-        "surface_asset_u_guard_maximum_solidity",
-        "surface_asset_u_guard_minimum_convexity",
-        "surface_asset_u_guard_minimum_convexity_defect_depth_over_feret",
-        "surface_asset_u_guard_minimum_oriented_aspect_ratio",
-        "surface_asset_ribbon_guard_minimum_oriented_aspect_ratio",
-        "surface_asset_ribbon_guard_minimum_solidity",
-        "surface_asset_ribbon_guard_minimum_feret_over_mean_interior_thickness",
-        "surface_asset_thin_d_guard_minimum_compactness",
-        "surface_asset_thin_d_guard_minimum_feret_over_mean_interior_thickness",
-        "surface_target_minimum_total_roi_area_fraction_by_factor",
-        "surface_target_minimum_center_distance_fraction",
         "asset_count_by_profile",
-        "surface_target_scale_fractions",
-        "surface_target_scale_probabilities",
-        "surface_target_periphery_probability",
-        "surface_target_periphery_band_fraction",
-        "c_surface_spatial_coupling_probability",
-        "c_surface_spatial_coupling_distance_fraction",
-        "prefer_same_source_companion",
-    }
+    } | set(_LEGACY_LOCAL_SURFACE_COMPATIBILITY)
     if not isinstance(retention_targets, dict) or set(retention_targets) != (
         expected_retention_target_keys
     ):
@@ -664,22 +630,20 @@ def validate_config(config: dict[str, Any]) -> None:
         ("F", "G", "D"),
         "synthesis.retention_targets.surface_factor_probabilities",
     )
-    density_power = _finite_number(
-        retention_targets["semantic_density_weight_power"],
-        "synthesis.retention_targets.semantic_density_weight_power",
-    )
-    if not 0.0 <= density_power <= 4.0:
-        raise ConfigurationError(
-            "semantic_density_weight_power must be in [0, 4]"
-        )
     if retention_targets["surface_asset_locality_policy_id"] != (
         "whole_specimen_surface_atlas_v1"
     ):
         raise ConfigurationError("unsupported surface asset locality policy")
-    if density_power != 0.0:
+    legacy_local_surface = {
+        key: retention_targets[key]
+        for key in _LEGACY_LOCAL_SURFACE_COMPATIBILITY
+    }
+    if stable_digest(legacy_local_surface) != stable_digest(
+        _LEGACY_LOCAL_SURFACE_COMPATIBILITY
+    ):
         raise ConfigurationError(
-            "whole_specimen_surface_atlas_v1 requires "
-            "semantic_density_weight_power=0"
+            "v0.10 whole-specimen atlases do not support legacy local-surface "
+            "retention overrides; remove those fields from the user config"
         )
     if int(assets["normalized_size"]) != 512:
         raise ConfigurationError(
@@ -698,203 +662,6 @@ def validate_config(config: dict[str, Any]) -> None:
                 "whole_specimen_surface_atlas_v1 requires ROI buckets "
                 "768/896/1024 for 1024-pixel outputs"
             )
-    minimum_normalized_support = retention_targets[
-        "surface_asset_minimum_normalized_primary_support_fraction"
-    ]
-    if not isinstance(minimum_normalized_support, dict) or set(
-        minimum_normalized_support
-    ) != {"F", "G", "D"}:
-        raise ConfigurationError(
-            "surface_asset_minimum_normalized_primary_support_fraction must "
-            "define F/G/D"
-        )
-    for factor, value in minimum_normalized_support.items():
-        resolved = _finite_number(
-            value,
-            "surface_asset_minimum_normalized_primary_support_fraction."
-            + factor,
-        )
-        if not 0.0 < resolved <= 1.0:
-            raise ConfigurationError(
-                "surface asset normalized primary support minima must be in "
-                "(0, 1]"
-            )
-    maximum_surface_area = _finite_number(
-        retention_targets[
-            "surface_asset_maximum_source_specimen_area_fraction"
-        ],
-        "surface_asset_maximum_source_specimen_area_fraction",
-    )
-    if not 0.0 < maximum_surface_area <= 1.0:
-        raise ConfigurationError(
-            "surface_asset_maximum_source_specimen_area_fraction must be in "
-            "(0, 1]"
-        )
-    maximum_surface_dimension = _finite_number(
-        retention_targets[
-            "surface_asset_maximum_source_dimension_fraction"
-        ],
-        "surface_asset_maximum_source_dimension_fraction",
-    )
-    if not 0.0 < maximum_surface_dimension <= 1.0:
-        raise ConfigurationError(
-            "surface_asset_maximum_source_dimension_fraction must be in (0, 1]"
-        )
-    maximum_surface_density = _finite_number(
-        retention_targets["surface_asset_maximum_semantic_bbox_fraction"],
-        "surface_asset_maximum_semantic_bbox_fraction",
-    )
-    if not 0.0 < maximum_surface_density <= 1.0:
-        raise ConfigurationError(
-            "surface_asset_maximum_semantic_bbox_fraction must be in (0, 1]"
-        )
-    maximum_edge_run = _finite_number(
-        retention_targets[
-            "surface_asset_maximum_content_edge_run_fraction"
-        ],
-        "surface_asset_maximum_content_edge_run_fraction",
-    )
-    if not 0.0 <= maximum_edge_run <= 1.0:
-        raise ConfigurationError(
-            "surface_asset_maximum_content_edge_run_fraction must be in [0, 1]"
-        )
-    maximum_axis_aligned_boundary_run = _finite_number(
-        retention_targets[
-            "surface_asset_maximum_axis_aligned_boundary_run_fraction"
-        ],
-        "surface_asset_maximum_axis_aligned_boundary_run_fraction",
-    )
-    if not 0.0 <= maximum_axis_aligned_boundary_run <= 1.0:
-        raise ConfigurationError(
-            "surface_asset_maximum_axis_aligned_boundary_run_fraction must "
-            "be in [0, 1]"
-        )
-    maximum_rotation_invariant_straight_boundary = _finite_number(
-        retention_targets[
-            "surface_asset_maximum_rotation_invariant_straight_boundary_fraction"
-        ],
-        "surface_asset_maximum_rotation_invariant_straight_boundary_fraction",
-    )
-    if not 0.0 <= maximum_rotation_invariant_straight_boundary <= 1.0:
-        raise ConfigurationError(
-            "surface_asset_maximum_rotation_invariant_straight_boundary_fraction "
-            "must be in [0, 1]"
-        )
-    maximum_robust_straight_boundary = _finite_number(
-        retention_targets[
-            "surface_asset_maximum_robust_straight_boundary_fraction"
-        ],
-        "surface_asset_maximum_robust_straight_boundary_fraction",
-    )
-    if not 0.0 <= maximum_robust_straight_boundary <= 1.0:
-        raise ConfigurationError(
-            "surface robust straight-boundary fraction must be in [0, 1]"
-        )
-    compact_thin_minimum_compactness = _finite_number(
-        retention_targets[
-            "surface_asset_compact_thin_guard_minimum_compactness"
-        ],
-        "surface_asset_compact_thin_guard_minimum_compactness",
-    )
-    if not 1.0 <= compact_thin_minimum_compactness <= 1000.0:
-        raise ConfigurationError(
-            "surface compact-thin compactness threshold must be in [1, 1000]"
-        )
-    compact_thin_minimum_thinness = _finite_number(
-        retention_targets[
-            "surface_asset_compact_thin_guard_minimum_feret_over_mean_interior_thickness"
-        ],
-        "surface_asset_compact_thin_guard_minimum_feret_over_mean_interior_thickness",
-    )
-    if not 1.0 <= compact_thin_minimum_thinness <= 1000.0:
-        raise ConfigurationError(
-            "surface compact-thin thinness threshold must be in [1, 1000]"
-        )
-    maximum_effective_magnification = _finite_number(
-        retention_targets[
-            "surface_asset_maximum_effective_linear_magnification"
-        ],
-        "surface_asset_maximum_effective_linear_magnification",
-    )
-    if not 1.0 <= maximum_effective_magnification <= 8.0:
-        raise ConfigurationError(
-            "surface_asset_maximum_effective_linear_magnification must be in "
-            "[1, 8]"
-        )
-    primitive_minimum_magnification = _finite_number(
-        retention_targets[
-            "surface_asset_primitive_guard_minimum_effective_linear_magnification"
-        ],
-        "surface_asset_primitive_guard_minimum_effective_linear_magnification",
-    )
-    if not (
-        1.0
-        <= primitive_minimum_magnification
-        <= maximum_effective_magnification
-    ):
-        raise ConfigurationError(
-            "surface primitive guard magnification must be within the active "
-            "surface magnification range"
-        )
-    for key in (
-        "surface_asset_capsule_guard_maximum_compactness",
-        "surface_asset_capsule_guard_minimum_oriented_aspect_ratio",
-        "surface_asset_u_guard_maximum_compactness",
-        "surface_asset_u_guard_minimum_oriented_aspect_ratio",
-        "surface_asset_ribbon_guard_minimum_oriented_aspect_ratio",
-        "surface_asset_ribbon_guard_minimum_feret_over_mean_interior_thickness",
-        "surface_asset_thin_d_guard_minimum_compactness",
-        "surface_asset_thin_d_guard_minimum_feret_over_mean_interior_thickness",
-    ):
-        value = _finite_number(retention_targets[key], key)
-        if not 1.0 <= value <= 1000.0:
-            raise ConfigurationError(f"{key} must be in [1, 1000]")
-    for key in (
-        "surface_asset_capsule_guard_minimum_solidity",
-        "surface_asset_capsule_guard_minimum_convexity",
-        "surface_asset_u_guard_minimum_solidity",
-        "surface_asset_u_guard_maximum_solidity",
-        "surface_asset_u_guard_minimum_convexity",
-        "surface_asset_u_guard_minimum_convexity_defect_depth_over_feret",
-        "surface_asset_ribbon_guard_minimum_solidity",
-    ):
-        value = _finite_number(retention_targets[key], key)
-        if not 0.0 <= value <= 1.0:
-            raise ConfigurationError(f"{key} must be in [0, 1]")
-    if (
-        float(retention_targets["surface_asset_u_guard_minimum_solidity"])
-        > float(retention_targets["surface_asset_u_guard_maximum_solidity"])
-    ):
-        raise ConfigurationError(
-            "surface U-guard solidity thresholds must be ordered"
-        )
-
-    minimum_roi_area_by_factor = retention_targets[
-        "surface_target_minimum_total_roi_area_fraction_by_factor"
-    ]
-    if not isinstance(minimum_roi_area_by_factor, dict) or set(
-        minimum_roi_area_by_factor
-    ) != {"F", "G", "D"}:
-        raise ConfigurationError(
-            "surface target minimum ROI area must define F/G/D"
-        )
-    for factor, value in minimum_roi_area_by_factor.items():
-        resolved = _finite_number(
-            value,
-            f"surface target minimum ROI area {factor}",
-        )
-        if not 0.0 < resolved <= 1.0:
-            raise ConfigurationError(
-                "surface target minimum ROI area fractions must be in (0, 1]"
-            )
-    minimum_center_distance = _finite_number(
-        retention_targets["surface_target_minimum_center_distance_fraction"],
-        "surface_target_minimum_center_distance_fraction",
-    )
-    if not 0.0 <= minimum_center_distance <= 0.5:
-        raise ConfigurationError(
-            "surface target minimum center distance must be in [0, 0.5]"
-        )
     count_ranges = retention_targets["asset_count_by_profile"]
     if not isinstance(count_ranges, dict) or set(count_ranges) != {
         "C_ONLY",
@@ -927,107 +694,6 @@ def validate_config(config: dict[str, Any]) -> None:
             "C_WITH_SURFACE=[1,1], and SURFACE_ONLY=[1,1]"
         )
 
-    scale_fractions = retention_targets["surface_target_scale_fractions"]
-    scale_probabilities = retention_targets[
-        "surface_target_scale_probabilities"
-    ]
-    if (
-        not isinstance(scale_fractions, list)
-        or len(scale_fractions) < 2
-        or not isinstance(scale_probabilities, list)
-        or len(scale_probabilities) != len(scale_fractions)
-    ):
-        raise ConfigurationError(
-            "surface target scales/probabilities must be equal-length lists "
-            "with at least two entries"
-        )
-    scales = [
-        _finite_number(value, f"surface_target_scale_fractions[{index}]")
-        for index, value in enumerate(scale_fractions)
-    ]
-    if scales != sorted(set(scales)) or any(
-        not 0.0 < value <= 1.0 for value in scales
-    ):
-        raise ConfigurationError(
-            "surface_target_scale_fractions must be sorted unique values in (0, 1]"
-        )
-    scale_weights = [
-        _finite_number(value, f"surface_target_scale_probabilities[{index}]")
-        for index, value in enumerate(scale_probabilities)
-    ]
-    if any(value < 0.0 for value in scale_weights) or not math.isclose(
-        sum(scale_weights), 1.0, rel_tol=0.0, abs_tol=1e-9
-    ):
-        raise ConfigurationError(
-            "surface_target_scale_probabilities must be nonnegative and sum to 1"
-        )
-    output_height = int(synthesis["output_height"])
-    output_width = int(synthesis["output_width"])
-    output_min = min(output_height, output_width)
-    eligible_buckets = [value for value in buckets if value <= output_min]
-    if not eligible_buckets:
-        eligible_buckets = [output_min]
-
-    def resolved_bucket(scale: float) -> int:
-        desired = scale * output_min
-        return min(eligible_buckets, key=lambda value: abs(value - desired))
-
-    positive_probability_buckets = [
-        resolved_bucket(scale)
-        for scale, probability in zip(scales, scale_weights, strict=True)
-        if probability > 0.0
-    ]
-    maximum_reachable_bucket = max(positive_probability_buckets)
-    output_area = float(output_height * output_width)
-    # Surface-atlas recipes always use one recipient-diameter ROI.  The legacy
-    # multi-slot nominal-area feasibility calculation is intentionally not
-    # applicable: the whole coherent atlas, rather than independent local
-    # patches, supplies every naturally co-occurring surface plane.
-    periphery_probability = _finite_number(
-        retention_targets["surface_target_periphery_probability"],
-        "surface_target_periphery_probability",
-    )
-    if not 0.0 <= periphery_probability <= 1.0:
-        raise ConfigurationError(
-            "surface_target_periphery_probability must be in [0, 1]"
-        )
-    periphery_band = _finite_number(
-        retention_targets["surface_target_periphery_band_fraction"],
-        "surface_target_periphery_band_fraction",
-    )
-    if not 0.0 < periphery_band < 0.5:
-        raise ConfigurationError(
-            "surface_target_periphery_band_fraction must be in (0, 0.5)"
-        )
-    coupling_probability = _finite_number(
-        retention_targets["c_surface_spatial_coupling_probability"],
-        "c_surface_spatial_coupling_probability",
-    )
-    if not 0.0 <= coupling_probability <= 1.0:
-        raise ConfigurationError(
-            "c_surface_spatial_coupling_probability must be in [0, 1]"
-        )
-    coupling_distance = retention_targets[
-        "c_surface_spatial_coupling_distance_fraction"
-    ]
-    if not isinstance(coupling_distance, list) or len(coupling_distance) != 2:
-        raise ConfigurationError(
-            "c_surface_spatial_coupling_distance_fraction must contain two values"
-        )
-    distance_low = _finite_number(
-        coupling_distance[0], "c_surface_spatial_coupling_distance_fraction[0]"
-    )
-    distance_high = _finite_number(
-        coupling_distance[1], "c_surface_spatial_coupling_distance_fraction[1]"
-    )
-    if not 0.0 <= distance_low <= distance_high <= 1.0:
-        raise ConfigurationError(
-            "c_surface_spatial_coupling_distance_fraction must be ordered in [0, 1]"
-        )
-    if not isinstance(retention_targets["prefer_same_source_companion"], bool):
-        raise ConfigurationError(
-            "prefer_same_source_companion must be boolean"
-        )
     consistency = synthesis.get("label_consistency")
     expected_consistency_keys = {
         "policy_id",

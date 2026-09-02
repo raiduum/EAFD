@@ -365,18 +365,9 @@ class RecipeSampler:
                 pool = preferred
         if not pool:
             raise InputContractError("no eligible factor asset satisfies this recipe")
-        density_power = float(
-            self.retention_config["semantic_density_weight_power"]
-        )
         weights = np.asarray(
             [
                 max(asset.sampling_weight, 1e-6)
-                * (
-                    max(self._semantic_density(asset, target_factor), 1e-6)
-                    ** density_power
-                    if target_factor in _SURFACE_FACTORS
-                    else 1.0
-                )
                 for asset in pool
             ],
             dtype=np.float64,
@@ -974,9 +965,6 @@ class RecipeSampler:
                     "overscanned_smallest_covering_bucket_for_recipient_specimen_bbox_v1"
                 ),
                 "local_surface_geometry_gates_applied": False,
-                "semantic_density_weight_power": float(
-                    self.retention_config["semantic_density_weight_power"]
-                ),
                 "by_factor": {
                     factor: {
                         "semantic_atlas_count": len(
@@ -1179,12 +1167,27 @@ class RecipeSampler:
         )
 
     def _profile_placement_count(
-        self, rng: np.random.Generator, profile: str
+        self,
+        rng: np.random.Generator,
+        profile: str,
+        *,
+        maximum_available: int | None = None,
     ) -> int:
         low, high = map(
             int,
             self.retention_config["asset_count_by_profile"][profile],
         )
+        if maximum_available is not None:
+            high = min(high, int(maximum_available))
+        if high < low:
+            configured_high = int(
+                self.retention_config["asset_count_by_profile"][profile][1]
+            )
+            raise InputContractError(
+                "no feasible placement count for retention profile: "
+                f"{profile}: configured=[{low},{configured_high}], "
+                f"available={maximum_available}"
+            )
         return int(rng.integers(low, high + 1))
 
     def _surface_roi_plan_options(
@@ -1315,7 +1318,7 @@ class RecipeSampler:
             )
             count_ranges = self.retention_config["asset_count_by_profile"]
             available_profiles: set[str] = set()
-            if len(c_factor_assets) >= int(count_ranges["C_ONLY"][1]):
+            if len(c_factor_assets) >= int(count_ranges["C_ONLY"][0]):
                 available_profiles.add("C_ONLY")
             surface_probabilities = self.retention_config[
                 "surface_factor_probabilities"
@@ -1367,7 +1370,11 @@ class RecipeSampler:
             if profile == "C_ONLY":
                 required_factors = ("C",)
                 forbidden_factors = _SURFACE_FACTORS
-                placement_count = self._profile_placement_count(rng, profile)
+                placement_count = self._profile_placement_count(
+                    rng,
+                    profile,
+                    maximum_available=len(c_factor_assets),
+                )
                 selected_surface_roi_sizes: tuple[int, ...] = ()
             elif profile == "C_WITH_SURFACE":
                 required_factors = ("C", str(surface_factor))

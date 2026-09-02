@@ -68,27 +68,8 @@ def _config() -> dict:
     ]
     postseal["minimum_eafd_delta_e_support_fraction"] = 0.0
     postseal["minimum_factor_delta_e_support_fraction"] = 0.0
-    # These compact fixtures intentionally use one specimen-scale donor atlas;
-    # production alignment checks still require its exact recipient center and
-    # recipient-diameter ROI.
-    config["synthesis"]["retention_targets"].update(
-        {
-            "surface_asset_maximum_source_specimen_area_fraction": 1.0,
-            "surface_asset_maximum_source_dimension_fraction": 1.0,
-            "surface_asset_maximum_semantic_bbox_fraction": 1.0,
-            "surface_asset_maximum_rotation_invariant_straight_boundary_fraction": (
-                1.0
-            ),
-            "surface_asset_maximum_axis_aligned_boundary_run_fraction": 1.0,
-            "surface_asset_maximum_robust_straight_boundary_fraction": 1.0,
-            "asset_count_by_profile": {
-                **config["synthesis"]["retention_targets"][
-                    "asset_count_by_profile"
-                ],
-                "SURFACE_ONLY": [1, 1],
-            },
-        }
-    )
+    # These compact fixtures use the same one-atlas placement contract as
+    # production; v0.10 has no tunable legacy local-surface geometry gates.
     config["observation"].update(
         {
             "brightness": [1.0, 1.0],

@@ -1062,6 +1062,40 @@ class RecipeTests(unittest.TestCase):
             all(placement.target_factor == "C" for placement in recipe.placements)
         )
 
+    def test_c_only_uses_one_feasible_asset_after_self_exclusion(self) -> None:
+        config = load_config()
+        config["synthesis"]["samples_per_background"] = 1
+        config["synthesis"]["retention_targets"][
+            "profile_probabilities"
+        ] = {"C_ONLY": 1.0, "C_WITH_SURFACE": 0.0, "SURFACE_ONLY": 0.0}
+        dataset_fingerprint = "abcdef123456"
+        assets = (
+            self._asset(
+                "c-self",
+                "C",
+                "background",
+                source_dataset_fingerprint=dataset_fingerprint,
+            ),
+            self._asset(
+                "c-eligible",
+                "C",
+                "other-donor",
+                source_dataset_fingerprint=dataset_fingerprint,
+            ),
+        )
+
+        recipe = RecipeSampler(
+            (self._sample("background"),),
+            assets,
+            dataset_fingerprint=dataset_fingerprint,
+            config=config,
+        ).sample(0, synthesis_mode_override="inject")
+
+        self.assertEqual(recipe.retention_target.profile, "C_ONLY")
+        self.assertEqual(recipe.retention_target.placement_count, 1)
+        self.assertEqual(len(recipe.placements), 1)
+        self.assertEqual(recipe.placements[0].asset_id, "c-eligible")
+
     def test_c_only_uses_base_center_range_without_specimen_provider(self) -> None:
         config = load_config()
         config["synthesis"]["samples_per_background"] = 1

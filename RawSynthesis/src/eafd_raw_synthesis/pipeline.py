@@ -1924,15 +1924,15 @@ def generate_dataset(
                 placement.roi_size
                 for placement in accepted_surface_placements
             )
-            maximum_surface_magnification = float(
-                config["synthesis"]["retention_targets"][
-                    "surface_asset_maximum_effective_linear_magnification"
-                ]
-            )
             for placement in accepted_surface_placements:
                 asset = sampler.assets_by_id[placement.asset_id]
                 if asset.asset_kind == "surface_atlas":
                     continue
+                maximum_surface_magnification = float(
+                    config["synthesis"]["retention_targets"][
+                        "surface_asset_maximum_effective_linear_magnification"
+                    ]
+                )
                 effective_magnification = (
                     sampler._surface_effective_linear_magnification(
                         asset,
