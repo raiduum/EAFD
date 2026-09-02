@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import tempfile
 import unittest
 from collections import Counter
@@ -8,9 +9,13 @@ from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 
 import numpy as np
+from PIL import Image
 
 from eafd_raw_synthesis.assets import (
+    _compact_surface_transfer,
     _primary_only_semantic_planes,
+    _resize_binary_conservative,
+    _resize_float,
     _semantic_planes_for_region,
     build_asset_bank,
 )
@@ -25,11 +30,153 @@ from eafd_raw_synthesis.recipe import (
 )
 from eafd_raw_synthesis.records import AssetRecord, RawSampleRecord
 from eafd_raw_synthesis.regions import grouped_regions
+from eafd_raw_synthesis.utils import stable_digest
 
 from helpers import write_complete_sample
 
 
 class AssetExtractionTests(unittest.TestCase):
+    @staticmethod
+    def _surface_transfer_fixture() -> dict[str, np.ndarray]:
+        size = 64
+        yy, xx = np.indices((size, size))
+        donor = np.stack(
+            (xx * 3, yy * 3, (xx + yy) * 2), axis=-1
+        ).astype(np.uint8)
+        healthy = np.stack(
+            ((63 - xx) * 3, (63 - yy) * 3, (xx + 2 * yy) % 256),
+            axis=-1,
+        ).astype(np.uint8)
+        luminance = ((xx + 2 * yy) / 256.0).astype(np.float16)
+        chroma = np.stack(
+            (
+                xx / 128.0,
+                yy / 128.0,
+                (xx + yy) / 256.0,
+            ),
+            axis=-1,
+        ).astype(np.float16)
+        semantic = np.zeros((4, size, size), dtype=np.uint8)
+        semantic[1, 20:28, 20:29] = 1  # F
+        semantic[2, 30:36, 32:38] = 1  # G
+        semantic[3, 22:25, 22:26] = 1  # D, structurally contained by F
+        return {
+            "donor_rgb": donor,
+            "healthy_rgb": healthy,
+            "relative_log_luminance": luminance,
+            "relative_log_chroma": chroma,
+            # Deliberately nonzero outside semantics. Compaction must trim it.
+            "soft_alpha": np.ones((size, size), dtype=np.float16),
+            "semantic_masks": semantic,
+            "content_box_xyxy": np.asarray([4, 4, 60, 60], dtype=np.int32),
+        }
+
+    def test_surface_compaction_uses_one_bounded_transform_for_f_g_and_d(
+        self,
+    ) -> None:
+        source = self._surface_transfer_fixture()
+        policy = {
+            "policy_id": "semantic_union_tight_crop_max2x_v1",
+            "safety_border_pixels": 4,
+            "maximum_zoom": 2.0,
+        }
+
+        results = {
+            factor: _compact_surface_transfer(
+                source,
+                primary_factor=factor,
+                policy=policy,
+            )
+            for factor in ("F", "G", "D")
+        }
+        reference, crop, zoom, applied = results["F"]
+
+        self.assertEqual(crop, (13, 12, 45, 44))
+        self.assertLessEqual(zoom, 2.0)
+        self.assertEqual(zoom, 2.0)
+        self.assertTrue(applied)
+        for factor, (arrays, factor_crop, factor_zoom, factor_applied) in (
+            results.items()
+        ):
+            with self.subTest(primary_factor=factor):
+                self.assertEqual(factor_crop, crop)
+                self.assertEqual(factor_zoom, zoom)
+                self.assertTrue(factor_applied)
+                for key in arrays:
+                    np.testing.assert_array_equal(arrays[key], reference[key])
+
+        x0, y0, x1, y1 = crop
+        size = source["semantic_masks"].shape[-1]
+        for key in ("donor_rgb", "healthy_rgb"):
+            expected = np.asarray(
+                Image.fromarray(source[key][y0:y1, x0:x1], mode="RGB").resize(
+                    (size, size), resample=Image.Resampling.BILINEAR
+                ),
+                dtype=np.uint8,
+            )
+            np.testing.assert_array_equal(reference[key], expected)
+        for key in ("relative_log_luminance", "soft_alpha"):
+            expected = _resize_float(
+                source[key][y0:y1, x0:x1], (size, size)
+            ).astype(source[key].dtype)
+            if key == "soft_alpha":
+                expected *= np.any(reference["semantic_masks"] > 0, axis=0)
+            np.testing.assert_array_equal(reference[key], expected)
+        expected_chroma = _resize_float(
+            source["relative_log_chroma"][y0:y1, x0:x1],
+            (size, size),
+        ).astype(source["relative_log_chroma"].dtype)
+        np.testing.assert_array_equal(
+            reference["relative_log_chroma"], expected_chroma
+        )
+        expected_semantic = np.zeros_like(source["semantic_masks"])
+        for index in range(expected_semantic.shape[0]):
+            expected_semantic[index] = _resize_binary_conservative(
+                source["semantic_masks"][index, y0:y1, x0:x1],
+                (size, size),
+            ).astype(np.uint8)
+        np.testing.assert_array_equal(
+            reference["semantic_masks"], expected_semantic
+        )
+
+        semantic = reference["semantic_masks"] > 0
+        union = np.any(semantic, axis=0)
+        self.assertFalse(semantic[0].any())
+        for index in (1, 2, 3):
+            self.assertTrue(semantic[index].any())
+        self.assertTrue(np.all(semantic[3] <= semantic[1]))
+        self.assertGreater(int(np.count_nonzero(union)), 0)
+        self.assertFalse(np.any(reference["soft_alpha"][~union]))
+        np.testing.assert_array_equal(
+            reference["content_box_xyxy"],
+            np.asarray([0, 0, size, size], dtype=np.int32),
+        )
+
+    def test_c_transfer_is_byte_identical_identity(self) -> None:
+        source = self._surface_transfer_fixture()
+        before = {key: value.copy() for key, value in source.items()}
+
+        arrays, crop, zoom, applied = _compact_surface_transfer(
+            source,
+            primary_factor="C",
+            policy={
+                "policy_id": "semantic_union_tight_crop_max2x_v1",
+                "safety_border_pixels": 4,
+                "maximum_zoom": 2.0,
+            },
+        )
+
+        self.assertIs(arrays, source)
+        self.assertEqual(crop, (0, 0, 64, 64))
+        self.assertEqual(zoom, 1.0)
+        self.assertFalse(applied)
+        self.assertEqual(set(arrays), set(before))
+        for key in arrays:
+            with self.subTest(key=key):
+                self.assertEqual(arrays[key].dtype, before[key].dtype)
+                self.assertEqual(arrays[key].shape, before[key].shape)
+                self.assertEqual(arrays[key].tobytes(), before[key].tobytes())
+
     def test_grouped_region_carries_exact_read_only_component_support(self) -> None:
         mask = np.zeros((20, 20), dtype=bool)
         mask[4, 4:16] = True
@@ -70,7 +217,7 @@ class AssetExtractionTests(unittest.TestCase):
             manifest = index_raw_folder(root, config=config)
             bank = build_asset_bank(manifest, output_root=root / "bank", config=config)
 
-            self.assertEqual(bank["schema_version"], "eafd.factor_asset_bank.v5")
+            self.assertEqual(bank["schema_version"], "eafd.factor_asset_bank.v6")
             self.assertGreater(bank["summary"]["asset_count"], 0)
             self.assertEqual(
                 {asset["primary_factor"] for asset in bank["assets"]}, {"F"}
@@ -83,6 +230,36 @@ class AssetExtractionTests(unittest.TestCase):
                 self.assertEqual(int(semantic[0].sum()), 0)
                 self.assertGreater(int(semantic[1].sum()), 0)
                 self.assertEqual(int(semantic[2:].sum()), 0)
+
+    def test_asset_bank_build_rejects_nonempty_output_without_modifying_it(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_complete_sample(root, "20_1_1", width=64, height=64)
+            config = load_config()
+            config["assets"]["normalized_size"] = 64
+            manifest = index_raw_folder(root, config=config)
+            destination = root / "bank"
+            destination.mkdir()
+            sentinel = destination / "existing.txt"
+            sentinel.write_bytes(b"preserve me")
+
+            with self.assertRaisesRegex(
+                InputContractError,
+                "ASSET_BANK_OUTPUT_NOT_EMPTY",
+            ):
+                build_asset_bank(
+                    manifest,
+                    output_root=destination,
+                    config=config,
+                )
+
+            self.assertEqual(sentinel.read_bytes(), b"preserve me")
+            self.assertEqual(
+                sorted(path.name for path in destination.iterdir()),
+                ["existing.txt"],
+            )
 
     def test_primary_only_and_composite_variants_are_both_emitted(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -351,6 +528,8 @@ class RecipeTests(unittest.TestCase):
             required_factors=("C", "G"),
             forbidden_factors=(),
             target_seed=17,
+            placement_count=3,
+            surface_roi_sizes=(384, 512),
         )
 
         self.assertEqual(
@@ -362,6 +541,8 @@ class RecipeTests(unittest.TestCase):
                 "required_factors": ["C", "G"],
                 "forbidden_factors": [],
                 "target_seed": 17,
+                "placement_count": 3,
+                "surface_roi_sizes": [384, 512],
             },
         )
         with self.assertRaises(FrozenInstanceError):
@@ -401,13 +582,21 @@ class RecipeTests(unittest.TestCase):
         asset_kind: str = "factor_patch",
         semantic_factors: tuple[str, ...] | None = None,
         semantic_pixel_count: int = 50,
-        source_bbox_xyxy: tuple[int, int, int, int] = (0, 0, 10, 10),
+        source_bbox_xyxy: tuple[int, int, int, int] = (0, 0, 20, 20),
+        source_specimen_area_fraction: float = 0.01,
+        normalized_primary_fraction: float = 0.25,
+        normalized_frame_run_fraction: float = 0.0,
         sampling_weight: float = 0.8,
         source_dataset_fingerprint: str | None = None,
     ) -> AssetRecord:
         semantics = semantic_factors or (
             ("F", "D") if factor == "D" else (factor,)
         )
+        normalized_count = max(
+            1,
+            int(round(normalized_primary_fraction * 64 * 64)),
+        )
+        transfer_applied = factor != "C"
         return AssetRecord(
             asset_id=asset_id,
             primary_factor=factor,
@@ -426,13 +615,57 @@ class RecipeTests(unittest.TestCase):
             source_width=64,
             source_height=64,
             normalized_size=64,
-            source_specimen_area_fraction=0.01,
+            source_specimen_area_fraction=source_specimen_area_fraction,
             semantic_pixel_counts={
                 semantic: semantic_pixel_count for semantic in semantics
             },
             overlap_fractions={semantic: 1.0 for semantic in semantics},
+            normalized_primary_support_fraction=(
+                normalized_count / float(64 * 64)
+            ),
+            normalized_semantic_pixel_counts={
+                semantic: normalized_count for semantic in semantics
+            },
+            normalized_semantic_union_pixel_count=normalized_count,
+            primary_normalized_frame_maximum_run_fraction=(
+                normalized_frame_run_fraction
+            ),
+            transfer_crop_xyxy=(0, 0, 64, 64),
+            transfer_zoom_factor=1.0,
+            surface_transfer_applied=transfer_applied,
+            transfer_geometry_policy_id=(
+                "semantic_union_tight_crop_max2x_v1"
+                if transfer_applied
+                else "identity_C_unmodified_v1"
+            ),
+            transfer_geometry_sha256="f" * 64,
             source_dataset_fingerprint=source_dataset_fingerprint,
         )
+
+    @staticmethod
+    def _force_surface_profile(
+        config: dict,
+        factor: str,
+        *,
+        count: int = 1,
+        minimum_total_roi_area_fraction: float = 0.20,
+    ) -> None:
+        """Make a small surface-only fixture explicit under the v6 contract."""
+
+        retention = config["synthesis"]["retention_targets"]
+        retention["profile_probabilities"] = {
+            "C_ONLY": 0.0,
+            "C_WITH_SURFACE": 0.0,
+            "SURFACE_ONLY": 1.0,
+        }
+        retention["surface_factor_probabilities"] = {
+            candidate: float(candidate == factor)
+            for candidate in ("F", "G", "D")
+        }
+        retention["asset_count_by_profile"]["SURFACE_ONLY"] = [count, count]
+        retention[
+            "surface_target_minimum_total_roi_area_fraction_by_factor"
+        ][factor] = minimum_total_roi_area_fraction
 
     def test_backgrounds_use_sorted_round_robin_with_stable_provenance(self) -> None:
         config = load_config()
@@ -538,8 +771,8 @@ class RecipeTests(unittest.TestCase):
     def test_retry_only_resamples_composition(self) -> None:
         config = load_config()
         config["synthesis"]["samples_per_background"] = 2
-        config["synthesis"]["injected_asset_count"] = [1, 1]
         config["synthesis"]["composite_asset_probability"] = 0.0
+        self._force_surface_profile(config, "F")
         sampler = RecipeSampler(
             (self._sample("background"),),
             (self._asset("factor", "F", "donor"),),
@@ -626,6 +859,9 @@ class RecipeTests(unittest.TestCase):
         config["synthesis"]["retention_targets"][
             "profile_probabilities"
         ] = {"C_ONLY": 1.0, "C_WITH_SURFACE": 0.0, "SURFACE_ONLY": 0.0}
+        config["synthesis"]["retention_targets"]["asset_count_by_profile"][
+            "C_ONLY"
+        ] = [1, 1]
         assets = (
             self._asset("c-factor", "C", "c-base"),
             self._asset(
@@ -654,7 +890,7 @@ class RecipeTests(unittest.TestCase):
         self.assertEqual(recipe.placements[0].asset_kind, "factor_patch")
         self.assertEqual(recipe.placements[0].target_factor, "C")
 
-    def test_c_only_does_not_require_a_surface_center_intersection(self) -> None:
+    def test_c_only_uses_base_center_range_without_specimen_provider(self) -> None:
         config = load_config()
         config["synthesis"]["samples_per_background"] = 1
         config["synthesis"]["center_fraction"] = [0.80, 0.90]
@@ -664,7 +900,7 @@ class RecipeTests(unittest.TestCase):
             "C_WITH_SURFACE": 0.0,
             "SURFACE_ONLY": 0.0,
         }
-        retention["surface_target_center_fraction"] = [0.10, 0.20]
+        retention["asset_count_by_profile"]["C_ONLY"] = [1, 1]
         validate_config(config)
 
         recipe = RecipeSampler(
@@ -678,11 +914,131 @@ class RecipeTests(unittest.TestCase):
         self.assertGreaterEqual(recipe.placements[0].center_x_fraction, 0.80)
         self.assertLessEqual(recipe.placements[0].center_x_fraction, 0.90)
 
-    def test_surface_target_bucket_rounds_up_to_the_minimum_scale(self) -> None:
+    def test_surface_selection_excludes_specimen_scale_donor_components(self) -> None:
+        config = load_config()
+        config["synthesis"]["samples_per_background"] = 64
+        retention = config["synthesis"]["retention_targets"]
+        retention["profile_probabilities"] = {
+            "C_ONLY": 0.0,
+            "C_WITH_SURFACE": 0.0,
+            "SURFACE_ONLY": 1.0,
+        }
+        retention["surface_factor_probabilities"] = {
+            "F": 1.0,
+            "G": 0.0,
+            "D": 0.0,
+        }
+        retention["asset_count_by_profile"]["SURFACE_ONLY"] = [1, 1]
+        retention[
+            "surface_target_minimum_total_roi_area_fraction_by_factor"
+        ]["F"] = 0.20
+        validate_config(config)
+        local = self._asset(
+            "local-f",
+            "F",
+            "local-donor",
+            source_bbox_xyxy=(8, 8, 40, 40),
+            source_specimen_area_fraction=0.10,
+            sampling_weight=0.01,
+        )
+        global_by_area = self._asset(
+            "global-area-f",
+            "F",
+            "global-area-donor",
+            source_bbox_xyxy=(8, 8, 40, 40),
+            source_specimen_area_fraction=0.90,
+            sampling_weight=1000.0,
+        )
+        global_by_span = self._asset(
+            "global-span-f",
+            "F",
+            "global-span-donor",
+            source_bbox_xyxy=(0, 8, 56, 40),
+            source_specimen_area_fraction=0.10,
+            sampling_weight=1000.0,
+        )
+        dense_closed_patch = self._asset(
+            "dense-closed-f",
+            "F",
+            "dense-closed-donor",
+            semantic_pixel_count=80,
+            source_bbox_xyxy=(8, 8, 24, 24),
+            source_specimen_area_fraction=0.01,
+            sampling_weight=1000.0,
+        )
+        sampler = RecipeSampler(
+            (self._sample("background"),),
+            (local, global_by_area, global_by_span, dense_closed_patch),
+            dataset_fingerprint="abcdef123456",
+            config=config,
+        )
+
+        recipes = [
+            sampler.sample(index, synthesis_mode_override="inject")
+            for index in range(64)
+        ]
+
+        self.assertEqual(
+            {
+                placement.asset_id
+                for recipe in recipes
+                for placement in recipe.placements
+            },
+            {"local-f"},
+        )
+        summary = sampler.surface_asset_geometry_summary
+        self.assertEqual(
+            summary["policy_id"],
+            "source_local_surface_component_after_tight_crop_v2",
+        )
+        self.assertEqual(
+            summary["by_factor"]["F"]["eligible_primary_asset_count"], 1
+        )
+        self.assertEqual(
+            summary["by_factor"]["F"]["rejected_primary_asset_count"], 3
+        )
+        self.assertEqual(
+            summary["by_factor"]["F"]["rejection_count_by_reason"],
+            {
+                "normalized_primary_support": 0,
+                "source_specimen_area": 1,
+                "source_dimension_span": 1,
+                "semantic_bbox_density": 1,
+                "content_edge_run": 0,
+            },
+        )
+
+    def test_surface_locality_filter_does_not_apply_to_c(self) -> None:
         config = load_config()
         config["synthesis"]["samples_per_background"] = 1
-        config["synthesis"]["injected_asset_count"] = [1, 1]
-        config["synthesis"]["roi_buckets"] = [128, 256]
+        retention = config["synthesis"]["retention_targets"]
+        retention["profile_probabilities"] = {
+            "C_ONLY": 1.0,
+            "C_WITH_SURFACE": 0.0,
+            "SURFACE_ONLY": 0.0,
+        }
+        retention["asset_count_by_profile"]["C_ONLY"] = [1, 1]
+        global_c = self._asset(
+            "global-c",
+            "C",
+            "c-donor",
+            source_bbox_xyxy=(0, 0, 64, 64),
+            source_specimen_area_fraction=0.90,
+        )
+
+        recipe = RecipeSampler(
+            (self._sample("background"),),
+            (global_c,),
+            dataset_fingerprint="abcdef123456",
+            config=config,
+        ).sample(0, synthesis_mode_override="inject")
+
+        self.assertEqual(recipe.placements[0].asset_id, "global-c")
+
+    def test_surface_target_scale_plan_uses_configured_bucket(self) -> None:
+        config = load_config()
+        config["synthesis"]["samples_per_background"] = 1
+        config["synthesis"]["roi_buckets"] = [128, 256, 512]
         retention = config["synthesis"]["retention_targets"]
         retention["profile_probabilities"] = {
             "C_ONLY": 0.0,
@@ -694,7 +1050,12 @@ class RecipeTests(unittest.TestCase):
             "G": 1.0,
             "D": 0.0,
         }
-        retention["surface_target_min_scale_fraction"] = 0.46
+        retention["asset_count_by_profile"]["SURFACE_ONLY"] = [1, 1]
+        retention["surface_target_scale_fractions"] = [0.125, 0.25, 0.50]
+        retention["surface_target_scale_probabilities"] = [0.0, 0.0, 1.0]
+        retention[
+            "surface_target_minimum_total_roi_area_fraction_by_factor"
+        ]["G"] = 0.25
         validate_config(config)
 
         recipe = RecipeSampler(
@@ -704,10 +1065,10 @@ class RecipeTests(unittest.TestCase):
             config=config,
         ).sample(0, synthesis_mode_override="inject")
 
-        self.assertEqual(recipe.placements[0].roi_size, 1024)
-        self.assertGreaterEqual(recipe.placements[0].roi_size, 0.46 * 1024)
+        self.assertEqual(recipe.retention_target.surface_roi_sizes, (512,))
+        self.assertEqual(recipe.placements[0].roi_size, 512)
 
-    def test_c_with_surface_prefers_matching_composite_and_same_source(self) -> None:
+    def test_c_with_surface_uses_factor_only_c_and_same_source_surface(self) -> None:
         config = load_config()
         config["synthesis"]["samples_per_background"] = 1
         config["synthesis"]["injected_asset_count"] = [1, 4]
@@ -722,6 +1083,7 @@ class RecipeTests(unittest.TestCase):
             "G": 1.0,
             "D": 0.0,
         }
+        retention["asset_count_by_profile"]["C_WITH_SURFACE"] = [4, 4]
         dataset = "d" * 64
         assets = (
             self._asset(
@@ -762,20 +1124,24 @@ class RecipeTests(unittest.TestCase):
         self.assertEqual(recipe.retention_target.required_factors, ("C", "G"))
         self.assertEqual(recipe.retention_target.forbidden_factors, ())
         self.assertEqual(len(recipe.placements), 4)
-        self.assertEqual(recipe.placements[0].asset_id, "c-matching-composite")
+        self.assertEqual(recipe.placements[0].asset_id, "c-factor")
         self.assertEqual(recipe.placements[0].target_factor, "C")
+        self.assertEqual(recipe.placements[0].semantic_factors, ("C",))
         self.assertEqual(recipe.placements[1].asset_id, "g-same-source")
         self.assertEqual(
             recipe.placements[1].donor_sample_id,
             recipe.placements[0].donor_sample_id,
         )
+        self.assertEqual(
+            tuple(value.roi_size for value in recipe.placements[1:]),
+            recipe.retention_target.surface_roi_sizes,
+        )
         for placement in recipe.placements[1:]:
             self.assertEqual(placement.target_factor, "G")
-            self.assertEqual(placement.roi_size, 512)
-            self.assertGreaterEqual(placement.center_x_fraction, 0.28)
-            self.assertLessEqual(placement.center_x_fraction, 0.72)
-            self.assertGreaterEqual(placement.center_y_fraction, 0.28)
-            self.assertLessEqual(placement.center_y_fraction, 0.72)
+            self.assertGreaterEqual(placement.center_x_fraction, 0.18)
+            self.assertLessEqual(placement.center_x_fraction, 0.82)
+            self.assertGreaterEqual(placement.center_y_fraction, 0.18)
+            self.assertLessEqual(placement.center_y_fraction, 0.82)
 
     def test_surface_only_uses_high_count_and_forbids_c_semantic_assets(self) -> None:
         config = load_config()
@@ -793,6 +1159,7 @@ class RecipeTests(unittest.TestCase):
             "G": 1.0,
             "D": 0.0,
         }
+        retention["asset_count_by_profile"]["SURFACE_ONLY"] = [4, 4]
         assets = (
             self._asset(
                 "forbidden-c-composite",
@@ -828,7 +1195,23 @@ class RecipeTests(unittest.TestCase):
     def test_unavailable_profiles_and_surface_factors_are_renormalized(self) -> None:
         config = load_config()
         config["synthesis"]["samples_per_background"] = 1
-        config["synthesis"]["injected_asset_count"] = [1, 1]
+        config["synthesis"]["retention_targets"]["asset_count_by_profile"][
+            "C_ONLY"
+        ] = [1, 1]
+        # A factor with fewer distinct eligible assets than the configured
+        # placement count is unavailable and must not be selected only to fail
+        # later during composition.
+        cardinality_recipe = RecipeSampler(
+            (self._sample("background"),),
+            (
+                self._asset("cardinality-c", "C", "c-donor"),
+                self._asset("cardinality-d", "D", "d-donor"),
+            ),
+            dataset_fingerprint="abcdef123456",
+            config=config,
+        ).sample(0, synthesis_mode_override="inject")
+        self.assertEqual(cardinality_recipe.retention_target.profile, "C_ONLY")
+
         c_recipe = RecipeSampler(
             (self._sample("background"),),
             (self._asset("c", "C", "c-donor"),),
@@ -837,12 +1220,7 @@ class RecipeTests(unittest.TestCase):
         ).sample(0, synthesis_mode_override="inject")
         self.assertEqual(c_recipe.retention_target.profile, "C_ONLY")
 
-        retention = config["synthesis"]["retention_targets"]
-        retention["profile_probabilities"] = {
-            "C_ONLY": 0.0,
-            "C_WITH_SURFACE": 0.0,
-            "SURFACE_ONLY": 1.0,
-        }
+        self._force_surface_profile(config, "D")
         d_recipe = RecipeSampler(
             (self._sample("background"),),
             (self._asset("d", "D", "d-donor"),),
@@ -853,7 +1231,9 @@ class RecipeTests(unittest.TestCase):
         self.assertEqual(d_recipe.retention_target.required_factors, ("D",))
         self.assertEqual(d_recipe.placements[0].semantic_factors, ("F", "D"))
 
-    def test_surface_weight_uses_native_crop_semantic_density(self) -> None:
+    def test_surface_weight_uses_postcompact_normalized_semantic_density(
+        self,
+    ) -> None:
         config = load_config()
         config["synthesis"]["retention_targets"][
             "semantic_density_weight_power"
@@ -864,6 +1244,7 @@ class RecipeTests(unittest.TestCase):
             "sparse-donor",
             semantic_pixel_count=1,
             source_bbox_xyxy=(0, 0, 10, 10),
+            normalized_primary_fraction=0.01,
         )
         dense = self._asset(
             "dense",
@@ -871,6 +1252,7 @@ class RecipeTests(unittest.TestCase):
             "dense-donor",
             semantic_pixel_count=100,
             source_bbox_xyxy=(0, 0, 10, 10),
+            normalized_primary_fraction=1.0,
         )
         sampler = RecipeSampler(
             (self._sample("background"),),
@@ -883,7 +1265,10 @@ class RecipeTests(unittest.TestCase):
             sampler._source_identity(dense),
             ("abcdef123456", "dense-donor"),
         )
-        self.assertEqual(sampler._semantic_density(sparse, "G"), 0.01)
+        self.assertAlmostEqual(
+            sampler._semantic_density(sparse, "G"),
+            sparse.normalized_primary_support_fraction,
+        )
         self.assertEqual(sampler._semantic_density(dense, "G"), 1.0)
         selected = sampler._choose_weighted(
             np.random.default_rng(0),
@@ -912,14 +1297,8 @@ class RecipeTests(unittest.TestCase):
         ) -> tuple[str, str | None]:
             config = load_config()
             config["synthesis"]["samples_per_background"] = 1
-            config["synthesis"]["injected_asset_count"] = [1, 1]
             config["synthesis"]["composite_asset_probability"] = probability
-            config["synthesis"]["retention_targets"][
-                "profile_probabilities"
-            ] = {"C_ONLY": 0.0, "C_WITH_SURFACE": 0.0, "SURFACE_ONLY": 1.0}
-            config["synthesis"]["retention_targets"][
-                "surface_factor_probabilities"
-            ] = {"F": 0.0, "G": 1.0, "D": 0.0}
+            self._force_surface_profile(config, "G")
             recipe = RecipeSampler(
                 (background,),
                 assets,
@@ -965,8 +1344,8 @@ class RecipeTests(unittest.TestCase):
     ) -> None:
         config = load_config()
         config["synthesis"]["samples_per_background"] = 1
-        config["synthesis"]["injected_asset_count"] = [1, 1]
         config["synthesis"]["composite_asset_probability"] = 0.0
+        self._force_surface_profile(config, "D")
         d_base = self._asset(
             "d-base",
             "D",
@@ -1001,8 +1380,8 @@ class RecipeTests(unittest.TestCase):
         )
         config = load_config()
         config["synthesis"]["samples_per_background"] = 1
-        config["synthesis"]["injected_asset_count"] = [1, 1]
         config["synthesis"]["composite_asset_probability"] = 1.0
+        self._force_surface_profile(config, "F")
 
         recipe = RecipeSampler(
             (background,),
@@ -1017,12 +1396,13 @@ class RecipeTests(unittest.TestCase):
     def test_inject_mode_is_factor_agnostic_and_deterministic(self) -> None:
         config = load_config()
         config["synthesis"]["samples_per_background"] = 2
-        config["synthesis"]["injected_asset_count"] = [2, 2]
+        self._force_surface_profile(config, "G", count=2)
         samples = (self._sample("20_1_1"), self._sample("0_1_2"))
         assets = (
             self._asset("crack", "C", "-5_1_3"),
             self._asset("paste", "F", "0_1_9"),
             self._asset("powder", "G", "-10_1_4"),
+            self._asset("powder-2", "G", "-10_1_5"),
         )
         sampler = RecipeSampler(
             samples, assets, dataset_fingerprint="abcdef123456", config=config
@@ -1048,7 +1428,7 @@ class RecipeTests(unittest.TestCase):
     def test_fixed_sampling_namespace_is_invariant_to_luminance_policy(self) -> None:
         enabled = load_config()
         enabled["synthesis"]["samples_per_background"] = 1
-        enabled["synthesis"]["injected_asset_count"] = [1, 1]
+        self._force_surface_profile(enabled, "F")
         disabled = copy.deepcopy(enabled)
         disabled["harmonization"]["local_luminance_auxiliary"][
             "enabled"
@@ -1104,7 +1484,7 @@ class RecipeTests(unittest.TestCase):
 
     def test_same_local_id_in_a_different_dataset_is_not_self(self) -> None:
         config = load_config()
-        config["synthesis"]["injected_asset_count"] = [1, 1]
+        self._force_surface_profile(config, "F")
         background = replace(
             self._sample("shared"), image_sha256="a" * 64
         )
@@ -1126,7 +1506,7 @@ class RecipeTests(unittest.TestCase):
 
     def test_duplicate_rgb_is_hard_filtered_even_across_datasets(self) -> None:
         config = load_config()
-        config["synthesis"]["injected_asset_count"] = [1, 1]
+        self._force_surface_profile(config, "F")
         source_hash = "a" * 64
         background = replace(
             self._sample("background"), image_sha256=source_hash
@@ -1149,7 +1529,7 @@ class RecipeTests(unittest.TestCase):
 
     def test_self_only_factor_does_not_hide_an_eligible_factor(self) -> None:
         config = load_config()
-        config["synthesis"]["injected_asset_count"] = [1, 1]
+        self._force_surface_profile(config, "F")
         source_hash = "a" * 64
         background = replace(
             self._sample("background"), image_sha256=source_hash
@@ -1178,6 +1558,48 @@ class RecipeTests(unittest.TestCase):
 
 
 class AssetTensorStoreContractTests(unittest.TestCase):
+    @staticmethod
+    def _write_valid_surface_asset(root: Path) -> AssetRecord:
+        asset_path = root / "surface.npz"
+        semantic = np.zeros((4, 8, 8), dtype=np.uint8)
+        semantic[1, 2:6, 2:6] = 1
+        union = np.any(semantic > 0, axis=0)
+        np.savez_compressed(
+            asset_path,
+            relative_log_luminance=np.zeros((8, 8), dtype=np.float16),
+            relative_log_chroma=np.zeros((8, 8, 3), dtype=np.float16),
+            soft_alpha=union.astype(np.float16),
+            semantic_masks=semantic,
+        )
+        crop = (0, 0, 8, 8)
+        zoom = 1.0
+        policy_id = "semantic_union_tight_crop_max2x_v1"
+        geometry_sha256 = stable_digest(
+            {
+                "policy_id": policy_id,
+                "crop_xyxy": list(crop),
+                "zoom_factor": zoom,
+                "normalized_semantic_geometry_sha256": hashlib.sha256(
+                    np.ascontiguousarray(semantic, dtype=np.uint8).tobytes()
+                ).hexdigest(),
+            }
+        )
+        return replace(
+            RecipeTests._asset("surface", "F", "donor"),
+            path=asset_path.name,
+            sha256=hashlib.sha256(asset_path.read_bytes()).hexdigest(),
+            normalized_size=8,
+            normalized_primary_support_fraction=16 / 64,
+            normalized_semantic_pixel_counts={"F": 16},
+            normalized_semantic_union_pixel_count=16,
+            primary_normalized_frame_maximum_run_fraction=0.0,
+            transfer_crop_xyxy=crop,
+            transfer_zoom_factor=zoom,
+            surface_transfer_applied=True,
+            transfer_geometry_policy_id=policy_id,
+            transfer_geometry_sha256=geometry_sha256,
+        )
+
     def test_duplicate_asset_ids_are_rejected(self) -> None:
         asset = RecipeTests._asset("duplicate", "F", "-5_1_3")
         with tempfile.TemporaryDirectory() as directory:
@@ -1201,6 +1623,44 @@ class AssetTensorStoreContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaisesRegex(InputContractError, "INVALID_ASSET_SHA256"):
                 AssetTensorStore(directory, (asset,), cache_items=1)
+
+    def test_loader_rejects_tampered_normalized_semantic_count_metadata(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            valid = self._write_valid_surface_asset(root)
+            # Sanity-check that the fixture itself reaches and passes every
+            # persisted v6 tensor/metadata cross-check.
+            AssetTensorStore(root, (valid,), cache_items=1).get(valid.asset_id)
+            tampered = replace(
+                valid,
+                normalized_semantic_pixel_counts={"F": 15},
+            )
+
+            with self.assertRaisesRegex(
+                InputContractError,
+                "ASSET_NORMALIZED_SEMANTIC_COUNT_MISMATCH",
+            ):
+                AssetTensorStore(root, (tampered,), cache_items=1).get(
+                    tampered.asset_id
+                )
+
+    def test_loader_rejects_tampered_transfer_geometry_hash_metadata(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            valid = self._write_valid_surface_asset(root)
+            tampered = replace(valid, transfer_geometry_sha256="0" * 64)
+
+            with self.assertRaisesRegex(
+                InputContractError,
+                "ASSET_TRANSFER_GEOMETRY_HASH_MISMATCH",
+            ):
+                AssetTensorStore(root, (tampered,), cache_items=1).get(
+                    tampered.asset_id
+                )
 
 
 if __name__ == "__main__":

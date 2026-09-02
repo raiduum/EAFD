@@ -1,8 +1,9 @@
 # EAFD Raw Synthesis
 
 `eafd-raw-synth` builds deterministic synthetic RGB data from the current EAFD
-four-factor masks. Version 0.7 adds retention-profile and target-factor sampling
-that deliberately makes surface-damage outputs the majority while preserving
+four-factor masks. Version 0.8.1 retains the surface-majority target-factor
+policy and adds a version-6 local-surface donor contract with bounded tight-crop
+transfer while preserving
 the clean-recipient/donor separation, deterministic round-robin schedule,
 RGB/label consistency, bounded stochastic local-luminance auxiliary, and full
 provenance introduced in version 0.6. Legacy five-factor names,
@@ -170,7 +171,7 @@ Validate Frozen and build its four-plane donor bank once:
 eafd-raw-synth prepare-donors \
   --raw-dir /data/Raw_data/Frozen \
   --annotation-manifest /data/Raw_data/Frozen/EAFD_all_mask_manifest.json \
-  --work-dir /data/Raw_data/eafd_work_v060/Frozen
+  --work-dir /data/Raw_data/eafd_work_v081/Frozen
 ```
 
 Prepare source-only Normal RGB images once. This creates
@@ -180,48 +181,53 @@ it does not modify `Normal`:
 ```bash
 eafd-raw-synth prepare-backgrounds \
   --raw-dir /data/Raw_data/Normal \
-  --work-dir /data/Raw_data/eafd_work_v050/Normal
+  --work-dir /data/Raw_data/eafd_work_v081/Normal
 ```
 
 The background manifest records roots relative to its own location. Moving the
-complete `Raw_data` layout (including `Normal` and `eafd_work_v050`) to Linux
-therefore does not require another prepare pass. Moving only one of those trees
-breaks the declared layout and is rejected rather than silently reading a
-different source.
+complete `Raw_data` layout (including `Normal` and its background work tree) to
+Linux therefore does not require another prepare pass. Moving only one of those
+trees breaks the declared layout and is rejected rather than silently reading
+a different source.
 
-Version 0.7 accepts the existing `eafd.factor_asset_bank.v5` donor banks and
-`eafd.background_manifest.v1` background manifest. If the donor banks were
-prepared under version 0.6 and the Normal background under version 0.5, keep
-the `eafd_work_v060` donor-bank directories and `eafd_work_v050/Normal`; do
-**not** run either prepare command again. Run only `generate`, writing to a new
-version 0.7 output directory so the older synthetic output remains immutable
-and auditable.
+Version 0.8.1 requires a newly built `eafd.factor_asset_bank.v6` donor bank.
+Version-5 banks cannot be reused because version 6 changes the stored transfer
+geometry, semantic-count attestations, and locality metadata. Rebuilding a
+donor bank does not relabel or modify its authoritative masks. In contrast, an
+existing `eafd.background_manifest.v1` Normal background bundle remains
+compatible and may be referenced in place of the fresh
+`eafd_work_v081/Normal` example above, provided its source RGB tree and sealed
+ROI artifacts have not moved relative to the manifest.
 
 Apply Frozen donor factors to Normal backgrounds:
 
 ```bash
 eafd-raw-synth generate \
-  --background-manifest /data/Raw_data/eafd_work_v050/Normal/background_manifest.json \
-  --asset-bank /data/Raw_data/eafd_work_v060/Frozen/asset_bank \
-  --output /data/Raw_data/synthetic_output/normal_frozen_v070_001 \
+  --background-manifest /data/Raw_data/eafd_work_v081/Normal/background_manifest.json \
+  --asset-bank /data/Raw_data/eafd_work_v081/Frozen/asset_bank \
+  --output /data/Raw_data/synthetic_output/normal_frozen_v081_001 \
   --start-index 0 --count 1000
 ```
 
+The `/data/...` command above is the default required-CUDA Linux path. For a
+local Apple-silicon run, insert `--device mps` before `generate`; use
+`--device cpu` only for a slower portable run.
+
 To use both Frozen and Ambiguous donors, repeat `--asset-bank`. Run the shown
-Ambiguous preparation command only if its version 5 bank does not already
-exist. Bank order is semantically irrelevant and duplicate banks are rejected:
+Ambiguous preparation command to build its required version-6 bank. Bank order
+is semantically irrelevant and duplicate banks are rejected:
 
 ```bash
 eafd-raw-synth prepare-donors \
   --raw-dir /data/Raw_data/Ambiguous \
   --annotation-manifest /data/Raw_data/Ambiguous/EAFD_ambiguous_mask_manifest.json \
-  --work-dir /data/Raw_data/eafd_work_v060/Ambiguous
+  --work-dir /data/Raw_data/eafd_work_v081/Ambiguous
 
 eafd-raw-synth generate \
-  --background-manifest /data/Raw_data/eafd_work_v050/Normal/background_manifest.json \
-  --asset-bank /data/Raw_data/eafd_work_v060/Frozen/asset_bank \
-  --asset-bank /data/Raw_data/eafd_work_v060/Ambiguous/asset_bank \
-  --output /data/Raw_data/synthetic_output/normal_mixed_v070_001 \
+  --background-manifest /data/Raw_data/eafd_work_v081/Normal/background_manifest.json \
+  --asset-bank /data/Raw_data/eafd_work_v081/Frozen/asset_bank \
+  --asset-bank /data/Raw_data/eafd_work_v081/Ambiguous/asset_bank \
+  --output /data/Raw_data/synthetic_output/normal_mixed_v081_001 \
   --start-index 0 --count 1000
 ```
 
@@ -237,7 +243,7 @@ but most C-targeted recipes now require a retained F/G/D companion. The
 clean label when the background is already damaged. All final labels are
 derived after compositing.
 
-For each `inject` recipe, version 0.7 first chooses one retention profile using
+For each `inject` recipe, version 0.8.1 first chooses one retention profile using
 the following defaults:
 
 ```text
@@ -252,12 +258,47 @@ profile with surface damage, the target factor is selected with `F/G/D` weights
 of `0.25/0.40/0.35`. These probabilities are renormalized only when a background
 has no eligible non-self asset for a configured profile or factor; the realized
 counts are written to `run_summary.json`. Surface-targeted sampling favors
-semantically denser assets and places them at a larger fixed scale. The selected
-profile and target factor are fixed for all deterministic retry attempts of
-that sample, so a failed G attempt, for example, cannot silently become an
-easier C or F sample. An attempt is accepted only when every required factor has
-both nonempty injected support and nonempty final retained support after
-scoring. Thus `C_WITH_SURFACE` requires both C and its selected surface factor.
+semantically denser assets. Version 0.8.1 replaces the former four-by-512 fixed
+geometry with a fixed-per-sample, multiscale ROI plan. `C_WITH_SURFACE` always
+uses four placements: one factor-only C asset plus three F/G/D surface assets.
+`SURFACE_ONLY` uses three or four surface placements, while `C_ONLY` uses one
+or two C placements. The plan enforces a factor-specific minimum total nominal
+placement-ROI area relative to the 1024-by-1024 output frame: 0.75 for F and G,
+and 0.40 for D. Distinct surface centers must be separated by at least 0.18 in
+normalized output-frame coordinates. Placement centers are sampled
+from the recipient's sealed specimen ROI, with 35% of surface centers drawn from
+its outer 25% radial band. In `C_WITH_SURFACE`, C is placed near one selected
+surface center with probability 0.60 and is otherwise independently sampled.
+The profile, target factor, placement count, and ROI-size plan are fixed for all
+deterministic retry attempts of that sample, so a failed G attempt cannot
+silently become an easier C or F sample. An attempt is accepted only when every
+required factor has both nonempty injected support and nonempty final retained
+support after scoring. Thus `C_WITH_SURFACE` requires both C and its selected
+surface factor.
+
+Surface donor selection is deliberately local. A primary F/G/D component is
+ineligible for copy/paste when it covers more than 10% of its source specimen,
+when its expanded source crop spans more than 50% of either source-image
+dimension, or when its semantic support fills more than 25% of the expanded
+source crop. After normalization, primary support must occupy at least 0.20
+of the frame for F/G or 0.10 for D, and the maximum continuous primary-support
+run on a normalized frame edge may not exceed 0.20.
+Those specimen-scale or closed solid masks remain valid annotations, but
+copying them as one patch would transfer the donor cylinder's circular edge or
+a large closed sector into both RGB and the synthetic label. This locality gate
+is included in the deterministic recipe fingerprint.
+
+Eligible F/G/D assets use the version-6
+`semantic_union_tight_crop_max2x_v1` transfer policy. Donor RGB appearance,
+alpha, and all semantic planes receive the same square crop around their
+semantic union with a four-pixel safety border, then the same resize into the
+normalized frame. Enlargement is bounded to 2x. This removes unused
+specimen-scale context without inventing or independently warping factor
+geometry. C assets bypass this surface compaction step: their prepared tensor
+and crop are retained identically (`zoom = 1`, full crop). Surface placement
+slots also exclude C semantics, so a surface crop cannot enlarge an incidental
+C plane. These payload and attestation changes are why every donor bank must be
+rebuilt as version 6.
 
 These profiles rebalance synthesized examples; they do not change the physical
 label contract. Factor scores still use the same H/M/L bands and the same 0.25
@@ -362,16 +403,16 @@ Current contract schema IDs are:
 ```text
 eafd.raw_manifest.v3
 eafd.background_manifest.v1
-eafd.factor_asset_bank.v5
-eafd.synthetic_record.v6
-eafd.synthesis_run_summary.v6
+eafd.factor_asset_bank.v6
+eafd.synthetic_record.v7
+eafd.synthesis_run_summary.v7
 ```
 
-Version 0.7 directly reuses version 0.6's `eafd.factor_asset_bank.v5` donor
-banks and `eafd.background_manifest.v1` background manifests; no donor or
-background re-prepare is required. Donor banks older than v5 remain
-incompatible. Authoritative annotation manifests and masks do not need to be
-relabeled. Synthetic records preserve
+Version 0.8.1 requires `eafd.factor_asset_bank.v6` donor banks; every older
+donor-bank schema, including version 5, is incompatible and must be rebuilt.
+`eafd.background_manifest.v1` remains reusable, so a compatible Normal
+background does not require re-preparation. Authoritative annotation manifests
+and masks do not need to be relabeled. Synthetic records preserve
 factor scores and levels, EAFD score and level, source-score snapshots,
 specimen pixel count, scoring policy IDs, local-luminance selection and realized
 L* statistics, selected retention profile and target factor, recipes, and file
@@ -388,11 +429,12 @@ background manifest by path or as a parsed object is identical. Execution-only
 settings such as device, batch size, cache size, and writer count do not alter
 synthetic IDs or recipe seeds.
 
-For the version 0.7 migration, retain the existing prepared inputs (for example
-`eafd_work_v060/Frozen`, `eafd_work_v060/Ambiguous`, and
-`eafd_work_v050/Normal/background_manifest.json`) provided their source RGB
-trees and sealed ROI artifacts have not moved relative to their manifest
-bundles. Reinstall the version 0.7 package and rerun only `generate` into a
-fresh output directory such as `synthetic_output/normal_mixed_v070_001`; do not
-overwrite a version 0.6 synthetic output or rerun preparation merely to adopt
-the new retention policy.
+For the version 0.8.1 migration, reinstall the package and run
+`prepare-donors` for each donor dataset into a fresh work directory such as
+`eafd_work_v081/Frozen` or `eafd_work_v081/Ambiguous`. Reuse an existing
+version-1 Normal background manifest when its relative source/ROI bundle is
+intact, or run `prepare-backgrounds` once when it is not. Then run `generate`
+into a fresh output directory such as
+`synthetic_output/normal_mixed_v081_001`. Do not overwrite an older prepared
+donor bank or synthetic output; keeping each version immutable preserves replay
+and auditability.

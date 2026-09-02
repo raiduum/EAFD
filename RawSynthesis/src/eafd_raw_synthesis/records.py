@@ -139,6 +139,18 @@ class AssetRecord:
     source_specimen_area_fraction: float
     semantic_pixel_counts: dict[str, int]
     overlap_fractions: dict[str, float]
+    # Geometry audit fields persisted by the v6 donor-bank contract.  They
+    # describe the normalized primary plane actually consumed by synthesis,
+    # rather than an approximation from the source-resolution bounding box.
+    normalized_primary_support_fraction: float
+    normalized_semantic_pixel_counts: dict[str, int]
+    normalized_semantic_union_pixel_count: int
+    primary_normalized_frame_maximum_run_fraction: float
+    transfer_crop_xyxy: tuple[int, int, int, int]
+    transfer_zoom_factor: float
+    surface_transfer_applied: bool
+    transfer_geometry_policy_id: str
+    transfer_geometry_sha256: str
     # The v5 bank persists source dataset/image identity. Bank and source-asset
     # IDs remain runtime bindings so independently prepared banks can be routed
     # together without rewriting either bank on disk.
@@ -150,6 +162,7 @@ class AssetRecord:
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["source_bbox_xyxy"] = list(self.source_bbox_xyxy)
+        data["transfer_crop_xyxy"] = list(self.transfer_crop_xyxy)
         data["semantic_factors"] = list(self.semantic_factors)
         for key in (
             "source_dataset_fingerprint",
@@ -165,5 +178,6 @@ class AssetRecord:
     def from_dict(cls, data: dict[str, Any]) -> "AssetRecord":
         values = dict(data)
         values["source_bbox_xyxy"] = tuple(values["source_bbox_xyxy"])
+        values["transfer_crop_xyxy"] = tuple(values["transfer_crop_xyxy"])
         values["semantic_factors"] = tuple(values["semantic_factors"])
         return cls(**values)

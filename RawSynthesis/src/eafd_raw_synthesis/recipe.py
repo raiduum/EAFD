@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 from dataclasses import asdict, dataclass
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 import numpy as np
 
@@ -20,6 +21,19 @@ _RETENTION_PROFILES: tuple[str, ...] = (
 _SURFACE_FACTORS: tuple[str, ...] = ("F", "G", "D")
 
 
+@dataclass(frozen=True)
+class _SpecimenGeometry:
+    x_min: int
+    x_max: int
+    y_min: int
+    y_max: int
+    center_x: float
+    center_y: float
+    radius_x: float
+    radius_y: float
+    periphery_radius_threshold: float
+
+
 def derive_seed(run_seed: int, synthetic_id: str, stage: str, attempt: int = 0) -> int:
     payload = f"{run_seed}|{synthetic_id}|{stage}|{attempt}".encode("utf-8")
     return int.from_bytes(hashlib.blake2b(payload, digest_size=8).digest(), "little")
@@ -33,11 +47,14 @@ class RetentionTarget:
     required_factors: tuple[str, ...]
     forbidden_factors: tuple[str, ...]
     target_seed: int
+    placement_count: int = 0
+    surface_roi_sizes: tuple[int, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["required_factors"] = list(self.required_factors)
         data["forbidden_factors"] = list(self.forbidden_factors)
+        data["surface_roi_sizes"] = list(self.surface_roi_sizes)
         return data
 
 
@@ -97,6 +114,8 @@ class SampleRecipe:
     placements: tuple[PlacementRecipe, ...]
     observation: dict[str, float | bool]
     retention_target: RetentionTarget = _NO_INJECTION_RETENTION_TARGET
+    surface_periphery_slot_count: int = 0
+    c_surface_spatial_coupling_applied: bool = False
     background_schedule: str = ""
     background_schedule_round: int = 0
     background_schedule_position: int = 0
@@ -127,6 +146,7 @@ class RecipeSampler:
         sampling_fingerprint: str | None = None,
         background_dataset_fingerprint: str | None = None,
         config: dict[str, Any],
+        specimen_roi_provider: Callable[[str], np.ndarray] | None = None,
     ) -> None:
         self.samples = tuple(sorted(samples, key=lambda item: item.sample_id))
         self.assets = tuple(sorted(assets, key=lambda item: item.asset_id))
@@ -143,6 +163,8 @@ class RecipeSampler:
             background_dataset_fingerprint or dataset_fingerprint
         )
         self.config = config
+        self.specimen_roi_provider = specimen_roi_provider
+        self._specimen_geometry_cache: dict[str, _SpecimenGeometry] = {}
         self.run_seed = int(config["seed"])
         self.synthesis = config["synthesis"]
         self.background_schedule = str(
@@ -259,6 +281,21 @@ class RecipeSampler:
     def _semantic_density(asset: AssetRecord, factor: str | None) -> float:
         if factor is None:
             return 1.0
+        if factor in _SURFACE_FACTORS:
+            return min(
+                max(
+                    asset.normalized_semantic_pixel_counts.get(factor, 0)
+                    / float(max(asset.normalized_size * asset.normalized_size, 1)),
+                    0.0,
+                ),
+                1.0,
+            )
+        return RecipeSampler._source_semantic_density(asset, factor)
+
+    @staticmethod
+    def _source_semantic_density(asset: AssetRecord, factor: str | None) -> float:
+        if factor is None:
+            return 1.0
         x0, y0, x1, y1 = asset.source_bbox_xyxy
         crop_pixels = max((x1 - x0) * (y1 - y0), 1)
         return min(
@@ -368,6 +405,12 @@ class RecipeSampler:
                 candidates = tuple(
                     asset for asset in candidates if asset.asset_kind == kind
                 )
+        if factor in _SURFACE_FACTORS:
+            candidates = tuple(
+                asset
+                for asset in candidates
+                if self._is_eligible_surface_anchor(asset)
+            )
         if forbid_c_semantic:
             candidates = tuple(
                 asset for asset in candidates if "C" not in asset.semantic_factors
@@ -378,6 +421,193 @@ class RecipeSampler:
             background_image_sha256=background_image_sha256,
             used_asset_ids=used_asset_ids or set(),
         )
+
+    def _is_eligible_surface_anchor(self, asset: AssetRecord) -> bool:
+        """Select local, compacted F/G/D assets with score headroom.
+
+        Specimen-scale or crop-filling masks can transfer circular/sector
+        donor boundaries.  The v6 bank first compacts bounded local semantics
+        with one common transform, then this gate excludes global geometry and
+        assets whose exact post-compact primary support cannot reach the
+        physical factor thresholds.  C assets are intentionally unaffected.
+        """
+
+        return not self._surface_anchor_rejection_reasons(asset)
+
+    def _surface_anchor_rejection_reasons(
+        self, asset: AssetRecord
+    ) -> tuple[str, ...]:
+        reasons: list[str] = []
+        minimum_support = float(
+            self.retention_config[
+                "surface_asset_minimum_normalized_primary_support_fraction"
+            ][asset.primary_factor]
+        )
+        if float(asset.normalized_primary_support_fraction) < minimum_support:
+            reasons.append("normalized_primary_support")
+        maximum_area = float(
+            self.retention_config[
+                "surface_asset_maximum_source_specimen_area_fraction"
+            ]
+        )
+        if float(asset.source_specimen_area_fraction) > maximum_area:
+            reasons.append("source_specimen_area")
+        x0, y0, x1, y1 = asset.source_bbox_xyxy
+        maximum_dimension = float(
+            self.retention_config[
+                "surface_asset_maximum_source_dimension_fraction"
+            ]
+        )
+        width_fraction = max(x1 - x0, 0) / float(max(asset.source_width, 1))
+        height_fraction = max(y1 - y0, 0) / float(max(asset.source_height, 1))
+        if max(width_fraction, height_fraction) > maximum_dimension:
+            reasons.append("source_dimension_span")
+        maximum_density = float(
+            self.retention_config[
+                "surface_asset_maximum_semantic_bbox_fraction"
+            ]
+        )
+        if self._source_semantic_density(asset, asset.primary_factor) > (
+            maximum_density
+        ):
+            reasons.append("semantic_bbox_density")
+        maximum_edge_run = float(
+            self.retention_config[
+                "surface_asset_maximum_content_edge_run_fraction"
+            ]
+        )
+        if (
+            float(asset.primary_normalized_frame_maximum_run_fraction)
+            > maximum_edge_run
+        ):
+            reasons.append("content_edge_run")
+        return tuple(reasons)
+
+    @property
+    def surface_asset_geometry_summary(self) -> dict[str, Any]:
+        """Expose the compact-local donor pool and every fail-closed gate."""
+
+        by_factor: dict[str, dict[str, Any]] = {}
+        for factor in _SURFACE_FACTORS:
+            candidates = self.assets_by_factor[factor]
+            rejection_counts = {
+                "normalized_primary_support": 0,
+                "source_specimen_area": 0,
+                "source_dimension_span": 0,
+                "semantic_bbox_density": 0,
+                "content_edge_run": 0,
+            }
+            eligible_count = 0
+            for asset in candidates:
+                reasons = self._surface_anchor_rejection_reasons(asset)
+                if not reasons:
+                    eligible_count += 1
+                for reason in reasons:
+                    rejection_counts[reason] += 1
+            by_factor[factor] = {
+                "total_primary_asset_count": len(candidates),
+                "eligible_primary_asset_count": eligible_count,
+                "rejected_primary_asset_count": len(candidates) - eligible_count,
+                "rejection_count_by_reason": rejection_counts,
+            }
+        return {
+            "policy_id": self.retention_config["surface_asset_locality_policy_id"],
+            "minimum_normalized_primary_support_fraction": dict(
+                self.retention_config[
+                    "surface_asset_minimum_normalized_primary_support_fraction"
+                ]
+            ),
+            "maximum_source_specimen_area_fraction": float(
+                self.retention_config[
+                    "surface_asset_maximum_source_specimen_area_fraction"
+                ]
+            ),
+            "maximum_source_dimension_fraction": float(
+                self.retention_config[
+                    "surface_asset_maximum_source_dimension_fraction"
+                ]
+            ),
+            "maximum_semantic_bbox_fraction": float(
+                self.retention_config[
+                    "surface_asset_maximum_semantic_bbox_fraction"
+                ]
+            ),
+            "maximum_content_edge_run_fraction": float(
+                self.retention_config[
+                    "surface_asset_maximum_content_edge_run_fraction"
+                ]
+            ),
+            "by_factor": by_factor,
+        }
+
+    def _profile_placement_count(
+        self, rng: np.random.Generator, profile: str
+    ) -> int:
+        low, high = map(
+            int,
+            self.retention_config["asset_count_by_profile"][profile],
+        )
+        return int(rng.integers(low, high + 1))
+
+    def _surface_roi_plan(
+        self,
+        rng: np.random.Generator,
+        slot_count: int,
+        surface_factor: str,
+    ) -> tuple[int, ...]:
+        """Choose a fixed, feasible multiscale plan for every retry.
+
+        The previous geometry forced every surface slot to 512 px.  Sampling
+        the scale plan from the target seed preserves retry semantics while
+        allowing 256/384/512-like buckets.  The aggregate nominal ROI-area
+        floor prevents a small/peripheral plan from being predictably unable
+        to reach the physical F/G area-retention threshold.
+        """
+
+        if slot_count <= 0:
+            return ()
+        output_height = int(self.synthesis["output_height"])
+        output_width = int(self.synthesis["output_width"])
+        output_min = min(output_height, output_width)
+        scale_fractions = np.asarray(
+            self.retention_config["surface_target_scale_fractions"],
+            dtype=np.float64,
+        )
+        probabilities = np.asarray(
+            self.retention_config["surface_target_scale_probabilities"],
+            dtype=np.float64,
+        )
+        available_sizes = tuple(
+            self._bucket_size(float(scale) * output_min)
+            for scale in scale_fractions
+        )
+        minimum_area = float(
+            self.retention_config[
+                "surface_target_minimum_total_roi_area_fraction_by_factor"
+            ][surface_factor]
+        )
+        denominator = float(output_height * output_width)
+        feasible: list[tuple[int, ...]] = []
+        feasible_weights: list[float] = []
+        indexed_sizes = tuple(enumerate(available_sizes))
+        for indexed_plan in itertools.product(indexed_sizes, repeat=slot_count):
+            plan = tuple(int(value[1]) for value in indexed_plan)
+            weight = float(
+                np.prod([probabilities[value[0]] for value in indexed_plan])
+            )
+            if weight <= 0.0:
+                continue
+            if sum(value * value for value in plan) / denominator < minimum_area:
+                continue
+            feasible.append(plan)
+            feasible_weights.append(weight)
+        if not feasible:
+            raise InputContractError(
+                f"SURFACE_ROI_PLAN_UNREACHABLE: {surface_factor}/{slot_count}"
+            )
+        normalized_weights = np.asarray(feasible_weights, dtype=np.float64)
+        normalized_weights /= normalized_weights.sum()
+        return feasible[int(rng.choice(len(feasible), p=normalized_weights))]
 
     def _retention_target(
         self,
@@ -396,6 +626,8 @@ class RecipeSampler:
                 required_factors=(),
                 forbidden_factors=(),
                 target_seed=target_seed,
+                placement_count=0,
+                surface_roi_sizes=(),
             )
         if mode != "inject":
             raise InputContractError(f"unsupported synthesis mode: {mode}")
@@ -406,37 +638,39 @@ class RecipeSampler:
             background_sample_id=background_sample_id,
             background_image_sha256=background_image_sha256,
         )
-        any_c_anchors = self._eligible_primary_assets(
-            "C",
-            background_sample_id=background_sample_id,
-            background_image_sha256=background_image_sha256,
-        )
         surface_by_profile: dict[str, set[str]] = {
             "C_WITH_SURFACE": set(),
             "SURFACE_ONLY": set(),
         }
+        count_ranges = self.retention_config["asset_count_by_profile"]
+        c_only_required = int(count_ranges["C_ONLY"][1])
+        c_with_surface_required = int(count_ranges["C_WITH_SURFACE"][1]) - 1
+        surface_only_required = int(count_ranges["SURFACE_ONLY"][1])
         surface_probabilities = self.retention_config[
             "surface_factor_probabilities"
         ]
         for factor in _SURFACE_FACTORS:
             if float(surface_probabilities[factor]) <= 0.0:
                 continue
-            if any_c_anchors and self._eligible_primary_assets(
-                factor,
-                background_sample_id=background_sample_id,
-                background_image_sha256=background_image_sha256,
-            ):
-                surface_by_profile["C_WITH_SURFACE"].add(factor)
-            if self._eligible_primary_assets(
+            c_with_candidates = self._eligible_primary_assets(
                 factor,
                 background_sample_id=background_sample_id,
                 background_image_sha256=background_image_sha256,
                 forbid_c_semantic=True,
-            ):
+            )
+            if c_factor_assets and len(c_with_candidates) >= c_with_surface_required:
+                surface_by_profile["C_WITH_SURFACE"].add(factor)
+            surface_only_candidates = self._eligible_primary_assets(
+                factor,
+                background_sample_id=background_sample_id,
+                background_image_sha256=background_image_sha256,
+                forbid_c_semantic=True,
+            )
+            if len(surface_only_candidates) >= surface_only_required:
                 surface_by_profile["SURFACE_ONLY"].add(factor)
 
         available_profiles: set[str] = set()
-        if c_factor_assets:
+        if len(c_factor_assets) >= c_only_required:
             available_profiles.add("C_ONLY")
         for profile in ("C_WITH_SURFACE", "SURFACE_ONLY"):
             if surface_by_profile[profile]:
@@ -470,6 +704,12 @@ class RecipeSampler:
         else:
             required_factors = (str(surface_factor),)
             forbidden_factors = ("C",)
+        placement_count = self._profile_placement_count(rng, profile)
+        surface_slot_count = (
+            placement_count - 1
+            if profile == "C_WITH_SURFACE"
+            else placement_count if profile == "SURFACE_ONLY" else 0
+        )
         return RetentionTarget(
             policy_id=policy_id,
             profile=profile,
@@ -477,6 +717,16 @@ class RecipeSampler:
             required_factors=required_factors,
             forbidden_factors=forbidden_factors,
             target_seed=target_seed,
+            placement_count=placement_count,
+            surface_roi_sizes=(
+                self._surface_roi_plan(
+                    rng,
+                    surface_slot_count,
+                    str(surface_factor),
+                )
+                if surface_factor is not None
+                else ()
+            ),
         )
 
     def _choose_kind_pool(
@@ -513,16 +763,7 @@ class RecipeSampler:
             raise InputContractError(f"unsupported synthesis mode: {mode}")
         if not self.available_factors:
             raise InputContractError("inject mode requires at least one factor asset")
-        injected_low, injected_high = map(
-            int, self.synthesis["injected_asset_count"]
-        )
-        count = (
-            injected_low
-            if retention_target.profile == "C_ONLY"
-            else injected_high
-        )
-        if retention_target.profile == "C_WITH_SURFACE":
-            count = max(count, 2)
+        count = int(retention_target.placement_count)
         selected: list[tuple[AssetRecord, str]] = []
         used_assets: set[str] = set()
         used_donors: set[tuple[str, str]] = set()
@@ -560,17 +801,12 @@ class RecipeSampler:
             return selected
 
         if retention_target.profile == "C_WITH_SURFACE":
-            matching_composites = tuple(
-                asset
-                for asset in self._eligible_primary_assets(
-                    "C",
-                    kind="composite_patch",
-                    background_sample_id=background_sample_id,
-                    background_image_sha256=background_image_sha256,
-                )
-                if surface_factor in asset.semantic_factors
-            )
-            anchor_candidates = matching_composites or self._eligible_primary_assets(
+            # Primary-C assets intentionally bypass surface tight-cropping so
+            # that crack geometry remains byte-identical.  A C composite could
+            # therefore carry an uncompacted F/G/D specimen footprint through
+            # this bypass.  Keep the dedicated C anchor factor-only; the three
+            # local surface slots provide the requested companion evidence.
+            anchor_candidates = self._eligible_primary_assets(
                 "C",
                 kind="factor_patch",
                 background_sample_id=background_sample_id,
@@ -604,7 +840,11 @@ class RecipeSampler:
                 and bool(self.retention_config["prefer_same_source_companion"])
             ):
                 source_identity = self._source_identity(selected[0][0])
-            forbid_c = retention_target.profile == "SURFACE_ONLY"
+            # Every surface slot excludes C semantics.  C_WITH_SURFACE already
+            # has a dedicated, unmodified primary-C anchor; allowing a compacted
+            # surface composite to carry extra C would make C geometry depend
+            # on the surface transfer policy.
+            forbid_c = True
 
             def pools_for(
                 preferred_source: tuple[str, str] | None,
@@ -662,6 +902,166 @@ class RecipeSampler:
             )
         return min(buckets, key=lambda value: abs(value - desired))
 
+    def _specimen_geometry(
+        self, sample_id: str
+    ) -> tuple[np.ndarray, _SpecimenGeometry] | None:
+        if self.specimen_roi_provider is None:
+            return None
+        mask = np.asarray(self.specimen_roi_provider(sample_id), dtype=bool)
+        expected_shape = (
+            int(self.synthesis["output_height"]),
+            int(self.synthesis["output_width"]),
+        )
+        if mask.shape != expected_shape:
+            raise InputContractError(
+                f"SPECIMEN_ROI_PROVIDER_SHAPE_MISMATCH: {sample_id}: "
+                f"{mask.shape} != {expected_shape}"
+            )
+        cached = self._specimen_geometry_cache.get(sample_id)
+        if cached is not None:
+            return mask, cached
+        ys, xs = np.nonzero(mask)
+        if xs.size == 0:
+            raise InputContractError(
+                f"SPECIMEN_ROI_PROVIDER_EMPTY: {sample_id}"
+            )
+        center_x = float(xs.mean())
+        center_y = float(ys.mean())
+        radius_x = max(
+            center_x - float(xs.min()), float(xs.max()) - center_x, 1.0
+        )
+        radius_y = max(
+            center_y - float(ys.min()), float(ys.max()) - center_y, 1.0
+        )
+        normalized_radius = np.hypot(
+            (xs.astype(np.float64) - center_x) / radius_x,
+            (ys.astype(np.float64) - center_y) / radius_y,
+        )
+        band_fraction = float(
+            self.retention_config["surface_target_periphery_band_fraction"]
+        )
+        geometry = _SpecimenGeometry(
+            x_min=int(xs.min()),
+            x_max=int(xs.max()),
+            y_min=int(ys.min()),
+            y_max=int(ys.max()),
+            center_x=center_x,
+            center_y=center_y,
+            radius_x=radius_x,
+            radius_y=radius_y,
+            periphery_radius_threshold=float(
+                np.quantile(normalized_radius, 1.0 - band_fraction)
+            ),
+        )
+        self._specimen_geometry_cache[sample_id] = geometry
+        return mask, geometry
+
+    def _sample_specimen_center(
+        self,
+        rng: np.random.Generator,
+        sample_id: str,
+        *,
+        band: str | None = None,
+    ) -> tuple[float, float]:
+        provided = self._specimen_geometry(sample_id)
+        if provided is None:
+            low, high = map(float, self.synthesis["center_fraction"])
+            return float(rng.uniform(low, high)), float(rng.uniform(low, high))
+        mask, geometry = provided
+        height, width = mask.shape
+        for _ in range(512):
+            x = int(rng.integers(geometry.x_min, geometry.x_max + 1))
+            y = int(rng.integers(geometry.y_min, geometry.y_max + 1))
+            if not mask[y, x]:
+                continue
+            radius = float(
+                np.hypot(
+                    (x - geometry.center_x) / geometry.radius_x,
+                    (y - geometry.center_y) / geometry.radius_y,
+                )
+            )
+            if band == "periphery" and (
+                radius < geometry.periphery_radius_threshold
+            ):
+                continue
+            if band == "core" and radius >= geometry.periphery_radius_threshold:
+                continue
+            return x / max(width - 1, 1), y / max(height - 1, 1)
+        raise InputContractError(
+            f"SPECIMEN_ROI_CENTER_SAMPLING_EXHAUSTED: {sample_id}/{band}"
+        )
+
+    def _sample_coupled_center(
+        self,
+        rng: np.random.Generator,
+        sample_id: str,
+        anchor: tuple[float, float],
+    ) -> tuple[float, float]:
+        distance_low, distance_high = map(
+            float,
+            self.retention_config[
+                "c_surface_spatial_coupling_distance_fraction"
+            ],
+        )
+        provided = self._specimen_geometry(sample_id)
+        if provided is None:
+            low, high = map(float, self.synthesis["center_fraction"])
+            for _ in range(128):
+                angle = float(rng.uniform(0.0, 2.0 * np.pi))
+                distance = float(rng.uniform(distance_low, distance_high))
+                candidate = (
+                    anchor[0] + np.cos(angle) * distance,
+                    anchor[1] + np.sin(angle) * distance,
+                )
+                if low <= candidate[0] <= high and low <= candidate[1] <= high:
+                    return float(candidate[0]), float(candidate[1])
+            return anchor
+        mask, _ = provided
+        height, width = mask.shape
+        anchor_x = anchor[0] * max(width - 1, 1)
+        anchor_y = anchor[1] * max(height - 1, 1)
+        reference = float(min(height, width) - 1)
+        for _ in range(128):
+            angle = float(rng.uniform(0.0, 2.0 * np.pi))
+            distance = float(rng.uniform(distance_low, distance_high)) * reference
+            x = int(round(anchor_x + np.cos(angle) * distance))
+            y = int(round(anchor_y + np.sin(angle) * distance))
+            if 0 <= x < width and 0 <= y < height and mask[y, x]:
+                return x / max(width - 1, 1), y / max(height - 1, 1)
+        return anchor
+
+    def _sample_separated_surface_center(
+        self,
+        rng: np.random.Generator,
+        sample_id: str,
+        existing: list[tuple[float, float]],
+        *,
+        band: str,
+    ) -> tuple[float, float]:
+        """Sample a specimen-safe center without predictable ROI pile-up."""
+
+        minimum_distance = float(
+            self.retention_config[
+                "surface_target_minimum_center_distance_fraction"
+            ]
+        )
+        for _ in range(512):
+            candidate = self._sample_specimen_center(
+                rng,
+                sample_id,
+                band=band,
+            )
+            if all(
+                float(np.hypot(candidate[0] - x, candidate[1] - y))
+                >= minimum_distance
+                for x, y in existing
+            ):
+                return candidate
+        raise InputContractError(
+            "SURFACE_CENTER_SEPARATION_EXHAUSTED: "
+            f"{sample_id}/{band}/{len(existing)}"
+        )
+
     def sample(
         self,
         synthetic_index: int,
@@ -706,65 +1106,93 @@ class RecipeSampler:
             background.sample_id,
             retention_target,
         )
+        if len(selected_assets) != int(retention_target.placement_count):
+            raise InputContractError(
+                "RETENTION_TARGET_ASSET_COUNT_UNREACHABLE: "
+                f"{synthetic_id}/{retention_target.profile}/"
+                f"{len(selected_assets)}/{retention_target.placement_count}"
+            )
         min_scale, max_scale = map(float, self.synthesis["placement_scale_fraction"])
-        min_center, max_center = map(float, self.synthesis["center_fraction"])
         min_rotation, max_rotation = map(float, self.synthesis["rotation_degrees"])
         min_strength, max_strength = map(float, self.synthesis["residual_strength"])
         output_min = min(
             int(self.synthesis["output_height"]),
             int(self.synthesis["output_width"]),
         )
-        surface_center_min = min_center
-        surface_center_max = max_center
-        surface_scale = max_scale
-        if retention_target.surface_factor is not None:
-            target_center_min, target_center_max = map(
-                float,
-                self.retention_config["surface_target_center_fraction"],
-            )
-            surface_center_min = max(min_center, target_center_min)
-            surface_center_max = min(max_center, target_center_max)
-            if surface_center_min > surface_center_max:
-                raise InputContractError(
-                    "surface target center range does not intersect the base range"
-                )
-            surface_scale = min(
-                max(
-                    max_scale,
-                    float(
+        surface_centers: list[tuple[float, float]] = []
+        placement_centers: list[tuple[float, float]] = []
+        placement_roi_sizes: list[int] = []
+        surface_slot = 0
+        surface_periphery_slot_count = 0
+        for _, target_factor in selected_assets:
+            if target_factor in _SURFACE_FACTORS:
+                periphery = bool(
+                    composition_rng.random()
+                    < float(
                         self.retention_config[
-                            "surface_target_min_scale_fraction"
+                            "surface_target_periphery_probability"
                         ]
-                    ),
-                ),
-                1.0,
+                    )
+                )
+                surface_periphery_slot_count += int(periphery)
+                center = self._sample_separated_surface_center(
+                    composition_rng,
+                    background.sample_id,
+                    surface_centers,
+                    band="periphery" if periphery else "core",
+                )
+                surface_centers.append(center)
+                placement_centers.append(center)
+                placement_roi_sizes.append(
+                    int(retention_target.surface_roi_sizes[surface_slot])
+                )
+                surface_slot += 1
+            else:
+                placement_centers.append(
+                    self._sample_specimen_center(
+                        composition_rng, background.sample_id
+                    )
+                )
+                scale_fraction = float(
+                    composition_rng.uniform(min_scale, max_scale)
+                )
+                placement_roi_sizes.append(
+                    self._bucket_size(scale_fraction * output_min)
+                )
+        c_surface_spatial_coupling_applied = bool(
+            retention_target.profile == "C_WITH_SURFACE"
+            and surface_centers
+            and composition_rng.random()
+            < float(
+                self.retention_config[
+                    "c_surface_spatial_coupling_probability"
+                ]
+            )
+        )
+        if c_surface_spatial_coupling_applied:
+            c_index = next(
+                index
+                for index, (_, target_factor) in enumerate(selected_assets)
+                if target_factor == "C"
+            )
+            anchor = surface_centers[
+                int(composition_rng.integers(0, len(surface_centers)))
+            ]
+            placement_centers[c_index] = self._sample_coupled_center(
+                composition_rng, background.sample_id, anchor
             )
         placements_list: list[PlacementRecipe] = []
         for z_order, (asset, target_factor) in enumerate(selected_assets):
-            is_surface_target = target_factor in _SURFACE_FACTORS
-            center_low = surface_center_min if is_surface_target else min_center
-            center_high = surface_center_max if is_surface_target else max_center
-            scale_fraction = (
-                surface_scale
-                if is_surface_target
-                else float(composition_rng.uniform(min_scale, max_scale))
-            )
+            center_x, center_y = placement_centers[z_order]
             placements_list.append(
                 PlacementRecipe(
                     asset_id=asset.asset_id,
                     donor_sample_id=asset.source_sample_id,
                     semantic_factors=asset.semantic_factors,
                     semantic_factor_scores=dict(asset.semantic_factor_scores),
-                    center_x_fraction=float(
-                        composition_rng.uniform(center_low, center_high)
-                    ),
-                    center_y_fraction=float(
-                        composition_rng.uniform(center_low, center_high)
-                    ),
-                    roi_size=self._bucket_size(
-                        scale_fraction * output_min,
-                        round_up=is_surface_target,
-                    ),
+                    center_x_fraction=center_x,
+                    center_y_fraction=center_y,
+                    roi_size=placement_roi_sizes[z_order],
                     rotation_degrees=float(
                         composition_rng.uniform(min_rotation, max_rotation)
                     ),
@@ -836,6 +1264,10 @@ class RecipeSampler:
             placements=placements,
             observation=observation,
             retention_target=retention_target,
+            surface_periphery_slot_count=surface_periphery_slot_count,
+            c_surface_spatial_coupling_applied=(
+                c_surface_spatial_coupling_applied
+            ),
             background_schedule=self.background_schedule,
             background_schedule_round=background_round,
             background_schedule_position=background_position,

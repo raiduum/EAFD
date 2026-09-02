@@ -78,6 +78,20 @@ def _validate_donor_asset_manifest(
             "factor asset order is incompatible with this pipeline; "
             "run build-assets again"
         )
+    configured_normalized_size = int(config["assets"]["normalized_size"])
+    manifest_normalized_size = asset_manifest.get("normalized_size")
+    if (
+        not isinstance(manifest_normalized_size, int)
+        or isinstance(manifest_normalized_size, bool)
+        or manifest_normalized_size <= 0
+    ):
+        raise InputContractError("DONOR_BANK_NORMALIZED_SIZE_INVALID")
+    if manifest_normalized_size != configured_normalized_size:
+        raise InputContractError(
+            "DONOR_BANK_NORMALIZED_SIZE_MISMATCH: "
+            f"manifest={manifest_normalized_size}, "
+            f"config={configured_normalized_size}"
+        )
     source_dataset = str(asset_manifest.get("raw_dataset_fingerprint") or "")
     source_annotation = str(
         asset_manifest.get("source_annotation_manifest_sha256") or ""
@@ -119,6 +133,13 @@ def _validate_donor_asset_manifest(
             "factor asset bank uses a different production specimen ROI policy; "
             "run build-assets again"
         )
+    if asset_manifest.get("surface_transfer_geometry") != config["assets"][
+        "surface_transfer_geometry"
+    ]:
+        raise InputContractError(
+            "factor asset bank uses a different surface transfer geometry; "
+            "run prepare-donors again"
+        )
     encoded = asset_manifest.get("appearance_encoding")
     expected = config["harmonization"]
     if not isinstance(encoded, dict) or encoded.get("mode") != expected["mode"]:
@@ -153,6 +174,16 @@ def _validate_donor_asset_manifest(
         if record.asset_id in asset_ids:
             raise InputContractError(f"DUPLICATE_ASSET_ID: {record.asset_id}")
         asset_ids.add(record.asset_id)
+        if (
+            not isinstance(record.normalized_size, int)
+            or isinstance(record.normalized_size, bool)
+            or record.normalized_size != manifest_normalized_size
+        ):
+            raise InputContractError(
+                "ASSET_NORMALIZED_SIZE_MISMATCH: "
+                f"{record.asset_id}: record={record.normalized_size}, "
+                f"manifest={manifest_normalized_size}"
+            )
         if record.source_dataset_fingerprint != source_dataset:
             raise InputContractError(
                 f"ASSET_SOURCE_DATASET_MISMATCH: {record.asset_id}"
@@ -179,6 +210,35 @@ def _validate_donor_asset_manifest(
             raise InputContractError(
                 f"ASSET_PRIMARY_FACTOR_MISSING: {record.asset_id}"
             )
+        if (
+            record.source_width <= 0
+            or record.source_height <= 0
+            or record.normalized_size <= 0
+        ):
+            raise InputContractError(
+                f"ASSET_DIMENSIONS_INVALID: {record.asset_id}"
+            )
+        x0, y0, x1, y1 = record.source_bbox_xyxy
+        source_crop_area = (x1 - x0) * (y1 - y0)
+        if not (
+            0 <= x0 < x1 <= record.source_width
+            and 0 <= y0 < y1 <= record.source_height
+            and isinstance(record.source_pixel_count, int)
+            and not isinstance(record.source_pixel_count, bool)
+            and 0 < record.source_pixel_count <= source_crop_area
+        ):
+            raise InputContractError(
+                f"ASSET_SOURCE_GEOMETRY_INVALID: {record.asset_id}"
+            )
+        if not (
+            math.isfinite(float(record.source_specimen_area_fraction))
+            and 0.0
+            < float(record.source_specimen_area_fraction)
+            <= 1.0
+        ):
+            raise InputContractError(
+                f"ASSET_SOURCE_SPECIMEN_FRACTION_INVALID: {record.asset_id}"
+            )
         if set(record.semantic_factor_scores) != set(record.semantic_factors):
             raise InputContractError(
                 f"ASSET_SEMANTIC_SCORE_KEYS_INVALID: {record.asset_id}"
@@ -186,6 +246,131 @@ def _validate_donor_asset_manifest(
         if set(record.semantic_pixel_counts) != set(record.semantic_factors):
             raise InputContractError(
                 f"ASSET_SEMANTIC_PIXEL_KEYS_INVALID: {record.asset_id}"
+            )
+        if any(
+            not isinstance(value, int)
+            or isinstance(value, bool)
+            or not 0 < value <= source_crop_area
+            for value in record.semantic_pixel_counts.values()
+        ):
+            raise InputContractError(
+                f"ASSET_SEMANTIC_PIXEL_COUNTS_INVALID: {record.asset_id}"
+            )
+        if set(record.normalized_semantic_pixel_counts) != set(
+            record.semantic_factors
+        ):
+            raise InputContractError(
+                f"ASSET_NORMALIZED_SEMANTIC_PIXEL_KEYS_INVALID: {record.asset_id}"
+            )
+        normalized_area = int(record.normalized_size) ** 2
+        if any(
+            not isinstance(value, int)
+            or isinstance(value, bool)
+            or not 0 < value <= normalized_area
+            for value in record.normalized_semantic_pixel_counts.values()
+        ):
+            raise InputContractError(
+                f"ASSET_NORMALIZED_SEMANTIC_COUNTS_INVALID: {record.asset_id}"
+            )
+        primary_count = int(
+            record.normalized_semantic_pixel_counts[record.primary_factor]
+        )
+        expected_primary_fraction = primary_count / float(
+            max(normalized_area, 1)
+        )
+        if not math.isclose(
+            float(record.normalized_primary_support_fraction),
+            expected_primary_fraction,
+            rel_tol=0.0,
+            abs_tol=1e-12,
+        ):
+            raise InputContractError(
+                f"ASSET_NORMALIZED_PRIMARY_FRACTION_INVALID: {record.asset_id}"
+            )
+        if not (
+            isinstance(record.normalized_semantic_union_pixel_count, int)
+            and not isinstance(record.normalized_semantic_union_pixel_count, bool)
+            and
+            max(record.normalized_semantic_pixel_counts.values())
+            <= int(record.normalized_semantic_union_pixel_count)
+            <= min(
+                sum(record.normalized_semantic_pixel_counts.values()),
+                normalized_area,
+            )
+        ):
+            raise InputContractError(
+                f"ASSET_NORMALIZED_UNION_COUNT_INVALID: {record.asset_id}"
+            )
+        if not (
+            math.isfinite(
+                float(record.primary_normalized_frame_maximum_run_fraction)
+            )
+            and 0.0
+            <= float(record.primary_normalized_frame_maximum_run_fraction)
+            <= 1.0
+        ):
+            raise InputContractError(
+                f"ASSET_NORMALIZED_FRAME_RUN_INVALID: {record.asset_id}"
+            )
+        tx0, ty0, tx1, ty1 = record.transfer_crop_xyxy
+        if not (
+            0 <= tx0 < tx1 <= record.normalized_size
+            and 0 <= ty0 < ty1 <= record.normalized_size
+            and (tx1 - tx0) == (ty1 - ty0)
+        ):
+            raise InputContractError(
+                f"ASSET_TRANSFER_CROP_INVALID: {record.asset_id}"
+            )
+        expected_zoom = record.normalized_size / float(tx1 - tx0)
+        if not (
+            math.isfinite(float(record.transfer_zoom_factor))
+            and 1.0
+            <= float(record.transfer_zoom_factor)
+            <= float(
+                config["assets"]["surface_transfer_geometry"]["maximum_zoom"]
+            )
+            and math.isclose(
+                float(record.transfer_zoom_factor),
+                expected_zoom,
+                rel_tol=0.0,
+                abs_tol=1e-12,
+            )
+        ):
+            raise InputContractError(
+                f"ASSET_TRANSFER_ZOOM_INVALID: {record.asset_id}"
+            )
+        if record.primary_factor == "C":
+            if (
+                record.surface_transfer_applied
+                or record.transfer_geometry_policy_id
+                != "identity_C_unmodified_v1"
+                or record.transfer_crop_xyxy
+                != (0, 0, record.normalized_size, record.normalized_size)
+                or not math.isclose(
+                    float(record.transfer_zoom_factor),
+                    1.0,
+                    rel_tol=0.0,
+                    abs_tol=0.0,
+                )
+            ):
+                raise InputContractError(
+                    f"ASSET_C_TRANSFER_NOT_IDENTITY: {record.asset_id}"
+                )
+        elif (
+            not record.surface_transfer_applied
+            or record.transfer_geometry_policy_id
+            != config["assets"]["surface_transfer_geometry"]["policy_id"]
+        ):
+            raise InputContractError(
+                f"ASSET_SURFACE_TRANSFER_POLICY_INVALID: {record.asset_id}"
+            )
+        geometry_sha256 = str(record.transfer_geometry_sha256)
+        if len(geometry_sha256) != 64 or any(
+            character not in "0123456789abcdef"
+            for character in geometry_sha256
+        ):
+            raise InputContractError(
+                f"ASSET_TRANSFER_GEOMETRY_SHA256_INVALID: {record.asset_id}"
             )
         if "D" in record.semantic_factors and "F" not in record.semantic_factors:
             raise InputContractError(
@@ -287,7 +472,7 @@ def _recipe_config_fingerprint(config: dict[str, Any]) -> str:
     }
     return stable_digest(
         {
-            "contract": "eafd.recipe_config.v4",
+            "contract": "eafd.recipe_config.v5",
             "config_version": config["version"],
             "seed": config["seed"],
             "harmonization": config["harmonization"],
@@ -335,7 +520,7 @@ def _composition_recipe_config_fingerprint(config: dict[str, Any]) -> str:
     }
     return stable_digest(
         {
-            "contract": "eafd.composition_recipe_config.v3",
+            "contract": "eafd.composition_recipe_config.v4",
             "config_version": config["version"],
             "seed": config["seed"],
             "harmonization": harmonization,
@@ -761,7 +946,7 @@ def generate_dataset(
     )
     synthesis_namespace_fingerprint = stable_digest(
         {
-            "contract": "eafd.synthesis_namespace.v5",
+            "contract": "eafd.synthesis_namespace.v6",
             "background_dataset_fingerprint": background_dataset_fingerprint,
             "donor_bank_set_fingerprint": donor_bank_set_fingerprint,
             "recipe_config_fingerprint": recipe_config_fingerprint,
@@ -769,7 +954,7 @@ def generate_dataset(
     )
     sampling_namespace_fingerprint = stable_digest(
         {
-            "contract": "eafd.composition_sampling_namespace.v3",
+            "contract": "eafd.composition_sampling_namespace.v4",
             "background_dataset_fingerprint": background_dataset_fingerprint,
             "donor_bank_set_fingerprint": donor_bank_set_fingerprint,
             "composition_recipe_config_fingerprint": (
@@ -777,19 +962,6 @@ def generate_dataset(
             ),
         }
     )
-    sampler = RecipeSampler(
-        samples,
-        assets,
-        dataset_fingerprint=synthesis_namespace_fingerprint,
-        sampling_fingerprint=sampling_namespace_fingerprint,
-        background_dataset_fingerprint=background_dataset_fingerprint,
-        config=config,
-    )
-    stop = sampler.total_samples if count is None else min(
-        sampler.total_samples, start_index + int(count)
-    )
-    if not 0 <= start_index < stop <= sampler.total_samples:
-        raise ValueError("requested synthetic index range is empty or invalid")
     cache_items = max(16, int(config["synthesis"]["batch_size"]) * 4)
     if background["schema_version"] == BACKGROUND_MANIFEST_SCHEMA:
         backgrounds: BackgroundStore = CleanBackgroundStore(
@@ -809,6 +981,22 @@ def generate_dataset(
             index_config=config["index"],
             cache_items=cache_items,
         )
+    sampler = RecipeSampler(
+        samples,
+        assets,
+        dataset_fingerprint=synthesis_namespace_fingerprint,
+        sampling_fingerprint=sampling_namespace_fingerprint,
+        background_dataset_fingerprint=background_dataset_fingerprint,
+        config=config,
+        specimen_roi_provider=lambda sample_id: np.asarray(
+            backgrounds.get(sample_id)["surface_mask"], dtype=bool
+        ),
+    )
+    stop = sampler.total_samples if count is None else min(
+        sampler.total_samples, start_index + int(count)
+    )
+    if not 0 <= start_index < stop <= sampler.total_samples:
+        raise ValueError("requested synthetic index range is empty or invalid")
     default_asset_root = _asset_bank_roots(asset_bank_root)[0]
     tensor_assets = AssetTensorStore(
         default_asset_root,
@@ -840,6 +1028,11 @@ def generate_dataset(
     accepted_attempt_histogram_by_profile: Counter[tuple[str, int]] = Counter()
     retention_target_profile_counts: Counter[str] = Counter()
     retention_target_surface_factor_counts: Counter[str] = Counter()
+    accepted_placement_count_by_profile: Counter[tuple[str, int]] = Counter()
+    accepted_surface_roi_size_counts: Counter[int] = Counter()
+    accepted_surface_slot_count = 0
+    accepted_surface_periphery_slot_count = 0
+    c_surface_spatial_coupling_applied_count = 0
     retained_injected_pattern_counts: Counter[str] = Counter()
     retried_sample_count = 0
     rejected_attempt_count = 0
@@ -938,6 +1131,25 @@ def generate_dataset(
             retention_target_profile_counts[
                 recipe.retention_target.profile
             ] += 1
+            accepted_placement_count_by_profile[
+                (recipe.retention_target.profile, len(recipe.placements))
+            ] += 1
+            accepted_surface_placements = [
+                placement
+                for placement in recipe.placements
+                if placement.target_factor in {"F", "G", "D"}
+            ]
+            accepted_surface_slot_count += len(accepted_surface_placements)
+            accepted_surface_periphery_slot_count += int(
+                recipe.surface_periphery_slot_count
+            )
+            c_surface_spatial_coupling_applied_count += int(
+                recipe.c_surface_spatial_coupling_applied
+            )
+            accepted_surface_roi_size_counts.update(
+                placement.roi_size
+                for placement in accepted_surface_placements
+            )
             if recipe.retention_target.surface_factor is not None:
                 retention_target_surface_factor_counts[
                     recipe.retention_target.surface_factor
@@ -981,7 +1193,7 @@ def generate_dataset(
                         (placement.donor_bank_id, factor)
                     ] += 1
             record = {
-                "schema_version": "eafd.synthetic_record.v6",
+                "schema_version": "eafd.synthetic_record.v7",
                 "synthetic_id": recipe.synthetic_id,
                 "synthetic_index": synthetic_index,
                 "background_sample_id": recipe.background_sample_id,
@@ -1101,7 +1313,7 @@ def generate_dataset(
                 raise
 
     summary = {
-        "schema_version": "eafd.synthesis_run_summary.v6",
+        "schema_version": "eafd.synthesis_run_summary.v7",
         "background_manifest_schema_version": background["schema_version"],
         "background_manifest_sha256": background_manifest_sha256,
         "background_dataset_fingerprint": background_dataset_fingerprint,
@@ -1156,6 +1368,7 @@ def generate_dataset(
         "run_seed": int(config["seed"]),
         "run_config_fingerprint": stable_digest(config),
         "run_config": config,
+        "surface_asset_geometry": sampler.surface_asset_geometry_summary,
         "eafd_level_counts": dict(sorted(level_counts.items())),
         "scoring_policy": dict(config["scoring"]),
         "label_consistency": {
@@ -1210,6 +1423,52 @@ def generate_dataset(
             ),
             "post_observation_postseal_outside_retained_eafd_pixel_count": (
                 post_observation_postseal_outside_pixel_count
+            ),
+        },
+        "placement_geometry": {
+            "policy": {
+                key: copy.deepcopy(
+                    config["synthesis"]["retention_targets"][key]
+                )
+                for key in (
+                    "asset_count_by_profile",
+                    "surface_target_scale_fractions",
+                    "surface_target_scale_probabilities",
+                    "surface_target_minimum_total_roi_area_fraction_by_factor",
+                    "surface_target_minimum_center_distance_fraction",
+                    "surface_target_periphery_probability",
+                    "surface_target_periphery_band_fraction",
+                    "c_surface_spatial_coupling_probability",
+                    "c_surface_spatial_coupling_distance_fraction",
+                )
+            },
+            "accepted_placement_count_by_profile": {
+                profile: {
+                    str(count): accepted_placement_count_by_profile[
+                        (profile, count)
+                    ]
+                    for count in sorted(
+                        candidate_count
+                        for candidate_profile, candidate_count in (
+                            accepted_placement_count_by_profile
+                        )
+                        if candidate_profile == profile
+                    )
+                }
+                for profile in sorted(retention_target_profile_counts)
+            },
+            "accepted_surface_roi_size_counts": {
+                str(size): count
+                for size, count in sorted(
+                    accepted_surface_roi_size_counts.items()
+                )
+            },
+            "accepted_surface_slot_count": accepted_surface_slot_count,
+            "accepted_surface_periphery_slot_count": (
+                accepted_surface_periphery_slot_count
+            ),
+            "c_surface_spatial_coupling_applied_count": (
+                c_surface_spatial_coupling_applied_count
             ),
         },
         "local_luminance_auxiliary": {

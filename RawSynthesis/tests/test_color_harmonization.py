@@ -209,7 +209,7 @@ class HarmonizationConfigurationTests(unittest.TestCase):
             ),
         }
         asset = {
-            "schema_version": "eafd.factor_asset_bank.v5",
+            "schema_version": "eafd.factor_asset_bank.v6",
             "raw_dataset_fingerprint": raw_fingerprint,
             "source_annotation_manifest_sha256": annotation_sha256,
             "asset_config_fingerprint": stable_digest(
@@ -230,6 +230,9 @@ class HarmonizationConfigurationTests(unittest.TestCase):
             "normalized_size": config["assets"]["normalized_size"],
             "source_scoring_policy": copy.deepcopy(config["scoring"]),
             "source_specimen_roi_policy": copy.deepcopy(SPECIMEN_ROI_POLICY),
+            "surface_transfer_geometry": copy.deepcopy(
+                config["assets"]["surface_transfer_geometry"]
+            ),
             "appearance_encoding": {
                 "mode": config["harmonization"]["mode"],
                 "epsilon": config["harmonization"]["epsilon"],
@@ -315,6 +318,18 @@ class TorchColorHarmonizationTests(unittest.TestCase):
                 soft_alpha=np.ones((8, 8), dtype=np.float16),
                 semantic_masks=semantic,
             )
+            geometry_sha256 = stable_digest(
+                {
+                    "policy_id": "identity_C_unmodified_v1",
+                    "crop_xyxy": [0, 0, 8, 8],
+                    "zoom_factor": 1.0,
+                    "normalized_semantic_geometry_sha256": hashlib.sha256(
+                        np.ascontiguousarray(
+                            semantic, dtype=np.uint8
+                        ).tobytes()
+                    ).hexdigest(),
+                }
+            )
             record = AssetRecord(
                 asset_id="asset",
                 primary_factor=FACTORS[0],
@@ -336,6 +351,15 @@ class TorchColorHarmonizationTests(unittest.TestCase):
                 source_specimen_area_fraction=1.0,
                 semantic_pixel_counts={FACTORS[0]: 64},
                 overlap_fractions={FACTORS[0]: 1.0},
+                normalized_primary_support_fraction=1.0,
+                normalized_semantic_pixel_counts={FACTORS[0]: 64},
+                normalized_semantic_union_pixel_count=64,
+                primary_normalized_frame_maximum_run_fraction=1.0,
+                transfer_crop_xyxy=(0, 0, 8, 8),
+                transfer_zoom_factor=1.0,
+                surface_transfer_applied=False,
+                transfer_geometry_policy_id="identity_C_unmodified_v1",
+                transfer_geometry_sha256=geometry_sha256,
             )
             config = load_config()
             config["synthesis"]["device"] = "cpu"
@@ -397,6 +421,58 @@ class TorchColorHarmonizationTests(unittest.TestCase):
                 bool(result.injected_factor_visible[0, 0].any())
             )
             self.assertTrue(bool(result.occlusion_mask[0, 6:10, 6:10].any()))
+
+    @unittest.skipUnless(
+        torch.backends.mps.is_available(),
+        "Apple MPS is not available",
+    )
+    def test_mps_keeps_float64_factor_scores_on_cpu(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            config = load_config()
+            config["synthesis"]["device"] = "mps"
+            config["synthesis"]["require_cuda"] = False
+            store = AssetTensorStore(directory, (), cache_items=1)
+            compositor = BatchCompositor(
+                store, config=config, device=torch.device("mps")
+            )
+            backgrounds = {
+                "sample_ids": ["background"],
+                "rgb": np.full((1, 8, 8, 3), 160, dtype=np.uint8),
+                "factor_masks": np.zeros(
+                    (1, len(FACTORS), 8, 8), dtype=bool
+                ),
+                "factor_scores": np.asarray(
+                    [[0.8, 0.0, 0.0, 0.0]], dtype=np.float64
+                ),
+                "overall_mask": np.zeros((1, 8, 8), dtype=bool),
+                "surface_mask": np.ones((1, 8, 8), dtype=bool),
+                "verified_clean": np.asarray([False], dtype=bool),
+            }
+            recipe = SampleRecipe(
+                synthetic_id="syn-mps",
+                synthetic_index=0,
+                background_sample_id="background",
+                synthesis_mode="no_injection",
+                recipe_seed=1,
+                attempt=0,
+                placements=(),
+                observation={
+                    "brightness": 1.0,
+                    "contrast": 1.0,
+                    "gamma": 1.0,
+                    "white_balance_r": 1.0,
+                    "white_balance_g": 1.0,
+                    "white_balance_b": 1.0,
+                    "apply_blur": False,
+                    "noise_std": 0.0,
+                },
+            )
+
+            result = compositor.compose(backgrounds, (recipe,))
+
+            self.assertEqual(result.rgb_linear.device.type, "mps")
+            self.assertEqual(result.source_factor_scores.device.type, "cpu")
+            self.assertEqual(result.source_factor_scores.dtype, torch.float64)
 
 
 @unittest.skipUnless(torch is not None, "PyTorch is not installed")
