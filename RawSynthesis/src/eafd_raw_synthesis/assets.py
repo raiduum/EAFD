@@ -23,7 +23,7 @@ from .specimen_roi import load_sealed_production_specimen_roi
 from .utils import read_json, sha256_file, stable_digest, write_json_atomic
 
 
-ASSET_BANK_SCHEMA_VERSION = "eafd.factor_asset_bank.v5"
+ASSET_BANK_SCHEMA_VERSION = "eafd.factor_asset_bank.v6"
 _SEMANTIC_COMPANION_POLICY = "intersecting_component_iou_v1"
 _EIGHT_CONNECTED_STRUCTURE = np.ones((3, 3), dtype=np.uint8)
 _ASSET_BANK_FINGERPRINT_FIELDS: tuple[str, ...] = (
@@ -36,6 +36,7 @@ _ASSET_BANK_FINGERPRINT_FIELDS: tuple[str, ...] = (
     "appearance_encoding",
     "source_scoring_policy",
     "source_specimen_roi_policy",
+    "surface_transfer_geometry",
     "assets",
 )
 
@@ -187,6 +188,138 @@ def _letterbox_asset(
         "soft_alpha": alpha_canvas,
         "content_box_xyxy": np.asarray([x0, y0, x1, y1], dtype=np.int32),
     }
+
+
+def _longest_true_run(values: np.ndarray) -> int:
+    """Return the longest contiguous run on one binary content-box edge."""
+
+    line = np.asarray(values, dtype=bool).reshape(-1)
+    if not line.any():
+        return 0
+    padded = np.pad(line.astype(np.int8), (1, 1))
+    transitions = np.diff(padded)
+    starts = np.flatnonzero(transitions == 1)
+    stops = np.flatnonzero(transitions == -1)
+    return int(np.max(stops - starts, initial=0))
+
+
+def _normalized_frame_maximum_run_fraction(mask: np.ndarray) -> float:
+    """Measure persistent primary support on the final normalized frame."""
+
+    primary = np.asarray(mask, dtype=bool)
+    horizontal = max(primary.shape[1], 1)
+    vertical = max(primary.shape[0], 1)
+    fractions = (
+        _longest_true_run(primary[0]) / horizontal,
+        _longest_true_run(primary[-1]) / horizontal,
+        _longest_true_run(primary[:, 0]) / vertical,
+        _longest_true_run(primary[:, -1]) / vertical,
+    )
+    return float(max(fractions))
+
+
+def _square_interval(
+    low: int,
+    high: int,
+    *,
+    side: int,
+    limit: int,
+) -> tuple[int, int]:
+    """Center a fixed interval around support while keeping it in bounds."""
+
+    start = int(round((low + high - side) / 2.0))
+    start = min(max(start, 0), max(limit - side, 0))
+    stop = start + side
+    if start > low or stop < high:
+        raise ValueError("tight crop does not contain semantic support")
+    return start, stop
+
+
+def _compact_surface_transfer(
+    arrays: dict[str, np.ndarray],
+    *,
+    primary_factor: str,
+    policy: dict[str, Any],
+) -> tuple[dict[str, np.ndarray], tuple[int, int, int, int], float, bool]:
+    """Tight-crop F/G/D transfer tensors without deleting semantic support.
+
+    Compaction is performed only after the relative appearance and healthy
+    estimate have been computed on the expanded source crop.  The semantic
+    union defines one square crop with a fixed safety border.  Every appearance
+    plane, alpha plane, and semantic plane receives the same crop and resize.
+    C assets return byte-identical arrays and geometry.
+    """
+
+    size = int(arrays["semantic_masks"].shape[-1])
+    full_crop = (0, 0, size, size)
+    if primary_factor == "C":
+        return arrays, full_crop, 1.0, False
+    semantic = np.asarray(arrays["semantic_masks"], dtype=np.uint8)
+    union = np.any(semantic > 0, axis=0)
+    ys, xs = np.nonzero(union)
+    if xs.size == 0:
+        raise ValueError("surface asset semantic union is empty")
+    border = int(policy["safety_border_pixels"])
+    maximum_zoom = float(policy["maximum_zoom"])
+    minimum_side_from_zoom = int(np.ceil(size / maximum_zoom))
+    support_width = int(xs.max() - xs.min() + 1)
+    support_height = int(ys.max() - ys.min() + 1)
+    side = min(
+        size,
+        max(
+            minimum_side_from_zoom,
+            support_width + 2 * border,
+            support_height + 2 * border,
+        ),
+    )
+    x0, x1 = _square_interval(
+        int(xs.min()), int(xs.max()) + 1, side=side, limit=size
+    )
+    y0, y1 = _square_interval(
+        int(ys.min()), int(ys.max()) + 1, side=side, limit=size
+    )
+    crop = (x0, y0, x1, y1)
+    if crop == full_crop:
+        return arrays, crop, 1.0, True
+
+    compacted: dict[str, np.ndarray] = {}
+    for key in ("donor_rgb", "healthy_rgb"):
+        source = np.asarray(arrays[key])[y0:y1, x0:x1]
+        compacted[key] = np.asarray(
+            Image.fromarray(source, mode="RGB").resize(
+                (size, size), resample=Image.Resampling.BILINEAR
+            ),
+            dtype=np.uint8,
+        )
+    for key in ("relative_log_luminance", "soft_alpha"):
+        source = np.asarray(arrays[key])[y0:y1, x0:x1]
+        compacted[key] = _resize_float(source, (size, size)).astype(
+            arrays[key].dtype
+        )
+    source_chroma = np.asarray(arrays["relative_log_chroma"])[y0:y1, x0:x1]
+    compacted["relative_log_chroma"] = _resize_float(
+        source_chroma, (size, size)
+    ).astype(arrays["relative_log_chroma"].dtype)
+    compacted_semantic = np.zeros_like(semantic)
+    for index in range(len(FACTORS)):
+        compacted_semantic[index] = _resize_binary_conservative(
+            semantic[index, y0:y1, x0:x1],
+            (size, size),
+        ).astype(np.uint8)
+    nonempty_before = semantic.reshape(len(FACTORS), -1).any(axis=1)
+    nonempty_after = compacted_semantic.reshape(len(FACTORS), -1).any(axis=1)
+    if not np.array_equal(nonempty_before, nonempty_after):
+        raise ValueError("surface compaction changed semantic plane presence")
+    compacted["semantic_masks"] = compacted_semantic
+    compacted_union = np.any(compacted_semantic > 0, axis=0)
+    compacted["soft_alpha"] = (
+        np.asarray(compacted["soft_alpha"], dtype=np.float32)
+        * compacted_union.astype(np.float32)
+    ).astype(arrays["soft_alpha"].dtype)
+    compacted["content_box_xyxy"] = np.asarray(
+        [0, 0, size, size], dtype=np.int32
+    )
+    return compacted, crop, float(size / side), True
 
 
 def _primary_region_crop(
@@ -368,9 +501,16 @@ def build_asset_bank(
         raise InputContractError("RAW_SPECIMEN_ROI_POLICY_MISMATCH")
     raw_root = Path(manifest["raw_root"])
     destination = Path(output_root).resolve()
-    destination.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        if not destination.is_dir() or any(destination.iterdir()):
+            raise InputContractError(
+                f"ASSET_BANK_OUTPUT_NOT_EMPTY: {destination}"
+            )
+    else:
+        destination.mkdir(parents=True, exist_ok=False)
     index_config = config["index"]
     asset_config = config["assets"]
+    surface_transfer_policy = asset_config["surface_transfer_geometry"]
     harmonization_config = config["harmonization"]
     normalized_size = int(asset_config["normalized_size"])
     semantic_companion_policy = str(asset_config["semantic_companion_policy"])
@@ -568,6 +708,63 @@ def build_asset_bank(
                         alpha,
                         normalized_size=normalized_size,
                     )
+                    (
+                        arrays,
+                        transfer_crop_xyxy,
+                        transfer_zoom_factor,
+                        surface_transfer_applied,
+                    ) = _compact_surface_transfer(
+                        arrays,
+                        primary_factor=primary_factor,
+                        policy=surface_transfer_policy,
+                    )
+                    primary_index = FACTORS.index(primary_factor)
+                    normalized_semantic = np.asarray(
+                        arrays["semantic_masks"], dtype=np.uint8
+                    )
+                    normalized_primary = np.asarray(
+                        normalized_semantic[primary_index],
+                        dtype=bool,
+                    )
+                    normalized_primary_support_fraction = float(
+                        np.count_nonzero(normalized_primary)
+                        / float(normalized_size * normalized_size)
+                    )
+                    primary_normalized_frame_maximum_run_fraction = (
+                        _normalized_frame_maximum_run_fraction(
+                            normalized_primary
+                        )
+                    )
+                    normalized_semantic_pixel_counts = {
+                        factor: int(
+                            np.count_nonzero(normalized_semantic[index])
+                        )
+                        for index, factor in enumerate(FACTORS)
+                        if normalized_semantic[index].any()
+                    }
+                    normalized_semantic_union_pixel_count = int(
+                        np.count_nonzero(
+                            np.any(normalized_semantic > 0, axis=0)
+                        )
+                    )
+                    transfer_geometry_policy_id = (
+                        str(surface_transfer_policy["policy_id"])
+                        if surface_transfer_applied
+                        else "identity_C_unmodified_v1"
+                    )
+                    transfer_geometry_sha256 = stable_digest(
+                        {
+                            "policy_id": transfer_geometry_policy_id,
+                            "crop_xyxy": list(transfer_crop_xyxy),
+                            "zoom_factor": transfer_zoom_factor,
+                            "normalized_semantic_geometry_sha256": hashlib.sha256(
+                                np.ascontiguousarray(
+                                    normalized_semantic,
+                                    dtype=np.uint8,
+                                ).tobytes()
+                            ).hexdigest(),
+                        }
+                    )
                     signature = stable_digest(
                         {
                             "source_dataset_fingerprint": manifest[
@@ -647,6 +844,27 @@ def build_asset_bank(
                                 key: float(value)
                                 for key, value in overlap.items()
                             },
+                            normalized_primary_support_fraction=(
+                                normalized_primary_support_fraction
+                            ),
+                            normalized_semantic_pixel_counts=(
+                                normalized_semantic_pixel_counts
+                            ),
+                            normalized_semantic_union_pixel_count=(
+                                normalized_semantic_union_pixel_count
+                            ),
+                            primary_normalized_frame_maximum_run_fraction=(
+                                primary_normalized_frame_maximum_run_fraction
+                            ),
+                            transfer_crop_xyxy=transfer_crop_xyxy,
+                            transfer_zoom_factor=transfer_zoom_factor,
+                            surface_transfer_applied=surface_transfer_applied,
+                            transfer_geometry_policy_id=(
+                                transfer_geometry_policy_id
+                            ),
+                            transfer_geometry_sha256=(
+                                transfer_geometry_sha256
+                            ),
                             source_dataset_fingerprint=manifest[
                                 "dataset_fingerprint"
                             ],
@@ -674,6 +892,7 @@ def build_asset_bank(
         },
         "source_scoring_policy": dict(config["scoring"]),
         "source_specimen_roi_policy": dict(SPECIMEN_ROI_POLICY),
+        "surface_transfer_geometry": dict(surface_transfer_policy),
         "assets": [record.to_dict() for record in records],
     }
     asset_manifest["asset_bank_fingerprint"] = asset_bank_fingerprint(

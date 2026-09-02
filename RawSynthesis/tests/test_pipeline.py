@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import hashlib
 import tempfile
@@ -9,13 +10,16 @@ from unittest.mock import patch
 
 import numpy as np
 
+from eafd_raw_synthesis.assets import asset_bank_fingerprint, build_asset_bank
 from eafd_raw_synthesis.config import load_config, validate_config
 from eafd_raw_synthesis.errors import InputContractError
+from eafd_raw_synthesis.indexer import index_raw_folder
 from eafd_raw_synthesis.pipeline import (
     _composition_recipe_config_fingerprint,
     _inject_result_is_accepted,
     _recipe_config_fingerprint,
     _resolve_label_consistent_batch,
+    _validate_donor_asset_manifest,
     generate_dataset,
     prepare_raw_data,
 )
@@ -397,6 +401,67 @@ class LabelConsistencyRetryTests(unittest.TestCase):
         )
 
 
+class DonorAssetManifestValidationTests(unittest.TestCase):
+    @staticmethod
+    def _bank_fixture(root: Path) -> tuple[dict, dict]:
+        raw = root / "raw"
+        raw.mkdir()
+        factor = np.zeros((64, 64), dtype=bool)
+        factor[20:44, 20:44] = True
+        write_complete_sample(
+            raw,
+            "-5_1_1",
+            width=64,
+            height=64,
+            factor_masks={"F": factor},
+        )
+        config = load_config()
+        config["assets"]["normalized_size"] = 64
+        raw_manifest = index_raw_folder(raw, config=config)
+        bank = build_asset_bank(
+            raw_manifest,
+            output_root=root / "asset_bank",
+            config=config,
+        )
+        return config, bank
+
+    def test_manifest_normalized_size_must_match_config(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            config, bank = self._bank_fixture(Path(directory))
+
+            wrong_manifest = copy.deepcopy(bank)
+            wrong_manifest["normalized_size"] = 32
+            wrong_manifest["asset_bank_fingerprint"] = asset_bank_fingerprint(
+                wrong_manifest
+            )
+            with self.assertRaisesRegex(
+                InputContractError,
+                "DONOR_BANK_NORMALIZED_SIZE_MISMATCH",
+            ):
+                _validate_donor_asset_manifest(wrong_manifest, config)
+
+            wrong_config = copy.deepcopy(config)
+            wrong_config["assets"]["normalized_size"] = 32
+            with self.assertRaisesRegex(
+                InputContractError,
+                "DONOR_BANK_NORMALIZED_SIZE_MISMATCH",
+            ):
+                _validate_donor_asset_manifest(bank, wrong_config)
+
+    def test_every_asset_normalized_size_must_match_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            config, bank = self._bank_fixture(Path(directory))
+            changed = copy.deepcopy(bank)
+            changed["assets"][0]["normalized_size"] = 32
+            changed["asset_bank_fingerprint"] = asset_bank_fingerprint(changed)
+
+            with self.assertRaisesRegex(
+                InputContractError,
+                "ASSET_NORMALIZED_SIZE_MISMATCH",
+            ):
+                _validate_donor_asset_manifest(changed, config)
+
+
 @unittest.skipUnless(torch is not None, "PyTorch is not installed")
 class PipelineSmokeTests(unittest.TestCase):
     def test_empty_donor_bank_fails_before_output_creation(self) -> None:
@@ -485,6 +550,20 @@ class PipelineSmokeTests(unittest.TestCase):
                 "C_WITH_SURFACE": 0.0,
                 "SURFACE_ONLY": 1.0,
             }
+            retention = config["synthesis"]["retention_targets"]
+            retention[
+                "surface_asset_maximum_source_specimen_area_fraction"
+            ] = 1.0
+            retention[
+                "surface_asset_maximum_source_dimension_fraction"
+            ] = 1.0
+            retention["surface_asset_maximum_semantic_bbox_fraction"] = 1.0
+            retention["asset_count_by_profile"]["SURFACE_ONLY"] = [1, 1]
+            retention["surface_target_scale_fractions"] = [0.5, 1.0]
+            retention["surface_target_scale_probabilities"] = [0.0, 1.0]
+            retention[
+                "surface_target_minimum_total_roi_area_fraction_by_factor"
+            ] = {"F": 1.0, "G": 1.0, "D": 1.0}
             auxiliary = config["harmonization"]["local_luminance_auxiliary"]
             auxiliary["reinforce_probability_by_level"] = {
                 "L": 0.999,
@@ -503,7 +582,7 @@ class PipelineSmokeTests(unittest.TestCase):
             )
             self.assertEqual(raw_manifest["schema_version"], "eafd.raw_manifest.v3")
             self.assertEqual(
-                asset_manifest["schema_version"], "eafd.factor_asset_bank.v5"
+                asset_manifest["schema_version"], "eafd.factor_asset_bank.v6"
             )
             summary = generate_dataset(
                 raw_manifest,
@@ -514,7 +593,7 @@ class PipelineSmokeTests(unittest.TestCase):
                 count=1,
             )
             self.assertEqual(
-                summary["schema_version"], "eafd.synthesis_run_summary.v6"
+                summary["schema_version"], "eafd.synthesis_run_summary.v7"
             )
             self.assertEqual(summary["background_count"], 2)
             self.assertEqual(summary["total_sample_capacity"], 2)
@@ -546,10 +625,54 @@ class PipelineSmokeTests(unittest.TestCase):
                 persisted_summary["donor_banks"],
                 summary["donor_banks"],
             )
+            placement_geometry = summary["placement_geometry"]
+            expected_geometry_policy = {
+                key: config["synthesis"]["retention_targets"][key]
+                for key in (
+                    "asset_count_by_profile",
+                    "surface_target_scale_fractions",
+                    "surface_target_scale_probabilities",
+                    "surface_target_minimum_total_roi_area_fraction_by_factor",
+                    "surface_target_minimum_center_distance_fraction",
+                    "surface_target_periphery_probability",
+                    "surface_target_periphery_band_fraction",
+                    "c_surface_spatial_coupling_probability",
+                    "c_surface_spatial_coupling_distance_fraction",
+                )
+            }
+            self.assertEqual(
+                placement_geometry["policy"],
+                expected_geometry_policy,
+            )
+            self.assertEqual(
+                placement_geometry["accepted_placement_count_by_profile"],
+                {"SURFACE_ONLY": {"1": 1}},
+            )
+            self.assertEqual(
+                placement_geometry["accepted_surface_roi_size_counts"],
+                {"64": 1},
+            )
+            self.assertEqual(
+                placement_geometry["accepted_surface_slot_count"], 1
+            )
+            self.assertIn(
+                placement_geometry["accepted_surface_periphery_slot_count"],
+                (0, 1),
+            )
+            self.assertEqual(
+                placement_geometry[
+                    "c_surface_spatial_coupling_applied_count"
+                ],
+                0,
+            )
+            self.assertEqual(
+                persisted_summary["placement_geometry"],
+                placement_geometry,
+            )
             record = json.loads(
                 (root / "out" / "synthetic_manifest.jsonl").read_text()
             )
-            self.assertEqual(record["schema_version"], "eafd.synthetic_record.v6")
+            self.assertEqual(record["schema_version"], "eafd.synthetic_record.v7")
             self.assertEqual(
                 record["label_consistency"]["policy_id"],
                 "retry_inject_until_retention_target_v2",
@@ -716,6 +839,9 @@ class PipelineSmokeTests(unittest.TestCase):
                 "C_WITH_SURFACE": 0.0,
                 "SURFACE_ONLY": 0.0,
             }
+            config["synthesis"]["retention_targets"][
+                "asset_count_by_profile"
+            ]["C_ONLY"] = [1, 1]
             config["observation"].update(
                 {
                     "brightness": [1.0, 1.0],

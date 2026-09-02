@@ -17,7 +17,7 @@ from .errors import ConfigurationError
 
 
 DEFAULT_CONFIG: dict[str, Any] = {
-    "version": 2,
+    "version": 3,
     "seed": 20260825,
     "index": {
         "annotation_manifest_filename": "EAFD_all_mask_manifest.json",
@@ -48,6 +48,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "maximum_assets_per_factor_per_source": 32,
         "semantic_companion_policy": "intersecting_component_iou_v1",
         "overlap_semantic_fraction": 0.35,
+        "surface_transfer_geometry": {
+            "policy_id": "semantic_union_tight_crop_max2x_v1",
+            "safety_border_pixels": 4,
+            "maximum_zoom": 2.0,
+        },
     },
     "harmonization": {
         "mode": "relative_log_luminance_chroma_v1",
@@ -85,7 +90,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "avoid_self_donor": True,
         "composite_asset_probability": 0.35,
         "recipe_probabilities": {"inject": 0.95, "no_injection": 0.05},
-        "injected_asset_count": [1, 4],
         "placement_scale_fraction": [0.16, 0.46],
         "rotation_degrees": [-35.0, 35.0],
         "residual_strength": [0.75, 1.25],
@@ -109,8 +113,35 @@ DEFAULT_CONFIG: dict[str, Any] = {
                 "D": 0.35,
             },
             "semantic_density_weight_power": 2.0,
-            "surface_target_min_scale_fraction": 0.46,
-            "surface_target_center_fraction": [0.28, 0.72],
+            "surface_asset_locality_policy_id": (
+                "source_local_surface_component_after_tight_crop_v2"
+            ),
+            "surface_asset_minimum_normalized_primary_support_fraction": {
+                "F": 0.20,
+                "G": 0.20,
+                "D": 0.10,
+            },
+            "surface_asset_maximum_source_specimen_area_fraction": 0.10,
+            "surface_asset_maximum_source_dimension_fraction": 0.50,
+            "surface_asset_maximum_semantic_bbox_fraction": 0.25,
+            "surface_asset_maximum_content_edge_run_fraction": 0.20,
+            "surface_target_minimum_total_roi_area_fraction_by_factor": {
+                "F": 0.75,
+                "G": 0.75,
+                "D": 0.40,
+            },
+            "surface_target_minimum_center_distance_fraction": 0.18,
+            "asset_count_by_profile": {
+                "C_ONLY": [1, 2],
+                "C_WITH_SURFACE": [4, 4],
+                "SURFACE_ONLY": [3, 4],
+            },
+            "surface_target_scale_fractions": [0.25, 0.375, 0.50],
+            "surface_target_scale_probabilities": [0.10, 0.60, 0.30],
+            "surface_target_periphery_probability": 0.35,
+            "surface_target_periphery_band_fraction": 0.25,
+            "c_surface_spatial_coupling_probability": 0.60,
+            "c_surface_spatial_coupling_distance_fraction": [0.02, 0.16],
             "prefer_same_source_companion": True,
         },
         "label_consistency": {
@@ -218,8 +249,8 @@ def _probability_mapping(
 
 
 def validate_config(config: dict[str, Any]) -> None:
-    if int(config.get("version", -1)) != 2:
-        raise ConfigurationError("only configuration version 2 is supported")
+    if int(config.get("version", -1)) != 3:
+        raise ConfigurationError("only configuration version 3 is supported")
 
     index = config["index"]
     black_max = int(index["black_max"])
@@ -268,6 +299,33 @@ def validate_config(config: dict[str, Any]) -> None:
     if not math.isfinite(overlap_fraction) or not 0.0 < overlap_fraction <= 1.0:
         raise ConfigurationError(
             "assets.overlap_semantic_fraction must be in (0, 1]"
+        )
+    transfer_geometry = assets.get("surface_transfer_geometry")
+    if not isinstance(transfer_geometry, dict) or set(transfer_geometry) != {
+        "policy_id",
+        "safety_border_pixels",
+        "maximum_zoom",
+    }:
+        raise ConfigurationError(
+            "assets.surface_transfer_geometry keys are invalid"
+        )
+    if transfer_geometry["policy_id"] != "semantic_union_tight_crop_max2x_v1":
+        raise ConfigurationError("unsupported surface transfer geometry policy")
+    transfer_border = _positive_integer(
+        transfer_geometry["safety_border_pixels"],
+        "assets.surface_transfer_geometry.safety_border_pixels",
+    )
+    if transfer_border > int(assets["normalized_size"]) // 8:
+        raise ConfigurationError(
+            "surface transfer safety border is too large"
+        )
+    transfer_zoom = _finite_number(
+        transfer_geometry["maximum_zoom"],
+        "assets.surface_transfer_geometry.maximum_zoom",
+    )
+    if not 1.0 <= transfer_zoom <= 2.0:
+        raise ConfigurationError(
+            "surface transfer maximum_zoom must be in [1, 2]"
         )
 
     harmonization = config["harmonization"]
@@ -411,8 +469,21 @@ def validate_config(config: dict[str, Any]) -> None:
         "profile_probabilities",
         "surface_factor_probabilities",
         "semantic_density_weight_power",
-        "surface_target_min_scale_fraction",
-        "surface_target_center_fraction",
+        "surface_asset_locality_policy_id",
+        "surface_asset_minimum_normalized_primary_support_fraction",
+        "surface_asset_maximum_source_specimen_area_fraction",
+        "surface_asset_maximum_source_dimension_fraction",
+        "surface_asset_maximum_semantic_bbox_fraction",
+        "surface_asset_maximum_content_edge_run_fraction",
+        "surface_target_minimum_total_roi_area_fraction_by_factor",
+        "surface_target_minimum_center_distance_fraction",
+        "asset_count_by_profile",
+        "surface_target_scale_fractions",
+        "surface_target_scale_probabilities",
+        "surface_target_periphery_probability",
+        "surface_target_periphery_band_fraction",
+        "c_surface_spatial_coupling_probability",
+        "c_surface_spatial_coupling_distance_fraction",
         "prefer_same_source_companion",
     }
     if not isinstance(retention_targets, dict) or set(retention_targets) != (
@@ -441,55 +512,243 @@ def validate_config(config: dict[str, Any]) -> None:
         raise ConfigurationError(
             "semantic_density_weight_power must be in [0, 4]"
         )
-    minimum_scale = _finite_number(
-        retention_targets["surface_target_min_scale_fraction"],
-        "synthesis.retention_targets.surface_target_min_scale_fraction",
-    )
-    if not 0.0 < minimum_scale <= 1.0:
+    if retention_targets["surface_asset_locality_policy_id"] != (
+        "source_local_surface_component_after_tight_crop_v2"
+    ):
+        raise ConfigurationError("unsupported surface asset locality policy")
+    minimum_normalized_support = retention_targets[
+        "surface_asset_minimum_normalized_primary_support_fraction"
+    ]
+    if not isinstance(minimum_normalized_support, dict) or set(
+        minimum_normalized_support
+    ) != {"F", "G", "D"}:
         raise ConfigurationError(
-            "surface_target_min_scale_fraction must be in (0, 1]"
+            "surface_asset_minimum_normalized_primary_support_fraction must "
+            "define F/G/D"
         )
-    target_center = retention_targets["surface_target_center_fraction"]
-    if not isinstance(target_center, list) or len(target_center) != 2:
+    for factor, value in minimum_normalized_support.items():
+        resolved = _finite_number(
+            value,
+            "surface_asset_minimum_normalized_primary_support_fraction."
+            + factor,
+        )
+        if not 0.0 < resolved <= 1.0:
+            raise ConfigurationError(
+                "surface asset normalized primary support minima must be in "
+                "(0, 1]"
+            )
+    maximum_surface_area = _finite_number(
+        retention_targets[
+            "surface_asset_maximum_source_specimen_area_fraction"
+        ],
+        "surface_asset_maximum_source_specimen_area_fraction",
+    )
+    if not 0.0 < maximum_surface_area <= 1.0:
         raise ConfigurationError(
-            "surface_target_center_fraction must contain exactly two values"
+            "surface_asset_maximum_source_specimen_area_fraction must be in "
+            "(0, 1]"
         )
-    target_center_low = _finite_number(
-        target_center[0],
-        "synthesis.retention_targets.surface_target_center_fraction[0]",
+    maximum_surface_dimension = _finite_number(
+        retention_targets[
+            "surface_asset_maximum_source_dimension_fraction"
+        ],
+        "surface_asset_maximum_source_dimension_fraction",
     )
-    target_center_high = _finite_number(
-        target_center[1],
-        "synthesis.retention_targets.surface_target_center_fraction[1]",
+    if not 0.0 < maximum_surface_dimension <= 1.0:
+        raise ConfigurationError(
+            "surface_asset_maximum_source_dimension_fraction must be in (0, 1]"
+        )
+    maximum_surface_density = _finite_number(
+        retention_targets["surface_asset_maximum_semantic_bbox_fraction"],
+        "surface_asset_maximum_semantic_bbox_fraction",
     )
-    if not (
-        0.0 <= target_center_low <= target_center_high <= 1.0
+    if not 0.0 < maximum_surface_density <= 1.0:
+        raise ConfigurationError(
+            "surface_asset_maximum_semantic_bbox_fraction must be in (0, 1]"
+        )
+    maximum_edge_run = _finite_number(
+        retention_targets[
+            "surface_asset_maximum_content_edge_run_fraction"
+        ],
+        "surface_asset_maximum_content_edge_run_fraction",
+    )
+    if not 0.0 <= maximum_edge_run <= 1.0:
+        raise ConfigurationError(
+            "surface_asset_maximum_content_edge_run_fraction must be in [0, 1]"
+        )
+
+    minimum_roi_area_by_factor = retention_targets[
+        "surface_target_minimum_total_roi_area_fraction_by_factor"
+    ]
+    if not isinstance(minimum_roi_area_by_factor, dict) or set(
+        minimum_roi_area_by_factor
+    ) != {"F", "G", "D"}:
+        raise ConfigurationError(
+            "surface target minimum ROI area must define F/G/D"
+        )
+    for factor, value in minimum_roi_area_by_factor.items():
+        resolved = _finite_number(
+            value,
+            f"surface target minimum ROI area {factor}",
+        )
+        if not 0.0 < resolved <= 1.0:
+            raise ConfigurationError(
+                "surface target minimum ROI area fractions must be in (0, 1]"
+            )
+    minimum_center_distance = _finite_number(
+        retention_targets["surface_target_minimum_center_distance_fraction"],
+        "surface_target_minimum_center_distance_fraction",
+    )
+    if not 0.0 <= minimum_center_distance <= 0.5:
+        raise ConfigurationError(
+            "surface target minimum center distance must be in [0, 0.5]"
+        )
+    count_ranges = retention_targets["asset_count_by_profile"]
+    if not isinstance(count_ranges, dict) or set(count_ranges) != {
+        "C_ONLY",
+        "C_WITH_SURFACE",
+        "SURFACE_ONLY",
+    }:
+        raise ConfigurationError(
+            "asset_count_by_profile must define C_ONLY/C_WITH_SURFACE/SURFACE_ONLY"
+        )
+    maximum_assets = int(synthesis["max_injected_assets"])
+    for profile, values in count_ranges.items():
+        if not isinstance(values, list) or len(values) != 2:
+            raise ConfigurationError(
+                f"asset_count_by_profile.{profile} must contain two integers"
+            )
+        low = _positive_integer(values[0], f"asset_count_by_profile.{profile}[0]")
+        high = _positive_integer(values[1], f"asset_count_by_profile.{profile}[1]")
+        if low > high or high > maximum_assets:
+            raise ConfigurationError(
+                f"asset_count_by_profile.{profile} must be ordered within "
+                "max_injected_assets"
+            )
+        if profile == "C_WITH_SURFACE" and low < 2:
+            raise ConfigurationError(
+                "C_WITH_SURFACE asset count must be at least two"
+            )
+    if count_ranges["C_WITH_SURFACE"] != [4, 4]:
+        raise ConfigurationError(
+            "C_WITH_SURFACE must use four assets (one C plus three surface)"
+        )
+
+    scale_fractions = retention_targets["surface_target_scale_fractions"]
+    scale_probabilities = retention_targets[
+        "surface_target_scale_probabilities"
+    ]
+    if (
+        not isinstance(scale_fractions, list)
+        or len(scale_fractions) < 2
+        or not isinstance(scale_probabilities, list)
+        or len(scale_probabilities) != len(scale_fractions)
     ):
         raise ConfigurationError(
-            "surface_target_center_fraction must be an ordered range in [0, 1]"
+            "surface target scales/probabilities must be equal-length lists "
+            "with at least two entries"
         )
-    surface_profiles_enabled = any(
-        profile_probabilities[profile] > 0.0
-        for profile in ("C_WITH_SURFACE", "SURFACE_ONLY")
+    scales = [
+        _finite_number(value, f"surface_target_scale_fractions[{index}]")
+        for index, value in enumerate(scale_fractions)
+    ]
+    if scales != sorted(set(scales)) or any(
+        not 0.0 < value <= 1.0 for value in scales
+    ):
+        raise ConfigurationError(
+            "surface_target_scale_fractions must be sorted unique values in (0, 1]"
+        )
+    scale_weights = [
+        _finite_number(value, f"surface_target_scale_probabilities[{index}]")
+        for index, value in enumerate(scale_probabilities)
+    ]
+    if any(value < 0.0 for value in scale_weights) or not math.isclose(
+        sum(scale_weights), 1.0, rel_tol=0.0, abs_tol=1e-9
+    ):
+        raise ConfigurationError(
+            "surface_target_scale_probabilities must be nonnegative and sum to 1"
+        )
+    output_height = int(synthesis["output_height"])
+    output_width = int(synthesis["output_width"])
+    output_min = min(output_height, output_width)
+    eligible_buckets = [value for value in buckets if value <= output_min]
+    if not eligible_buckets:
+        eligible_buckets = [output_min]
+
+    def resolved_bucket(scale: float) -> int:
+        desired = scale * output_min
+        return min(eligible_buckets, key=lambda value: abs(value - desired))
+
+    positive_probability_buckets = [
+        resolved_bucket(scale)
+        for scale, probability in zip(scales, scale_weights, strict=True)
+        if probability > 0.0
+    ]
+    maximum_reachable_bucket = max(positive_probability_buckets)
+    output_area = float(output_height * output_width)
+    for profile in ("C_WITH_SURFACE", "SURFACE_ONLY"):
+        if profile_probabilities[profile] <= 0.0:
+            continue
+        minimum_placement_count = int(count_ranges[profile][0])
+        minimum_surface_slots = minimum_placement_count - int(
+            profile == "C_WITH_SURFACE"
+        )
+        maximum_reachable_area = (
+            minimum_surface_slots * maximum_reachable_bucket**2 / output_area
+        )
+        for factor, factor_probability in retention_targets[
+            "surface_factor_probabilities"
+        ].items():
+            if float(factor_probability) <= 0.0:
+                continue
+            minimum_area = float(minimum_roi_area_by_factor[factor])
+            if maximum_reachable_area + 1e-12 < minimum_area:
+                raise ConfigurationError(
+                    "surface target minimum ROI area is unreachable for "
+                    f"active {profile}/{factor} at its minimum placement count "
+                    "using positive-probability scale buckets"
+                )
+    periphery_probability = _finite_number(
+        retention_targets["surface_target_periphery_probability"],
+        "surface_target_periphery_probability",
     )
-    if surface_profiles_enabled:
-        base_center_low, base_center_high = _range(
-            config, "synthesis.center_fraction"
+    if not 0.0 <= periphery_probability <= 1.0:
+        raise ConfigurationError(
+            "surface_target_periphery_probability must be in [0, 1]"
         )
-        if not all(
-            math.isfinite(value)
-            for value in (base_center_low, base_center_high)
-        ):
-            raise ConfigurationError(
-                "synthesis.center_fraction must contain finite values"
-            )
-        if max(base_center_low, target_center_low) > min(
-            base_center_high, target_center_high
-        ):
-            raise ConfigurationError(
-                "surface_target_center_fraction must intersect "
-                "synthesis.center_fraction when a surface profile is enabled"
-            )
+    periphery_band = _finite_number(
+        retention_targets["surface_target_periphery_band_fraction"],
+        "surface_target_periphery_band_fraction",
+    )
+    if not 0.0 < periphery_band < 0.5:
+        raise ConfigurationError(
+            "surface_target_periphery_band_fraction must be in (0, 0.5)"
+        )
+    coupling_probability = _finite_number(
+        retention_targets["c_surface_spatial_coupling_probability"],
+        "c_surface_spatial_coupling_probability",
+    )
+    if not 0.0 <= coupling_probability <= 1.0:
+        raise ConfigurationError(
+            "c_surface_spatial_coupling_probability must be in [0, 1]"
+        )
+    coupling_distance = retention_targets[
+        "c_surface_spatial_coupling_distance_fraction"
+    ]
+    if not isinstance(coupling_distance, list) or len(coupling_distance) != 2:
+        raise ConfigurationError(
+            "c_surface_spatial_coupling_distance_fraction must contain two values"
+        )
+    distance_low = _finite_number(
+        coupling_distance[0], "c_surface_spatial_coupling_distance_fraction[0]"
+    )
+    distance_high = _finite_number(
+        coupling_distance[1], "c_surface_spatial_coupling_distance_fraction[1]"
+    )
+    if not 0.0 <= distance_low <= distance_high <= 1.0:
+        raise ConfigurationError(
+            "c_surface_spatial_coupling_distance_fraction must be ordered in [0, 1]"
+        )
     if not isinstance(retention_targets["prefer_same_source_companion"], bool):
         raise ConfigurationError(
             "prefer_same_source_companion must be boolean"
@@ -525,18 +784,6 @@ def validate_config(config: dict[str, Any]) -> None:
         raise ConfigurationError("recipe probabilities cannot be negative")
     if abs(sum(float(value) for value in probabilities.values()) - 1.0) > 1e-6:
         raise ConfigurationError("recipe probabilities must sum to 1")
-    injected_low, injected_high = _range(config, "synthesis.injected_asset_count")
-    if injected_low < 1 or injected_high > int(synthesis["max_injected_assets"]):
-        raise ConfigurationError(
-            "injected_asset_count must be within [1, max_injected_assets]"
-        )
-    if (
-        profile_probabilities["C_WITH_SURFACE"] > 0.0
-        and injected_high < 2.0
-    ):
-        raise ConfigurationError(
-            "C_WITH_SURFACE requires injected_asset_count upper bound >= 2"
-        )
     if synthesis["output_mask_polarity"] != "black_foreground":
         raise ConfigurationError(
             "the EAFD mask contract requires black_foreground output"

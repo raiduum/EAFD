@@ -20,7 +20,9 @@ def _parser() -> argparse.ArgumentParser:
         description="Build image-only EAFD synthesis data from flat RGB+mask raw folders.",
     )
     parser.add_argument("--config", type=Path, help="YAML override configuration")
-    parser.add_argument("--device", help="Override synthesis device, e.g. cuda or cpu")
+    parser.add_argument(
+        "--device", help="Override synthesis device, e.g. cuda, mps, or cpu"
+    )
     parser.add_argument("--batch-size", type=int, help="Override GPU batch size")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -108,7 +110,7 @@ def _config(arguments: argparse.Namespace) -> dict[str, Any]:
     config = load_config(arguments.config)
     if arguments.device:
         config["synthesis"]["device"] = arguments.device
-        if arguments.device == "cpu":
+        if not str(arguments.device).startswith("cuda"):
             config["synthesis"]["require_cuda"] = False
     if arguments.batch_size is not None:
         config["synthesis"]["batch_size"] = arguments.batch_size

@@ -50,6 +50,21 @@ def _config() -> dict:
         "C_WITH_SURFACE": 0.0,
         "SURFACE_ONLY": 1.0,
     }
+    # These compact fixtures intentionally use one specimen-scale donor mask;
+    # production defaults exercise the local-surface gate separately.
+    config["synthesis"]["retention_targets"].update(
+        {
+            "surface_asset_maximum_source_specimen_area_fraction": 1.0,
+            "surface_asset_maximum_source_dimension_fraction": 1.0,
+            "surface_asset_maximum_semantic_bbox_fraction": 1.0,
+            "asset_count_by_profile": {
+                **config["synthesis"]["retention_targets"][
+                    "asset_count_by_profile"
+                ],
+                "SURFACE_ONLY": [1, 1],
+            },
+        }
+    )
     config["observation"].update(
         {
             "brightness": [1.0, 1.0],
@@ -151,13 +166,13 @@ class CrossDatasetPipelineTests(unittest.TestCase):
                 (root / "out" / "synthetic_manifest.jsonl").read_text()
             )
 
-            self.assertEqual(summary["schema_version"], "eafd.synthesis_run_summary.v6")
+            self.assertEqual(summary["schema_version"], "eafd.synthesis_run_summary.v7")
             self.assertEqual(
                 summary["background_manifest_schema_version"],
                 "eafd.background_manifest.v1",
             )
             self.assertEqual(len(summary["donor_banks"]), 1)
-            self.assertEqual(record["schema_version"], "eafd.synthetic_record.v6")
+            self.assertEqual(record["schema_version"], "eafd.synthetic_record.v7")
             self.assertEqual(record["background_sample_id"], "20_0_1")
             self.assertTrue(record["source_declared_clean"])
             self.assertEqual(
@@ -288,7 +303,6 @@ class CrossDatasetPipelineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             config = _config()
-            config["synthesis"]["injected_asset_count"] = [2, 2]
             validate_config(config)
             frozen = _donor(
                 root / "Frozen",

@@ -1,4 +1,4 @@
-version: 2
+version: 3
 seed: 20260825
 
 index:
@@ -28,6 +28,10 @@ assets:
   maximum_assets_per_factor_per_source: 32
   semantic_companion_policy: intersecting_component_iou_v1
   overlap_semantic_fraction: 0.35
+  surface_transfer_geometry:
+    policy_id: semantic_union_tight_crop_max2x_v1
+    safety_border_pixels: 4
+    maximum_zoom: 2.0
 
 harmonization:
   mode: relative_log_luminance_chroma_v1
@@ -64,7 +68,6 @@ synthesis:
   recipe_probabilities:
     inject: 0.95
     no_injection: 0.05
-  injected_asset_count: [1, 4]
   placement_scale_fraction: [0.16, 0.46]
   rotation_degrees: [-35.0, 35.0]
   residual_strength: [0.75, 1.25]
@@ -86,8 +89,30 @@ synthesis:
       G: 0.40
       D: 0.35
     semantic_density_weight_power: 2.0
-    surface_target_min_scale_fraction: 0.46
-    surface_target_center_fraction: [0.28, 0.72]
+    surface_asset_locality_policy_id: source_local_surface_component_after_tight_crop_v2
+    surface_asset_minimum_normalized_primary_support_fraction:
+      F: 0.20
+      G: 0.20
+      D: 0.10
+    surface_asset_maximum_source_specimen_area_fraction: 0.10
+    surface_asset_maximum_source_dimension_fraction: 0.50
+    surface_asset_maximum_semantic_bbox_fraction: 0.25
+    surface_asset_maximum_content_edge_run_fraction: 0.20
+    surface_target_minimum_total_roi_area_fraction_by_factor:
+      F: 0.75
+      G: 0.75
+      D: 0.40
+    surface_target_minimum_center_distance_fraction: 0.18
+    asset_count_by_profile:
+      C_ONLY: [1, 2]
+      C_WITH_SURFACE: [4, 4]
+      SURFACE_ONLY: [3, 4]
+    surface_target_scale_fractions: [0.25, 0.375, 0.50]
+    surface_target_scale_probabilities: [0.10, 0.60, 0.30]
+    surface_target_periphery_probability: 0.35
+    surface_target_periphery_band_fraction: 0.25
+    c_surface_spatial_coupling_probability: 0.60
+    c_surface_spatial_coupling_distance_fraction: [0.02, 0.16]
     prefer_same_source_companion: true
   label_consistency:
     policy_id: retry_inject_until_retention_target_v2

@@ -3,10 +3,28 @@ from __future__ import annotations
 import unittest
 from pathlib import Path
 
-from eafd_raw_synthesis.cli import _parser
+from eafd_raw_synthesis.cli import _config, _parser
 
 
 class CliContractTests(unittest.TestCase):
+    def test_explicit_mps_device_disables_cuda_requirement(self) -> None:
+        arguments = _parser().parse_args(
+            [
+                "--device",
+                "mps",
+                "prepare-backgrounds",
+                "--raw-dir",
+                "/data/Normal",
+                "--work-dir",
+                "/work/Normal",
+            ]
+        )
+
+        config = _config(arguments)
+
+        self.assertEqual(config["synthesis"]["device"], "mps")
+        self.assertFalse(config["synthesis"]["require_cuda"])
+
     def test_cross_dataset_generate_accepts_repeatable_donor_banks(self) -> None:
         arguments = _parser().parse_args(
             [

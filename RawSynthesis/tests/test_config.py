@@ -63,7 +63,7 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
         config = self._retention_config()
         targets = config["synthesis"]["retention_targets"]
 
-        self.assertEqual(config["version"], 2)
+        self.assertEqual(config["version"], 3)
         self.assertEqual(
             targets,
             {
@@ -79,8 +79,35 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
                     "D": 0.35,
                 },
                 "semantic_density_weight_power": 2.0,
-                "surface_target_min_scale_fraction": 0.46,
-                "surface_target_center_fraction": [0.28, 0.72],
+                "surface_asset_locality_policy_id": (
+                    "source_local_surface_component_after_tight_crop_v2"
+                ),
+                "surface_asset_minimum_normalized_primary_support_fraction": {
+                    "F": 0.20,
+                    "G": 0.20,
+                    "D": 0.10,
+                },
+                "surface_asset_maximum_source_specimen_area_fraction": 0.10,
+                "surface_asset_maximum_source_dimension_fraction": 0.50,
+                "surface_asset_maximum_semantic_bbox_fraction": 0.25,
+                "surface_asset_maximum_content_edge_run_fraction": 0.20,
+                "surface_target_minimum_total_roi_area_fraction_by_factor": {
+                    "F": 0.75,
+                    "G": 0.75,
+                    "D": 0.40,
+                },
+                "surface_target_minimum_center_distance_fraction": 0.18,
+                "asset_count_by_profile": {
+                    "C_ONLY": [1, 2],
+                    "C_WITH_SURFACE": [4, 4],
+                    "SURFACE_ONLY": [3, 4],
+                },
+                "surface_target_scale_fractions": [0.25, 0.375, 0.50],
+                "surface_target_scale_probabilities": [0.10, 0.60, 0.30],
+                "surface_target_periphery_probability": 0.35,
+                "surface_target_periphery_band_fraction": 0.25,
+                "c_surface_spatial_coupling_probability": 0.60,
+                "c_surface_spatial_coupling_distance_fraction": [0.02, 0.16],
                 "prefer_same_source_companion": True,
             },
         )
@@ -105,6 +132,36 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
 
         config = self._retention_config()
         config["synthesis"]["retention_targets"]["policy_id"] = "unsupported"
+        with self.assertRaises(ConfigurationError):
+            validate_config(config)
+
+    def test_surface_asset_locality_policy_is_fail_closed(self) -> None:
+        targets = self._retention_config()["synthesis"]["retention_targets"]
+        invalid_values = (0.0, -0.1, 1.1, True, float("inf"))
+        for key in (
+            "surface_asset_maximum_source_specimen_area_fraction",
+            "surface_asset_maximum_source_dimension_fraction",
+            "surface_asset_maximum_semantic_bbox_fraction",
+        ):
+            for value in invalid_values:
+                config = self._retention_config()
+                config["synthesis"]["retention_targets"][key] = value
+                with self.subTest(key=key, value=value), self.assertRaises(
+                    ConfigurationError
+                ):
+                    validate_config(config)
+
+        config = self._retention_config()
+        config["synthesis"]["retention_targets"][
+            "surface_asset_maximum_content_edge_run_fraction"
+        ] = 1.1
+        with self.assertRaises(ConfigurationError):
+            validate_config(config)
+
+        config = self._retention_config()
+        config["synthesis"]["retention_targets"][
+            "surface_asset_locality_policy_id"
+        ] = "unsupported"
         with self.assertRaises(ConfigurationError):
             validate_config(config)
 
@@ -198,71 +255,127 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ConfigurationError):
                 validate_config(config)
 
-    def test_surface_target_min_scale_is_finite_and_in_unit_interval(self) -> None:
-        for value in (0.001, 1.0):
+    def test_surface_target_scale_plan_is_validated(self) -> None:
+        valid_plans = (
+            ([0.25, 0.50], [0.25, 0.75]),
+            ([0.125, 0.25, 0.50], [0.0, 0.5, 0.5]),
+        )
+        for scales, probabilities in valid_plans:
             config = self._retention_config()
-            config["synthesis"]["retention_targets"][
-                "surface_target_min_scale_fraction"
-            ] = value
+            targets = config["synthesis"]["retention_targets"]
+            targets["surface_target_scale_fractions"] = scales
+            targets["surface_target_scale_probabilities"] = probabilities
             validate_config(config)
 
-        for value in (0.0, -0.001, 1.001, True, float("nan"), float("inf"), "0.5"):
+        invalid_plans = (
+            ([0.25], [1.0]),
+            ([0.25, 0.25], [0.5, 0.5]),
+            ([0.50, 0.25], [0.5, 0.5]),
+            ([0.0, 0.25], [0.5, 0.5]),
+            ([0.25, 1.01], [0.5, 0.5]),
+            ([0.25, 0.50], [0.5]),
+            ([0.25, 0.50], [-0.1, 1.1]),
+            ([0.25, 0.50], [0.4, 0.5]),
+        )
+        for scales, probabilities in invalid_plans:
+            config = self._retention_config()
+            targets = config["synthesis"]["retention_targets"]
+            targets["surface_target_scale_fractions"] = scales
+            targets["surface_target_scale_probabilities"] = probabilities
+            with self.subTest(scales=scales, probabilities=probabilities):
+                with self.assertRaises(ConfigurationError):
+                    validate_config(config)
+
+    def test_surface_area_periphery_and_coupling_controls_are_bounded(self) -> None:
+        scalar_cases = (
+            (
+                "surface_target_minimum_center_distance_fraction",
+                (-0.1, 0.51, True, float("nan"), "0.18"),
+            ),
+            (
+                "surface_target_periphery_probability",
+                (-0.1, 1.1, True, float("nan"), "0.35"),
+            ),
+            (
+                "surface_target_periphery_band_fraction",
+                (0.0, -0.1, 0.5, True, float("nan"), "0.25"),
+            ),
+            (
+                "c_surface_spatial_coupling_probability",
+                (-0.1, 1.1, True, float("nan"), "0.6"),
+            ),
+        )
+        for key, invalid_values in scalar_cases:
+            for value in invalid_values:
+                config = self._retention_config()
+                config["synthesis"]["retention_targets"][key] = value
+                with (
+                    self.subTest(key=key, value=value),
+                    self.assertRaises(ConfigurationError),
+                ):
+                    validate_config(config)
+
+        for value in (0.0, -0.1, 1.1, True, float("nan"), "0.75"):
             config = self._retention_config()
             config["synthesis"]["retention_targets"][
-                "surface_target_min_scale_fraction"
+                "surface_target_minimum_total_roi_area_fraction_by_factor"
+            ]["F"] = value
+            with self.subTest(roi_floor=value), self.assertRaises(
+                ConfigurationError
+            ):
+                validate_config(config)
+
+        invalid_ranges = (
+            (0.1, 0.2),
+            [0.1],
+            [0.1, 0.2, 0.3],
+            [-0.1, 0.2],
+            [0.2, 1.1],
+            [0.3, 0.2],
+            [True, 0.2],
+            [0.1, float("nan")],
+            ["0.1", 0.2],
+        )
+        for value in invalid_ranges:
+            config = self._retention_config()
+            config["synthesis"]["retention_targets"][
+                "c_surface_spatial_coupling_distance_fraction"
             ] = value
             with self.subTest(value=value), self.assertRaises(ConfigurationError):
                 validate_config(config)
 
-    def test_surface_target_center_requires_ordered_finite_list_in_unit_interval(
+    def test_surface_area_floor_must_be_reachable_for_each_active_profile(
         self,
     ) -> None:
-        for value in ([0.0, 0.0], [1.0, 1.0], [0.0, 1.0]):
+        for profile, minimum_count in (("SURFACE_ONLY", [1, 4]),):
             config = self._retention_config()
-            config["synthesis"]["retention_targets"][
-                "profile_probabilities"
-            ] = {
-                "C_ONLY": 1.0,
-                "C_WITH_SURFACE": 0.0,
-                "SURFACE_ONLY": 0.0,
+            targets = config["synthesis"]["retention_targets"]
+            targets["profile_probabilities"] = {
+                key: float(key == profile)
+                for key in ("C_ONLY", "C_WITH_SURFACE", "SURFACE_ONLY")
             }
-            config["synthesis"]["retention_targets"][
-                "surface_target_center_fraction"
-            ] = value
-            validate_config(config)
-
-        invalid_values = (
-            (0.2, 0.8),
-            [0.2],
-            [0.2, 0.8, 0.9],
-            [-0.1, 0.8],
-            [0.2, 1.1],
-            [0.8, 0.2],
-            [True, 0.8],
-            [0.2, float("nan")],
-            [0.2, float("inf")],
-            ["0.2", 0.8],
-        )
-        for value in invalid_values:
-            config = self._retention_config()
-            config["synthesis"]["retention_targets"][
-                "surface_target_center_fraction"
-            ] = value
-            with self.subTest(value=value), self.assertRaises(ConfigurationError):
+            targets["asset_count_by_profile"][profile] = minimum_count
+            with (
+                self.subTest(profile=profile),
+                self.assertRaisesRegex(ConfigurationError, "unreachable"),
+            ):
                 validate_config(config)
 
-    def test_surface_target_center_must_intersect_when_surface_is_enabled(
+    def test_surface_area_reachability_ignores_zero_probability_scales(
         self,
     ) -> None:
         config = self._retention_config()
-        config["synthesis"]["center_fraction"] = [0.80, 0.90]
-        config["synthesis"]["retention_targets"][
-            "surface_target_center_fraction"
-        ] = [0.10, 0.20]
-        with self.assertRaisesRegex(ConfigurationError, "must intersect"):
+        targets = config["synthesis"]["retention_targets"]
+        targets["profile_probabilities"] = {
+            "C_ONLY": 0.0,
+            "C_WITH_SURFACE": 1.0,
+            "SURFACE_ONLY": 0.0,
+        }
+        targets["surface_target_scale_probabilities"] = [1.0, 0.0, 0.0]
+        with self.assertRaisesRegex(ConfigurationError, "unreachable"):
             validate_config(config)
 
-        config["synthesis"]["retention_targets"]["profile_probabilities"] = {
+        targets["profile_probabilities"] = {
             "C_ONLY": 1.0,
             "C_WITH_SURFACE": 0.0,
             "SURFACE_ONLY": 0.0,
@@ -278,18 +391,24 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ConfigurationError):
                 validate_config(config)
 
-    def test_c_with_surface_requires_two_available_injection_slots(self) -> None:
+    def test_profile_asset_count_ranges_are_bounded_and_coupled_count_is_four(
+        self,
+    ) -> None:
         config = self._retention_config()
-        config["synthesis"]["injected_asset_count"] = [1, 1]
+        config["synthesis"]["retention_targets"]["asset_count_by_profile"][
+            "C_WITH_SURFACE"
+        ] = [3, 4]
         with self.assertRaises(ConfigurationError):
             validate_config(config)
 
-        config["synthesis"]["retention_targets"]["profile_probabilities"] = {
-            "C_ONLY": 0.40,
-            "C_WITH_SURFACE": 0.0,
-            "SURFACE_ONLY": 0.60,
-        }
-        validate_config(config)
+        invalid_values = ([0, 1], [2, 1], [1.5, 2], [1, 5], [1], (1, 2))
+        for value in invalid_values:
+            config = self._retention_config()
+            config["synthesis"]["retention_targets"]["asset_count_by_profile"][
+                "SURFACE_ONLY"
+            ] = value
+            with self.subTest(value=value), self.assertRaises(ConfigurationError):
+                validate_config(config)
 
     def test_synthesis_integer_controls_reject_lossy_coercion(self) -> None:
         keys = (

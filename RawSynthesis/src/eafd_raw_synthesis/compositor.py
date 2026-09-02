@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import math
 from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, replace
@@ -13,7 +14,7 @@ from .evidence import evaluate_connected_microcrack
 from .errors import BackendUnavailableError, InputContractError
 from .recipe import SampleRecipe, derive_seed
 from .records import AssetRecord
-from .utils import sha256_file
+from .utils import sha256_file, stable_digest
 
 
 def _torch() -> Any:
@@ -219,12 +220,73 @@ class AssetTensorStore:
             raise InputContractError(f"ASSET_NONFINITE_VALUES: {record.path}")
         if not np.all((semantic_raw == 0) | (semantic_raw == 1)):
             raise InputContractError(f"ASSET_NONBINARY_SEMANTIC_MASK: {record.path}")
+        normalized_counts = {
+            factor: int(np.count_nonzero(semantic[index]))
+            for index, factor in enumerate(FACTORS)
+            if semantic[index].any()
+        }
+        if normalized_counts != record.normalized_semantic_pixel_counts:
+            raise InputContractError(
+                f"ASSET_NORMALIZED_SEMANTIC_COUNT_MISMATCH: {record.path}"
+            )
+        union = np.any(semantic > 0, axis=0)
+        if int(np.count_nonzero(union)) != int(
+            record.normalized_semantic_union_pixel_count
+        ):
+            raise InputContractError(
+                f"ASSET_NORMALIZED_UNION_COUNT_MISMATCH: {record.path}"
+            )
+        if np.any(np.asarray(alpha[~union], dtype=np.float32) != 0.0):
+            raise InputContractError(
+                f"ASSET_ALPHA_OUTSIDE_SEMANTIC_UNION: {record.path}"
+            )
+        primary = semantic[FACTORS.index(record.primary_factor)] > 0
+        frame_run = max(
+            self._longest_true_run(primary[0]) / max(size, 1),
+            self._longest_true_run(primary[-1]) / max(size, 1),
+            self._longest_true_run(primary[:, 0]) / max(size, 1),
+            self._longest_true_run(primary[:, -1]) / max(size, 1),
+        )
+        if not math.isclose(
+            float(record.primary_normalized_frame_maximum_run_fraction),
+            float(frame_run),
+            rel_tol=0.0,
+            abs_tol=1e-12,
+        ):
+            raise InputContractError(
+                f"ASSET_NORMALIZED_FRAME_RUN_MISMATCH: {record.path}"
+            )
+        geometry_sha256 = stable_digest(
+            {
+                "policy_id": record.transfer_geometry_policy_id,
+                "crop_xyxy": list(record.transfer_crop_xyxy),
+                "zoom_factor": record.transfer_zoom_factor,
+                "normalized_semantic_geometry_sha256": hashlib.sha256(
+                    np.ascontiguousarray(semantic, dtype=np.uint8).tobytes()
+                ).hexdigest(),
+            }
+        )
+        if geometry_sha256 != record.transfer_geometry_sha256:
+            raise InputContractError(
+                f"ASSET_TRANSFER_GEOMETRY_HASH_MISMATCH: {record.path}"
+            )
         return (
             np.ascontiguousarray(luminance[None]),
             np.ascontiguousarray(chroma.transpose(2, 0, 1)),
             np.ascontiguousarray(alpha[None]),
             np.ascontiguousarray(semantic),
         )
+
+    @staticmethod
+    def _longest_true_run(values: np.ndarray) -> int:
+        line = np.asarray(values, dtype=bool).reshape(-1)
+        if not line.any():
+            return 0
+        padded = np.pad(line.astype(np.int8), (1, 1))
+        transitions = np.diff(padded)
+        starts = np.flatnonzero(transitions == 1)
+        stops = np.flatnonzero(transitions == -1)
+        return int(np.max(stops - starts, initial=0))
 
     def get(
         self, asset_id: str
@@ -862,9 +924,13 @@ class BatchCompositor:
             verified_clean = torch.from_numpy(backgrounds["verified_clean"]).to(
                 device=self.device, dtype=torch.bool
             )
+            # Factor scores are four scalar provenance values per background;
+            # they never participate in image-tensor math.  Keep them on CPU
+            # in float64 so Apple MPS (which has no float64 tensor support)
+            # can run the compositor without reducing score precision.
             source_factor_scores = torch.from_numpy(
                 backgrounds["factor_scores"]
-            ).to(device=self.device, dtype=torch.float64)
+            ).to(dtype=torch.float64)
             visible_source_factor_scores = source_factor_scores.clone()
             raw_factor &= surface[:, None]
             raw_total &= surface
