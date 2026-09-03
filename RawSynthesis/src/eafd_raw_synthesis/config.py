@@ -12,6 +12,8 @@ from .constants import (
     AREA_KNOTS,
     C_GEOMETRY_POLICY,
     FACTORS,
+    LABEL_CONSISTENCY_POLICY_ID,
+    SURFACE_ATLAS_RETRY_RECOVERY_POLICY_ID,
 )
 from .errors import ConfigurationError
 from .utils import stable_digest
@@ -221,9 +223,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
             },
         },
         "label_consistency": {
-            "policy_id": "retry_inject_until_retention_appearance_and_atlas_alignment_v13",
+            "policy_id": LABEL_CONSISTENCY_POLICY_ID,
             "max_inject_attempts": 128,
             "retry_min_residual_strength": 1.15,
+            "retry_recovery": {
+                "policy_id": SURFACE_ATLAS_RETRY_RECOVERY_POLICY_ID,
+                "start_attempt": 16,
+            },
             "clip_unretained_injected_appearance": True,
             "recipient_surface_appearance_feather": {
                 "policy_id": "recipient_surface_inner_cosine_feather_v2",
@@ -777,6 +783,7 @@ def validate_config(config: dict[str, Any]) -> None:
         "policy_id",
         "max_inject_attempts",
         "retry_min_residual_strength",
+        "retry_recovery",
         "clip_unretained_injected_appearance",
         "recipient_surface_appearance_feather",
         "preobservation_appearance_support",
@@ -786,9 +793,7 @@ def validate_config(config: dict[str, Any]) -> None:
         expected_consistency_keys
     ):
         raise ConfigurationError("synthesis.label_consistency keys are invalid")
-    if consistency["policy_id"] != (
-        "retry_inject_until_retention_appearance_and_atlas_alignment_v13"
-    ):
+    if consistency["policy_id"] != LABEL_CONSISTENCY_POLICY_ID:
         raise ConfigurationError("unsupported synthesis label consistency policy")
     maximum_attempts = _positive_integer(
         consistency["max_inject_attempts"],
@@ -809,6 +814,27 @@ def validate_config(config: dict[str, Any]) -> None:
         raise ConfigurationError(
             "synthesis.label_consistency.retry_min_residual_strength must be "
             "within synthesis.residual_strength"
+        )
+    retry_recovery = consistency["retry_recovery"]
+    if not isinstance(retry_recovery, dict) or set(retry_recovery) != {
+        "policy_id",
+        "start_attempt",
+    }:
+        raise ConfigurationError(
+            "synthesis.label_consistency.retry_recovery keys are invalid"
+        )
+    if retry_recovery["policy_id"] != (
+        SURFACE_ATLAS_RETRY_RECOVERY_POLICY_ID
+    ):
+        raise ConfigurationError("unsupported retry recovery policy")
+    retry_recovery_start = _positive_integer(
+        retry_recovery["start_attempt"],
+        "synthesis.label_consistency.retry_recovery.start_attempt",
+    )
+    if retry_recovery_start >= maximum_attempts:
+        raise ConfigurationError(
+            "synthesis.label_consistency.retry_recovery.start_attempt must be "
+            "less than max_inject_attempts"
         )
     if consistency["clip_unretained_injected_appearance"] is not True:
         raise ConfigurationError(

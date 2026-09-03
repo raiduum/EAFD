@@ -2,6 +2,13 @@ from __future__ import annotations
 
 FACTORS: tuple[str, ...] = ("C", "F", "G", "D")
 
+LABEL_CONSISTENCY_POLICY_ID = (
+    "retry_inject_until_retention_appearance_and_atlas_alignment_v14"
+)
+SURFACE_ATLAS_RETRY_RECOVERY_POLICY_ID = (
+    "deterministic_surface_atlas_permutation_cycle_max_strength_v1"
+)
+
 OVERALL_MASK = "EAFD"
 ALL_MASK_TYPES: tuple[str, ...] = (*FACTORS, OVERALL_MASK)
 

@@ -17,7 +17,10 @@ from eafd_raw_synthesis.assets import (
     build_asset_bank,
 )
 from eafd_raw_synthesis.config import load_config, validate_config
-from eafd_raw_synthesis.constants import SPECIMEN_ROI_POLICY
+from eafd_raw_synthesis.constants import (
+    LABEL_CONSISTENCY_POLICY_ID,
+    SPECIMEN_ROI_POLICY,
+)
 from eafd_raw_synthesis.errors import InputContractError
 from eafd_raw_synthesis.indexer import index_raw_folder
 from eafd_raw_synthesis.pipeline import (
@@ -1009,7 +1012,7 @@ class LabelConsistencyRetryTests(unittest.TestCase):
         first = load_config()
         self.assertEqual(
             _recipe_config_fingerprint(first),
-            "5ff9d44c41432791ff0b1e9af64f8d6a9aae3c451f3b7b0068adfd9959e7d30e",
+            "9138b473a68b575fd15216cfe931d8e41e1e13dbc270bb84f63181a29fa742db",
         )
         self.assertEqual(
             _composition_recipe_config_fingerprint(first),
@@ -1045,6 +1048,20 @@ class LabelConsistencyRetryTests(unittest.TestCase):
         self.assertEqual(
             _composition_recipe_config_fingerprint(first),
             _composition_recipe_config_fingerprint(second),
+        )
+
+        recovery_start_changed = load_config()
+        recovery_start_changed["synthesis"]["label_consistency"][
+            "retry_recovery"
+        ]["start_attempt"] = 32
+        validate_config(recovery_start_changed)
+        self.assertNotEqual(
+            _recipe_config_fingerprint(first),
+            _recipe_config_fingerprint(recovery_start_changed),
+        )
+        self.assertEqual(
+            _composition_recipe_config_fingerprint(first),
+            _composition_recipe_config_fingerprint(recovery_start_changed),
         )
 
         capacity_changed = load_config()
@@ -1493,7 +1510,7 @@ class PipelineSmokeTests(unittest.TestCase):
             )
             self.assertEqual(
                 record["label_consistency"]["policy_id"],
-                "retry_inject_until_retention_appearance_and_atlas_alignment_v13",
+                LABEL_CONSISTENCY_POLICY_ID,
             )
             self.assertEqual(
                 record["retention_target"]["profile"], "SURFACE_ONLY"
@@ -1549,6 +1566,28 @@ class PipelineSmokeTests(unittest.TestCase):
             )
             self.assertEqual(
                 record["label_consistency"]["accepted_attempt"], 0
+            )
+            self.assertEqual(
+                record["label_consistency"]["retry_recovery"],
+                {
+                    "policy_id": config["synthesis"][
+                        "label_consistency"
+                    ]["retry_recovery"]["policy_id"],
+                    "start_attempt": 16,
+                    "applied": False,
+                    "recovery_attempt_rank": None,
+                    "surface_residual_strength_mode": "sampled",
+                },
+            )
+            self.assertEqual(
+                summary["label_consistency"]["retry_recovery"],
+                {
+                    "policy": config["synthesis"]["label_consistency"][
+                        "retry_recovery"
+                    ],
+                    "accepted_sample_count": 0,
+                    "accepted_sample_count_by_profile": {},
+                },
             )
             self.assertGreater(
                 record["label_consistency"][

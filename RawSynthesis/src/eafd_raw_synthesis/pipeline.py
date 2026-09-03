@@ -27,7 +27,11 @@ from .compositor import (
     _centered_canvas_axis_placement,
     _lossless_rotation_canvas_size,
 )
-from .constants import FACTORS, SPECIMEN_ROI_POLICY
+from .constants import (
+    FACTORS,
+    SPECIMEN_ROI_POLICY,
+    SURFACE_ATLAS_RETRY_RECOVERY_POLICY_ID,
+)
 from .evidence import score_synthetic_masks
 from .errors import InputContractError
 from .indexer import index_raw_folder
@@ -680,11 +684,12 @@ def _composition_recipe_config_fingerprint(config: dict[str, Any]) -> str:
         for key, value in config["synthesis"].items()
         if key not in execution_only
     }
-    # Retry exhaustion and post-score appearance clipping must not perturb the
-    # deterministic candidate stream for a synthetic index.  The retry
-    # residual-strength floor is retained because it changes placement
-    # appearance for attempts after zero; increasing only the retry cap still
-    # preserves candidates for all existing attempts.
+    # Retry exhaustion, deterministic late-retry pool traversal, and
+    # post-score appearance clipping must not perturb the underlying random
+    # candidate stream for a synthetic index.  The retry residual-strength
+    # floor is retained because it changes placement appearance for attempts
+    # after zero; increasing only the retry cap or changing only the recovery
+    # start still preserves all pre-recovery candidates.
     synthesis = copy.deepcopy(synthesis)
     label_consistency = synthesis.pop("label_consistency")
     synthesis["composition_retry_controls"] = {
@@ -1462,6 +1467,21 @@ def _inject_result_is_accepted(
     return accepted
 
 
+def _surface_atlas_retry_recovery_applied(
+    recipe: SampleRecipe,
+    *,
+    recovery_start_attempt: int,
+) -> bool:
+    return bool(
+        recipe.synthesis_mode == "inject"
+        and int(recipe.attempt) >= recovery_start_attempt
+        and any(
+            placement.asset_kind == "surface_atlas"
+            for placement in recipe.placements
+        )
+    )
+
+
 def _resolve_label_consistent_batch(
     indices: list[int],
     *,
@@ -1487,6 +1507,21 @@ def _resolve_label_consistent_batch(
     attempt_histories_by_position: list[list[dict[str, Any]]] = [
         [] for _ in indices
     ]
+    sampler_synthesis = getattr(sampler, "synthesis", {})
+    retry_recovery = (
+        sampler_synthesis.get("label_consistency", {}).get(
+            "retry_recovery"
+        )
+        if isinstance(sampler_synthesis, dict)
+        else None
+    )
+    if not isinstance(retry_recovery, dict):
+        # Small interface-only test samplers do not carry a resolved config.
+        retry_recovery = {
+            "policy_id": SURFACE_ATLAS_RETRY_RECOVERY_POLICY_ID,
+            "start_attempt": max_inject_attempts,
+        }
+    retry_recovery_start_attempt = int(retry_recovery["start_attempt"])
     pending = list(range(len(indices)))
 
     while pending:
@@ -1514,8 +1549,32 @@ def _resolve_label_consistent_batch(
                 accepted, acceptance = _inject_result_acceptance(
                     recipe, result
                 )
+                surface_atlas_placements = [
+                    placement
+                    for placement in recipe.placements
+                    if placement.asset_kind == "surface_atlas"
+                ]
                 attempt_histories_by_position[original_position].append(
-                    {"attempt": int(recipe.attempt), **acceptance}
+                    {
+                        "attempt": int(recipe.attempt),
+                        "retry_recovery_applied": (
+                            _surface_atlas_retry_recovery_applied(
+                                recipe,
+                                recovery_start_attempt=(
+                                    retry_recovery_start_attempt
+                                ),
+                            )
+                        ),
+                        "surface_atlas_asset_ids": [
+                            placement.asset_id
+                            for placement in surface_atlas_placements
+                        ],
+                        "surface_atlas_residual_strengths": [
+                            float(placement.residual_strength)
+                            for placement in surface_atlas_placements
+                        ],
+                        **acceptance,
+                    }
                 )
             if accepted:
                 accepted_result = dict(result)
@@ -1530,6 +1589,64 @@ def _resolve_label_consistent_batch(
                 scoring = result["scoring"]
                 if acceptance is None:  # pragma: no cover
                     _, acceptance = _inject_result_acceptance(recipe, result)
+                attempt_history = attempt_histories_by_position[
+                    original_position
+                ]
+                rejection_reason_counts: Counter[str] = Counter()
+                preobservation_support_fractions: list[float] = []
+                postseal_support_fractions: list[float] = []
+                unique_surface_atlas_asset_ids: set[str] = set()
+                for attempt_status in attempt_history:
+                    rejection_reason_counts.update(
+                        str(reason)
+                        for reason in attempt_status.get(
+                            "appearance_failure_reasons", ()
+                        )
+                    )
+                    unique_surface_atlas_asset_ids.update(
+                        str(asset_id)
+                        for asset_id in attempt_status.get(
+                            "surface_atlas_asset_ids", ()
+                        )
+                    )
+                    preobservation = attempt_status.get(
+                        "preobservation_appearance_support"
+                    )
+                    preobservation_delta_e = (
+                        preobservation.get("delta_e")
+                        if isinstance(preobservation, dict)
+                        else None
+                    )
+                    preobservation_fraction = (
+                        preobservation_delta_e.get("support_fraction")
+                        if isinstance(preobservation_delta_e, dict)
+                        else None
+                    )
+                    if isinstance(preobservation_fraction, (int, float)) and not (
+                        isinstance(preobservation_fraction, bool)
+                    ) and math.isfinite(float(preobservation_fraction)):
+                        preobservation_support_fractions.append(
+                            float(preobservation_fraction)
+                        )
+                    recipient_feather = attempt_status.get(
+                        "recipient_surface_boundary_feather"
+                    )
+                    postseal_delta_e = (
+                        recipient_feather.get("postseal_8bit_delta_e")
+                        if isinstance(recipient_feather, dict)
+                        else None
+                    )
+                    postseal_fraction = (
+                        postseal_delta_e.get("support_fraction")
+                        if isinstance(postseal_delta_e, dict)
+                        else None
+                    )
+                    if isinstance(postseal_fraction, (int, float)) and not (
+                        isinstance(postseal_fraction, bool)
+                    ) and math.isfinite(float(postseal_fraction)):
+                        postseal_support_fractions.append(
+                            float(postseal_fraction)
+                        )
                 diagnostic = {
                     "synthetic_id": recipe.synthetic_id,
                     "synthetic_index": recipe.synthetic_index,
@@ -1556,6 +1673,23 @@ def _resolve_label_consistent_batch(
                     "last_eafd_level": scoring["eafd_level"],
                     "retention_target": recipe.retention_target.to_dict(),
                     "last_retention_target_status": acceptance,
+                    "retry_recovery_policy": dict(retry_recovery),
+                    "retry_recovery_attempts_evaluated": sum(
+                        bool(status.get("retry_recovery_applied"))
+                        for status in attempt_history
+                    ),
+                    "unique_surface_atlas_count_evaluated": len(
+                        unique_surface_atlas_asset_ids
+                    ),
+                    "appearance_rejection_reason_counts": dict(
+                        sorted(rejection_reason_counts.items())
+                    ),
+                    "best_preobservation_eafd_delta_e_support_fraction": (
+                        max(preobservation_support_fractions, default=None)
+                    ),
+                    "best_postseal_eafd_delta_e_support_fraction": (
+                        max(postseal_support_fractions, default=None)
+                    ),
                 }
                 raise InputContractError(
                     "INJECT_RETRY_EXHAUSTED: "
@@ -1745,12 +1879,20 @@ def generate_dataset(
     maximum_inject_attempts = int(
         label_consistency_policy["max_inject_attempts"]
     )
+    retry_recovery_policy = dict(
+        label_consistency_policy["retry_recovery"]
+    )
+    retry_recovery_start_attempt = int(
+        retry_recovery_policy["start_attempt"]
+    )
     writer: AsyncRunWriter | None = None
     level_counts: Counter[str] = Counter()
     donor_usage_by_bank_factor: Counter[tuple[str, str]] = Counter()
     background_usage_by_sample_id: Counter[str] = Counter()
     accepted_attempt_histogram: Counter[int] = Counter()
     accepted_attempt_histogram_by_profile: Counter[tuple[str, int]] = Counter()
+    retry_recovery_accepted_count = 0
+    retry_recovery_accepted_by_profile: Counter[str] = Counter()
     retention_target_profile_counts: Counter[str] = Counter()
     retention_target_surface_factor_counts: Counter[str] = Counter()
     retention_target_pattern_counts: Counter[str] = Counter()
@@ -2078,6 +2220,17 @@ def generate_dataset(
                         accepted_surface_atlas_uncovered_fractions.append(
                             float(uncovered_fraction)
                         )
+            retry_recovery_applied = (
+                _surface_atlas_retry_recovery_applied(
+                    recipe,
+                    recovery_start_attempt=retry_recovery_start_attempt,
+                )
+            )
+            if retry_recovery_applied:
+                retry_recovery_accepted_count += 1
+                retry_recovery_accepted_by_profile[
+                    recipe.retention_target.profile
+                ] += 1
             background_usage_by_sample_id[recipe.background_sample_id] += 1
             accepted_attempt_histogram[int(recipe.attempt)] += 1
             accepted_attempt_histogram_by_profile[
@@ -2231,6 +2384,22 @@ def generate_dataset(
                     "accepted_attempt": int(recipe.attempt),
                     "attempts_evaluated": int(recipe.attempt) + 1,
                     "rejected_attempt_count": int(recipe.attempt),
+                    "retry_recovery": {
+                        "policy_id": retry_recovery_policy["policy_id"],
+                        "start_attempt": retry_recovery_start_attempt,
+                        "applied": retry_recovery_applied,
+                        "recovery_attempt_rank": (
+                            int(recipe.attempt)
+                            - retry_recovery_start_attempt
+                            if retry_recovery_applied
+                            else None
+                        ),
+                        "surface_residual_strength_mode": (
+                            "configured_maximum"
+                            if retry_recovery_applied
+                            else "sampled"
+                        ),
+                    },
                     "appearance_rejection_reason_counts": dict(
                         sorted(sample_appearance_rejection_counts.items())
                     ),
@@ -2446,6 +2615,13 @@ def generate_dataset(
             },
             "retried_sample_count": retried_sample_count,
             "rejected_attempt_count": rejected_attempt_count,
+            "retry_recovery": {
+                "policy": retry_recovery_policy,
+                "accepted_sample_count": retry_recovery_accepted_count,
+                "accepted_sample_count_by_profile": dict(
+                    sorted(retry_recovery_accepted_by_profile.items())
+                ),
+            },
             "appearance_support_rejection_reason_counts": dict(
                 sorted(appearance_support_rejection_counts.items())
             ),
