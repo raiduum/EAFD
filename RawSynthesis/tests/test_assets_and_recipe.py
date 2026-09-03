@@ -1,18 +1,22 @@
 from __future__ import annotations
 
 import copy
+import cv2
 import hashlib
 import tempfile
 import unittest
 from collections import Counter
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 from PIL import Image
 
 from eafd_raw_synthesis.assets import (
     _compact_surface_transfer,
+    _normalized_semantic_union_maximum_axis_aligned_boundary_run_fraction,
+    _normalized_semantic_union_maximum_rotation_invariant_straight_boundary_fraction,
     _primary_only_semantic_planes,
     _resize_binary_conservative,
     _resize_float,
@@ -30,7 +34,11 @@ from eafd_raw_synthesis.recipe import (
 )
 from eafd_raw_synthesis.records import AssetRecord, RawSampleRecord
 from eafd_raw_synthesis.regions import grouped_regions
-from eafd_raw_synthesis.utils import stable_digest
+from eafd_raw_synthesis.surface_geometry import (
+    binary_surface_primitive_metrics,
+    binary_surface_shape_metrics,
+)
+from eafd_raw_synthesis.utils import sha256_file, stable_digest
 
 from helpers import write_complete_sample
 
@@ -107,6 +115,7 @@ class AssetExtractionTests(unittest.TestCase):
 
         x0, y0, x1, y1 = crop
         size = source["semantic_masks"].shape[-1]
+        semantic_union = np.any(reference["semantic_masks"] > 0, axis=0)
         for key in ("donor_rgb", "healthy_rgb"):
             expected = np.asarray(
                 Image.fromarray(source[key][y0:y1, x0:x1], mode="RGB").resize(
@@ -119,13 +128,13 @@ class AssetExtractionTests(unittest.TestCase):
             expected = _resize_float(
                 source[key][y0:y1, x0:x1], (size, size)
             ).astype(source[key].dtype)
-            if key == "soft_alpha":
-                expected *= np.any(reference["semantic_masks"] > 0, axis=0)
+            expected *= semantic_union
             np.testing.assert_array_equal(reference[key], expected)
         expected_chroma = _resize_float(
             source["relative_log_chroma"][y0:y1, x0:x1],
             (size, size),
         ).astype(source["relative_log_chroma"].dtype)
+        expected_chroma *= semantic_union[:, :, None]
         np.testing.assert_array_equal(
             reference["relative_log_chroma"], expected_chroma
         )
@@ -177,6 +186,116 @@ class AssetExtractionTests(unittest.TestCase):
                 self.assertEqual(arrays[key].shape, before[key].shape)
                 self.assertEqual(arrays[key].tobytes(), before[key].tobytes())
 
+    def test_semantic_union_boundary_run_detects_internal_block_edges(self) -> None:
+        block = np.zeros((64, 64), dtype=bool)
+        block[16:48, 16:48] = True
+        irregular = np.zeros((64, 64), dtype=bool)
+        for index in range(12, 52):
+            irregular[index, index] = True
+            irregular[index, index + 1] = True
+
+        self.assertEqual(
+            _normalized_semantic_union_maximum_axis_aligned_boundary_run_fraction(
+                block
+            ),
+            0.5,
+        )
+        self.assertEqual(
+            _normalized_semantic_union_maximum_axis_aligned_boundary_run_fraction(
+                irregular
+            ),
+            2.0 / 64.0,
+        )
+
+    def test_rotation_invariant_boundary_metric_detects_diagonal_ribbon(self) -> None:
+        diagonal = np.zeros((64, 64), dtype=np.uint8)
+        cv2.line(diagonal, (8, 56), (56, 8), color=1, thickness=5)
+        axis_aligned = (
+            _normalized_semantic_union_maximum_axis_aligned_boundary_run_fraction(
+                diagonal
+            )
+        )
+        straight = (
+            _normalized_semantic_union_maximum_rotation_invariant_straight_boundary_fraction(
+                diagonal
+            )
+        )
+
+        self.assertLess(axis_aligned, 0.11)
+        self.assertGreater(straight, 0.70)
+        self.assertEqual(
+            straight,
+            _normalized_semantic_union_maximum_rotation_invariant_straight_boundary_fraction(
+                np.rot90(diagonal)
+            ),
+        )
+
+    def test_surface_shape_metrics_are_empty_safe_and_rotation_invariant(
+        self,
+    ) -> None:
+        blank = np.zeros((64, 64), dtype=bool)
+        self.assertEqual(
+            binary_surface_shape_metrics(blank)["component_count"],
+            0,
+        )
+
+        one_pixel = np.zeros((3, 3), dtype=bool)
+        one_pixel[1, 1] = True
+        self.assertEqual(
+            binary_surface_shape_metrics(one_pixel)[
+                "largest_component_mean_interior_thickness_pixels"
+            ],
+            2.0,
+        )
+
+        ribbon = np.zeros((64, 64), dtype=np.uint8)
+        cv2.line(ribbon, (8, 48), (52, 18), color=1, thickness=3)
+        original = binary_surface_shape_metrics(ribbon)
+        rotated = binary_surface_shape_metrics(np.rot90(ribbon))
+        self.assertGreater(original["largest_component_compactness"], 0.0)
+        self.assertGreater(
+            original[
+                "largest_component_feret_over_mean_interior_thickness"
+            ],
+            0.0,
+        )
+        self.assertAlmostEqual(
+            original["largest_component_feret_diameter_pixels"],
+            rotated["largest_component_feret_diameter_pixels"],
+            places=12,
+        )
+        self.assertAlmostEqual(
+            original[
+                "largest_component_feret_over_mean_interior_thickness"
+            ],
+            rotated[
+                "largest_component_feret_over_mean_interior_thickness"
+            ],
+            places=12,
+        )
+
+    def test_surface_primitive_metrics_are_rotation_invariant(self) -> None:
+        capsule = np.zeros((64, 64), dtype=np.uint8)
+        cv2.ellipse(
+            capsule,
+            center=(32, 32),
+            axes=(22, 7),
+            angle=25.0,
+            startAngle=0.0,
+            endAngle=360.0,
+            color=1,
+            thickness=-1,
+        )
+
+        original = binary_surface_primitive_metrics(capsule)
+        rotated = binary_surface_primitive_metrics(np.rot90(capsule))
+
+        self.assertGreater(original["oriented_aspect_ratio"], 2.0)
+        self.assertGreater(original["solidity"], 0.90)
+        self.assertGreater(original["convexity"], 0.90)
+        for key in original:
+            self.assertAlmostEqual(original[key], rotated[key], delta=1e-6)
+
     def test_grouped_region_carries_exact_read_only_component_support(self) -> None:
         mask = np.zeros((20, 20), dtype=bool)
         mask[4, 4:16] = True
@@ -217,7 +336,7 @@ class AssetExtractionTests(unittest.TestCase):
             manifest = index_raw_folder(root, config=config)
             bank = build_asset_bank(manifest, output_root=root / "bank", config=config)
 
-            self.assertEqual(bank["schema_version"], "eafd.factor_asset_bank.v6")
+            self.assertEqual(bank["schema_version"], "eafd.factor_asset_bank.v10")
             self.assertGreater(bank["summary"]["asset_count"], 0)
             self.assertEqual(
                 {asset["primary_factor"] for asset in bank["assets"]}, {"F"}
@@ -261,7 +380,7 @@ class AssetExtractionTests(unittest.TestCase):
                 ["existing.txt"],
             )
 
-    def test_primary_only_and_composite_variants_are_both_emitted(self) -> None:
+    def test_surface_aliases_share_one_coherent_atlas(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             write_complete_sample(root, "20_1_1", width=64, height=64)
@@ -284,37 +403,31 @@ class AssetExtractionTests(unittest.TestCase):
                 config=config,
             )
 
-            factor_order = ("C", "F", "G", "D")
-            for primary_factor, companion in (("F", "G"), ("G", "F")):
-                records = [
-                    record
-                    for record in bank["assets"]
-                    if record["primary_factor"] == primary_factor
-                ]
-                self.assertEqual(len(records), 2)
-                base = next(
-                    record
-                    for record in records
-                    if record["semantic_factors"] == [primary_factor]
-                )
-                composite = next(
-                    record
-                    for record in records
-                    if set(record["semantic_factors"])
-                    == {primary_factor, companion}
-                )
-                self.assertEqual(base["asset_kind"], "factor_patch")
-                self.assertEqual(composite["asset_kind"], "composite_patch")
-                with np.load(root / "bank" / base["path"]) as arrays:
-                    semantic = arrays["semantic_masks"]
-                    self.assertGreater(
-                        int(semantic[factor_order.index(primary_factor)].sum()),
-                        0,
-                    )
-                    self.assertEqual(
-                        int(semantic[factor_order.index(companion)].sum()),
-                        0,
-                    )
+            records = bank["assets"]
+            self.assertEqual(len(records), 2)
+            self.assertEqual(
+                {record["primary_factor"] for record in records}, {"F", "G"}
+            )
+            self.assertEqual(
+                {record["asset_kind"] for record in records}, {"surface_atlas"}
+            )
+            self.assertEqual(
+                {tuple(record["semantic_factors"]) for record in records},
+                {("F", "G")},
+            )
+            self.assertEqual({record["path"] for record in records}, {
+                records[0]["path"]
+            })
+            self.assertEqual({record["sha256"] for record in records}, {
+                records[0]["sha256"]
+            })
+            with np.load(root / "bank" / records[0]["path"]) as arrays:
+                semantic = arrays["semantic_masks"]
+                self.assertEqual(semantic.shape, (4, 64, 64))
+                self.assertGreater(int(semantic[1].sum()), 0)
+                self.assertGreater(int(semantic[2].sum()), 0)
+                self.assertEqual(int(semantic[[0, 3]].sum()), 0)
+                self.assertIn("specimen_roi", arrays)
 
     def test_per_source_factor_asset_cap_applies_after_variant_expansion(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -347,7 +460,7 @@ class AssetExtractionTests(unittest.TestCase):
             self.assertLessEqual(max(counts.values()), 1)
             self.assertTrue(
                 all(
-                    record["asset_kind"] == "factor_patch"
+                    record["asset_kind"] == "surface_atlas"
                     for record in bank["assets"]
                 )
             )
@@ -418,7 +531,7 @@ class AssetExtractionTests(unittest.TestCase):
         self.assertEqual(int(semantic[1].sum()), 16)
         self.assertEqual(overlap, {"F": 1.0, "D": 1.0})
 
-    def test_primary_d_bank_separates_structural_base_from_expanded_f_companion(
+    def test_primary_d_atlas_preserves_structural_f_companion(
         self,
     ) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -449,32 +562,15 @@ class AssetExtractionTests(unittest.TestCase):
                 for record in bank["assets"]
                 if record["primary_factor"] == "D"
             ]
-            self.assertEqual(
-                {record["asset_kind"] for record in d_records},
-                {"factor_patch", "composite_patch"},
-            )
-            base = next(
-                record
-                for record in d_records
-                if record["asset_kind"] == "factor_patch"
-            )
-            composite = next(
-                record
-                for record in d_records
-                if record["asset_kind"] == "composite_patch"
-            )
-            self.assertEqual(base["semantic_factors"], ["F", "D"])
-            self.assertEqual(composite["semantic_factors"], ["F", "D"])
-            with np.load(root / "bank" / base["path"]) as arrays:
-                np.testing.assert_array_equal(
-                    arrays["semantic_masks"][1],
-                    arrays["semantic_masks"][3],
-                )
-            with np.load(root / "bank" / composite["path"]) as arrays:
-                self.assertGreater(
-                    int(arrays["semantic_masks"][1].sum()),
-                    int(arrays["semantic_masks"][3].sum()),
-                )
+            self.assertEqual(len(d_records), 1)
+            atlas = d_records[0]
+            self.assertEqual(atlas["asset_kind"], "surface_atlas")
+            self.assertEqual(atlas["semantic_factors"], ["F", "D"])
+            with np.load(root / "bank" / atlas["path"]) as arrays:
+                f_plane = arrays["semantic_masks"][1] > 0
+                d_plane = arrays["semantic_masks"][3] > 0
+                self.assertTrue(np.all(d_plane <= f_plane))
+                self.assertGreater(int(f_plane.sum()), int(d_plane.sum()))
 
     def test_region_support_excludes_same_factor_island_inside_bbox(self) -> None:
         shape = (20, 20)
@@ -586,6 +682,15 @@ class RecipeTests(unittest.TestCase):
         source_specimen_area_fraction: float = 0.01,
         normalized_primary_fraction: float = 0.25,
         normalized_frame_run_fraction: float = 0.0,
+        normalized_boundary_run_fraction: float = 0.0,
+        normalized_straight_boundary_fraction: float = 0.0,
+        normalized_robust_straight_boundary_fraction: float = 0.0,
+        normalized_oriented_aspect_ratio: float = 1.0,
+        normalized_solidity: float = 0.0,
+        normalized_convexity: float = 0.0,
+        normalized_maximum_defect_depth_over_feret: float = 0.0,
+        normalized_union_compactness: float = 0.0,
+        normalized_union_feret_over_thickness: float = 0.0,
         sampling_weight: float = 0.8,
         source_dataset_fingerprint: str | None = None,
     ) -> AssetRecord:
@@ -627,6 +732,23 @@ class RecipeTests(unittest.TestCase):
                 semantic: normalized_count for semantic in semantics
             },
             normalized_semantic_union_pixel_count=normalized_count,
+            normalized_semantic_union_maximum_axis_aligned_boundary_run_fraction=(
+                normalized_boundary_run_fraction
+            ),
+            normalized_semantic_union_maximum_rotation_invariant_straight_boundary_fraction=(
+                normalized_straight_boundary_fraction
+            ),
+            normalized_semantic_union_robust_straight_boundary_fraction=(
+                normalized_robust_straight_boundary_fraction
+            ),
+            normalized_semantic_union_oriented_aspect_ratio=(
+                normalized_oriented_aspect_ratio
+            ),
+            normalized_semantic_union_solidity=normalized_solidity,
+            normalized_semantic_union_convexity=normalized_convexity,
+            normalized_semantic_union_maximum_convexity_defect_depth_over_feret=(
+                normalized_maximum_defect_depth_over_feret
+            ),
             primary_normalized_frame_maximum_run_fraction=(
                 normalized_frame_run_fraction
             ),
@@ -639,7 +761,44 @@ class RecipeTests(unittest.TestCase):
                 else "identity_C_unmodified_v1"
             ),
             transfer_geometry_sha256="f" * 64,
+            normalized_semantic_union_compactness=(
+                normalized_union_compactness
+            ),
+            normalized_semantic_union_feret_over_mean_interior_thickness=(
+                normalized_union_feret_over_thickness
+            ),
             source_dataset_fingerprint=source_dataset_fingerprint,
+        )
+
+    @classmethod
+    def _atlas(
+        cls,
+        asset_id: str,
+        primary_factor: str,
+        donor: str,
+        *,
+        include_c: bool = False,
+        semantic_factors: tuple[str, ...] | None = None,
+        sampling_weight: float = 0.8,
+        source_dataset_fingerprint: str | None = None,
+    ) -> AssetRecord:
+        semantics = semantic_factors or (
+            (("C", "F", "G", "D") if include_c else ("F", "G", "D"))
+        )
+        return replace(
+            cls._asset(
+                asset_id,
+                primary_factor,
+                donor,
+                asset_kind="surface_atlas",
+                semantic_factors=semantics,
+                sampling_weight=sampling_weight,
+                source_bbox_xyxy=(0, 0, 64, 64),
+                source_specimen_area_fraction=1.0,
+                source_dataset_fingerprint=source_dataset_fingerprint,
+            ),
+            surface_transfer_applied=False,
+            transfer_geometry_policy_id="whole_specimen_surface_atlas_v1",
         )
 
     @staticmethod
@@ -650,7 +809,7 @@ class RecipeTests(unittest.TestCase):
         count: int = 1,
         minimum_total_roi_area_fraction: float = 0.20,
     ) -> None:
-        """Make a small surface-only fixture explicit under the v6 contract."""
+        """Make a small surface-only fixture explicit under the v9 contract."""
 
         retention = config["synthesis"]["retention_targets"]
         retention["profile_probabilities"] = {
@@ -662,10 +821,8 @@ class RecipeTests(unittest.TestCase):
             candidate: float(candidate == factor)
             for candidate in ("F", "G", "D")
         }
-        retention["asset_count_by_profile"]["SURFACE_ONLY"] = [count, count]
-        retention[
-            "surface_target_minimum_total_roi_area_fraction_by_factor"
-        ][factor] = minimum_total_roi_area_fraction
+        if count != 1:
+            raise AssertionError("surface_atlas profiles require exactly one asset")
 
     def test_backgrounds_use_sorted_round_robin_with_stable_provenance(self) -> None:
         config = load_config()
@@ -728,15 +885,22 @@ class RecipeTests(unittest.TestCase):
     def test_default_retention_targets_make_c_only_a_small_minority(self) -> None:
         config = load_config()
         config["synthesis"]["samples_per_background"] = 1000
-        assets = tuple(
-            self._asset(
-                f"{factor.lower()}-{index}",
-                factor,
-                f"{factor.lower()}-donor-{index}",
-            )
-            for factor in ("C", "F", "G", "D")
+        c_assets = tuple(
+            self._asset(f"c-{index}", "C", f"c-donor-{index}")
             for index in range(4)
         )
+        surface_assets = tuple(
+            self._atlas(
+                f"{factor.lower()}-{kind}-{index}",
+                factor,
+                f"{kind}-donor-{index}",
+                include_c=(kind == "with-c"),
+            )
+            for factor in ("F", "G", "D")
+            for kind in ("with-c", "without-c")
+            for index in range(2)
+        )
+        assets = c_assets + surface_assets
         sampler = RecipeSampler(
             (self._sample("background"),),
             assets,
@@ -767,6 +931,14 @@ class RecipeTests(unittest.TestCase):
                 if recipe.retention_target.profile == "C_WITH_SURFACE"
             )
         )
+        self.assertTrue(
+            all(
+                len(recipe.placements) == 1
+                and recipe.placements[0].asset_kind == "surface_atlas"
+                for recipe in recipes
+                if recipe.retention_target.profile != "C_ONLY"
+            )
+        )
 
     def test_retry_only_resamples_composition(self) -> None:
         config = load_config()
@@ -775,7 +947,7 @@ class RecipeTests(unittest.TestCase):
         self._force_surface_profile(config, "F")
         sampler = RecipeSampler(
             (self._sample("background"),),
-            (self._asset("factor", "F", "donor"),),
+            (self._atlas("atlas", "F", "donor"),),
             dataset_fingerprint="abcdef123456",
             sampling_fingerprint="fedcba654321",
             config=config,
@@ -855,15 +1027,12 @@ class RecipeTests(unittest.TestCase):
     def test_c_only_uses_low_count_and_factor_patches_only(self) -> None:
         config = load_config()
         config["synthesis"]["samples_per_background"] = 1
-        config["synthesis"]["injected_asset_count"] = [1, 4]
         config["synthesis"]["retention_targets"][
             "profile_probabilities"
         ] = {"C_ONLY": 1.0, "C_WITH_SURFACE": 0.0, "SURFACE_ONLY": 0.0}
-        config["synthesis"]["retention_targets"]["asset_count_by_profile"][
-            "C_ONLY"
-        ] = [1, 1]
         assets = (
-            self._asset("c-factor", "C", "c-base"),
+            self._asset("c-factor-1", "C", "c-base-1"),
+            self._asset("c-factor-2", "C", "c-base-2"),
             self._asset(
                 "c-composite",
                 "C",
@@ -885,10 +1054,47 @@ class RecipeTests(unittest.TestCase):
         self.assertEqual(
             recipe.retention_target.forbidden_factors, ("F", "G", "D")
         )
+        self.assertIn(len(recipe.placements), (1, 2))
+        self.assertTrue(
+            all(placement.asset_kind == "factor_patch" for placement in recipe.placements)
+        )
+        self.assertTrue(
+            all(placement.target_factor == "C" for placement in recipe.placements)
+        )
+
+    def test_c_only_uses_one_feasible_asset_after_self_exclusion(self) -> None:
+        config = load_config()
+        config["synthesis"]["samples_per_background"] = 1
+        config["synthesis"]["retention_targets"][
+            "profile_probabilities"
+        ] = {"C_ONLY": 1.0, "C_WITH_SURFACE": 0.0, "SURFACE_ONLY": 0.0}
+        dataset_fingerprint = "abcdef123456"
+        assets = (
+            self._asset(
+                "c-self",
+                "C",
+                "background",
+                source_dataset_fingerprint=dataset_fingerprint,
+            ),
+            self._asset(
+                "c-eligible",
+                "C",
+                "other-donor",
+                source_dataset_fingerprint=dataset_fingerprint,
+            ),
+        )
+
+        recipe = RecipeSampler(
+            (self._sample("background"),),
+            assets,
+            dataset_fingerprint=dataset_fingerprint,
+            config=config,
+        ).sample(0, synthesis_mode_override="inject")
+
+        self.assertEqual(recipe.retention_target.profile, "C_ONLY")
+        self.assertEqual(recipe.retention_target.placement_count, 1)
         self.assertEqual(len(recipe.placements), 1)
-        self.assertEqual(recipe.placements[0].asset_id, "c-factor")
-        self.assertEqual(recipe.placements[0].asset_kind, "factor_patch")
-        self.assertEqual(recipe.placements[0].target_factor, "C")
+        self.assertEqual(recipe.placements[0].asset_id, "c-eligible")
 
     def test_c_only_uses_base_center_range_without_specimen_provider(self) -> None:
         config = load_config()
@@ -900,178 +1106,54 @@ class RecipeTests(unittest.TestCase):
             "C_WITH_SURFACE": 0.0,
             "SURFACE_ONLY": 0.0,
         }
-        retention["asset_count_by_profile"]["C_ONLY"] = [1, 1]
         validate_config(config)
 
         recipe = RecipeSampler(
             (self._sample("background"),),
-            (self._asset("c-factor", "C", "c-donor"),),
+            (
+                self._asset("c-factor-1", "C", "c-donor-1"),
+                self._asset("c-factor-2", "C", "c-donor-2"),
+            ),
             dataset_fingerprint="abcdef123456",
             config=config,
         ).sample(0, synthesis_mode_override="inject")
 
         self.assertEqual(recipe.retention_target.profile, "C_ONLY")
-        self.assertGreaterEqual(recipe.placements[0].center_x_fraction, 0.80)
-        self.assertLessEqual(recipe.placements[0].center_x_fraction, 0.90)
+        for placement in recipe.placements:
+            self.assertGreaterEqual(placement.center_x_fraction, 0.80)
+            self.assertLessEqual(placement.center_x_fraction, 0.90)
 
-    def test_surface_selection_excludes_specimen_scale_donor_components(self) -> None:
+    def test_surface_atlas_uses_recipient_center_and_covering_diameter_bucket(
+        self,
+    ) -> None:
         config = load_config()
-        config["synthesis"]["samples_per_background"] = 64
-        retention = config["synthesis"]["retention_targets"]
-        retention["profile_probabilities"] = {
-            "C_ONLY": 0.0,
-            "C_WITH_SURFACE": 0.0,
-            "SURFACE_ONLY": 1.0,
-        }
-        retention["surface_factor_probabilities"] = {
-            "F": 1.0,
-            "G": 0.0,
-            "D": 0.0,
-        }
-        retention["asset_count_by_profile"]["SURFACE_ONLY"] = [1, 1]
-        retention[
-            "surface_target_minimum_total_roi_area_fraction_by_factor"
-        ]["F"] = 0.20
-        validate_config(config)
-        local = self._asset(
-            "local-f",
-            "F",
-            "local-donor",
-            source_bbox_xyxy=(8, 8, 40, 40),
-            source_specimen_area_fraction=0.10,
-            sampling_weight=0.01,
+        self._force_surface_profile(config, "F")
+        roi = np.zeros((1024, 1024), dtype=bool)
+        roi[200:850, 100:900] = True
+        atlas = self._atlas("atlas-f", "F", "atlas-donor")
+        ignored_local_patch = self._asset(
+            "local-f", "F", "local-donor", sampling_weight=1000.0
         )
-        global_by_area = self._asset(
-            "global-area-f",
-            "F",
-            "global-area-donor",
-            source_bbox_xyxy=(8, 8, 40, 40),
-            source_specimen_area_fraction=0.90,
-            sampling_weight=1000.0,
-        )
-        global_by_span = self._asset(
-            "global-span-f",
-            "F",
-            "global-span-donor",
-            source_bbox_xyxy=(0, 8, 56, 40),
-            source_specimen_area_fraction=0.10,
-            sampling_weight=1000.0,
-        )
-        dense_closed_patch = self._asset(
-            "dense-closed-f",
-            "F",
-            "dense-closed-donor",
-            semantic_pixel_count=80,
-            source_bbox_xyxy=(8, 8, 24, 24),
-            source_specimen_area_fraction=0.01,
-            sampling_weight=1000.0,
-        )
-        sampler = RecipeSampler(
-            (self._sample("background"),),
-            (local, global_by_area, global_by_span, dense_closed_patch),
-            dataset_fingerprint="abcdef123456",
-            config=config,
-        )
-
-        recipes = [
-            sampler.sample(index, synthesis_mode_override="inject")
-            for index in range(64)
-        ]
-
-        self.assertEqual(
-            {
-                placement.asset_id
-                for recipe in recipes
-                for placement in recipe.placements
-            },
-            {"local-f"},
-        )
-        summary = sampler.surface_asset_geometry_summary
-        self.assertEqual(
-            summary["policy_id"],
-            "source_local_surface_component_after_tight_crop_v2",
-        )
-        self.assertEqual(
-            summary["by_factor"]["F"]["eligible_primary_asset_count"], 1
-        )
-        self.assertEqual(
-            summary["by_factor"]["F"]["rejected_primary_asset_count"], 3
-        )
-        self.assertEqual(
-            summary["by_factor"]["F"]["rejection_count_by_reason"],
-            {
-                "normalized_primary_support": 0,
-                "source_specimen_area": 1,
-                "source_dimension_span": 1,
-                "semantic_bbox_density": 1,
-                "content_edge_run": 0,
-            },
-        )
-
-    def test_surface_locality_filter_does_not_apply_to_c(self) -> None:
-        config = load_config()
-        config["synthesis"]["samples_per_background"] = 1
-        retention = config["synthesis"]["retention_targets"]
-        retention["profile_probabilities"] = {
-            "C_ONLY": 1.0,
-            "C_WITH_SURFACE": 0.0,
-            "SURFACE_ONLY": 0.0,
-        }
-        retention["asset_count_by_profile"]["C_ONLY"] = [1, 1]
-        global_c = self._asset(
-            "global-c",
-            "C",
-            "c-donor",
-            source_bbox_xyxy=(0, 0, 64, 64),
-            source_specimen_area_fraction=0.90,
-        )
-
         recipe = RecipeSampler(
             (self._sample("background"),),
-            (global_c,),
+            (atlas, ignored_local_patch),
             dataset_fingerprint="abcdef123456",
             config=config,
+            specimen_roi_provider=lambda _sample_id: roi,
         ).sample(0, synthesis_mode_override="inject")
 
-        self.assertEqual(recipe.placements[0].asset_id, "global-c")
+        self.assertEqual(len(recipe.placements), 1)
+        placement = recipe.placements[0]
+        self.assertEqual(placement.asset_id, "atlas-f")
+        self.assertEqual(placement.asset_kind, "surface_atlas")
+        self.assertEqual(placement.roi_size, 1024)
+        self.assertAlmostEqual(placement.center_x_fraction, 499.5 / 1023.0)
+        self.assertAlmostEqual(placement.center_y_fraction, 524.5 / 1023.0)
+        self.assertEqual(recipe.surface_periphery_slot_count, 0)
+        self.assertFalse(recipe.c_surface_spatial_coupling_applied)
 
-    def test_surface_target_scale_plan_uses_configured_bucket(self) -> None:
+    def test_c_with_surface_uses_one_c_bearing_coherent_atlas(self) -> None:
         config = load_config()
-        config["synthesis"]["samples_per_background"] = 1
-        config["synthesis"]["roi_buckets"] = [128, 256, 512]
-        retention = config["synthesis"]["retention_targets"]
-        retention["profile_probabilities"] = {
-            "C_ONLY": 0.0,
-            "C_WITH_SURFACE": 0.0,
-            "SURFACE_ONLY": 1.0,
-        }
-        retention["surface_factor_probabilities"] = {
-            "F": 0.0,
-            "G": 1.0,
-            "D": 0.0,
-        }
-        retention["asset_count_by_profile"]["SURFACE_ONLY"] = [1, 1]
-        retention["surface_target_scale_fractions"] = [0.125, 0.25, 0.50]
-        retention["surface_target_scale_probabilities"] = [0.0, 0.0, 1.0]
-        retention[
-            "surface_target_minimum_total_roi_area_fraction_by_factor"
-        ]["G"] = 0.25
-        validate_config(config)
-
-        recipe = RecipeSampler(
-            (self._sample("background"),),
-            (self._asset("g-factor", "G", "g-donor"),),
-            dataset_fingerprint="abcdef123456",
-            config=config,
-        ).sample(0, synthesis_mode_override="inject")
-
-        self.assertEqual(recipe.retention_target.surface_roi_sizes, (512,))
-        self.assertEqual(recipe.placements[0].roi_size, 512)
-
-    def test_c_with_surface_uses_factor_only_c_and_same_source_surface(self) -> None:
-        config = load_config()
-        config["synthesis"]["samples_per_background"] = 1
-        config["synthesis"]["injected_asset_count"] = [1, 4]
         retention = config["synthesis"]["retention_targets"]
         retention["profile_probabilities"] = {
             "C_ONLY": 0.0,
@@ -1083,326 +1165,83 @@ class RecipeTests(unittest.TestCase):
             "G": 1.0,
             "D": 0.0,
         }
-        retention["asset_count_by_profile"]["C_WITH_SURFACE"] = [4, 4]
-        dataset = "d" * 64
         assets = (
-            self._asset(
-                "c-factor",
-                "C",
-                "anchor-source",
-                source_dataset_fingerprint=dataset,
-            ),
-            self._asset(
-                "c-matching-composite",
-                "C",
-                "anchor-source",
-                asset_kind="composite_patch",
-                semantic_factors=("C", "G"),
-                source_dataset_fingerprint=dataset,
-            ),
-            self._asset(
-                "g-same-source",
-                "G",
-                "anchor-source",
-                source_dataset_fingerprint=dataset,
-            ),
-            self._asset("g-other-1", "G", "other-1"),
-            self._asset("g-other-2", "G", "other-2"),
-            self._asset("g-other-3", "G", "other-3"),
+            self._asset("local-c-1", "C", "c-donor-1"),
+            self._asset("local-c-2", "C", "c-donor-2"),
+            self._atlas("atlas-with-c", "G", "coherent", include_c=True),
+            self._atlas("atlas-without-c", "G", "surface-only"),
         )
-
         recipe = RecipeSampler(
             (self._sample("background"),),
             assets,
             dataset_fingerprint="abcdef123456",
-            background_dataset_fingerprint="b" * 64,
             config=config,
         ).sample(0, synthesis_mode_override="inject")
 
         self.assertEqual(recipe.retention_target.profile, "C_WITH_SURFACE")
-        self.assertEqual(recipe.retention_target.surface_factor, "G")
         self.assertEqual(recipe.retention_target.required_factors, ("C", "G"))
-        self.assertEqual(recipe.retention_target.forbidden_factors, ())
-        self.assertEqual(len(recipe.placements), 4)
-        self.assertEqual(recipe.placements[0].asset_id, "c-factor")
-        self.assertEqual(recipe.placements[0].target_factor, "C")
-        self.assertEqual(recipe.placements[0].semantic_factors, ("C",))
-        self.assertEqual(recipe.placements[1].asset_id, "g-same-source")
-        self.assertEqual(
-            recipe.placements[1].donor_sample_id,
-            recipe.placements[0].donor_sample_id,
-        )
-        self.assertEqual(
-            tuple(value.roi_size for value in recipe.placements[1:]),
-            recipe.retention_target.surface_roi_sizes,
-        )
-        for placement in recipe.placements[1:]:
-            self.assertEqual(placement.target_factor, "G")
-            self.assertGreaterEqual(placement.center_x_fraction, 0.18)
-            self.assertLessEqual(placement.center_x_fraction, 0.82)
-            self.assertGreaterEqual(placement.center_y_fraction, 0.18)
-            self.assertLessEqual(placement.center_y_fraction, 0.82)
+        self.assertEqual(len(recipe.placements), 1)
+        placement = recipe.placements[0]
+        self.assertEqual(placement.asset_id, "atlas-with-c")
+        self.assertEqual(placement.target_factor, "G")
+        self.assertEqual(placement.semantic_factors, ("C", "F", "G", "D"))
 
-    def test_surface_only_uses_high_count_and_forbids_c_semantic_assets(self) -> None:
+    def test_surface_only_excludes_c_bearing_atlas(self) -> None:
         config = load_config()
-        config["synthesis"]["samples_per_background"] = 1
-        config["synthesis"]["injected_asset_count"] = [1, 4]
-        config["synthesis"]["composite_asset_probability"] = 1.0
-        retention = config["synthesis"]["retention_targets"]
-        retention["profile_probabilities"] = {
-            "C_ONLY": 0.0,
-            "C_WITH_SURFACE": 0.0,
-            "SURFACE_ONLY": 1.0,
-        }
-        retention["surface_factor_probabilities"] = {
-            "F": 0.0,
-            "G": 1.0,
-            "D": 0.0,
-        }
-        retention["asset_count_by_profile"]["SURFACE_ONLY"] = [4, 4]
-        assets = (
-            self._asset(
-                "forbidden-c-composite",
-                "G",
-                "c-donor",
-                asset_kind="composite_patch",
-                semantic_factors=("C", "G"),
-            ),
-            *(
-                self._asset(f"g-{index}", "G", f"g-donor-{index}")
-                for index in range(4)
-            ),
-        )
-
+        self._force_surface_profile(config, "G")
         recipe = RecipeSampler(
             (self._sample("background"),),
-            assets,
+            (
+                self._atlas("atlas-with-c", "G", "with-c", include_c=True),
+                self._atlas("atlas-without-c", "G", "without-c"),
+            ),
             dataset_fingerprint="abcdef123456",
             config=config,
         ).sample(0, synthesis_mode_override="inject")
 
         self.assertEqual(recipe.retention_target.profile, "SURFACE_ONLY")
-        self.assertEqual(recipe.retention_target.required_factors, ("G",))
         self.assertEqual(recipe.retention_target.forbidden_factors, ("C",))
-        self.assertEqual(len(recipe.placements), 4)
-        self.assertTrue(
-            all("C" not in placement.semantic_factors for placement in recipe.placements)
-        )
-        self.assertTrue(
-            all(placement.target_factor == "G" for placement in recipe.placements)
-        )
+        self.assertEqual(len(recipe.placements), 1)
+        self.assertEqual(recipe.placements[0].asset_id, "atlas-without-c")
+        self.assertNotIn("C", recipe.placements[0].semantic_factors)
 
-    def test_unavailable_profiles_and_surface_factors_are_renormalized(self) -> None:
+    def test_surface_target_selects_only_matching_primary_alias(self) -> None:
         config = load_config()
-        config["synthesis"]["samples_per_background"] = 1
-        config["synthesis"]["retention_targets"]["asset_count_by_profile"][
-            "C_ONLY"
-        ] = [1, 1]
-        # A factor with fewer distinct eligible assets than the configured
-        # placement count is unavailable and must not be selected only to fail
-        # later during composition.
-        cardinality_recipe = RecipeSampler(
-            (self._sample("background"),),
-            (
-                self._asset("cardinality-c", "C", "c-donor"),
-                self._asset("cardinality-d", "D", "d-donor"),
-            ),
-            dataset_fingerprint="abcdef123456",
-            config=config,
-        ).sample(0, synthesis_mode_override="inject")
-        self.assertEqual(cardinality_recipe.retention_target.profile, "C_ONLY")
-
-        c_recipe = RecipeSampler(
-            (self._sample("background"),),
-            (self._asset("c", "C", "c-donor"),),
-            dataset_fingerprint="abcdef123456",
-            config=config,
-        ).sample(0, synthesis_mode_override="inject")
-        self.assertEqual(c_recipe.retention_target.profile, "C_ONLY")
-
         self._force_surface_profile(config, "D")
-        d_recipe = RecipeSampler(
-            (self._sample("background"),),
-            (self._asset("d", "D", "d-donor"),),
-            dataset_fingerprint="abcdef123456",
-            config=config,
-        ).sample(0, synthesis_mode_override="inject")
-        self.assertEqual(d_recipe.retention_target.surface_factor, "D")
-        self.assertEqual(d_recipe.retention_target.required_factors, ("D",))
-        self.assertEqual(d_recipe.placements[0].semantic_factors, ("F", "D"))
-
-    def test_surface_weight_uses_postcompact_normalized_semantic_density(
-        self,
-    ) -> None:
-        config = load_config()
-        config["synthesis"]["retention_targets"][
-            "semantic_density_weight_power"
-        ] = 4.0
-        sparse = self._asset(
-            "sparse",
-            "G",
-            "sparse-donor",
-            semantic_pixel_count=1,
-            source_bbox_xyxy=(0, 0, 10, 10),
-            normalized_primary_fraction=0.01,
+        aliases = tuple(
+            replace(
+                self._atlas(
+                    f"atlas-{factor.lower()}",
+                    factor,
+                    "same-donor",
+                ),
+                path="assets/shared-atlas.npz",
+                sha256="b" * 64,
+            )
+            for factor in ("F", "G", "D")
         )
-        dense = self._asset(
-            "dense",
-            "G",
-            "dense-donor",
-            semantic_pixel_count=100,
-            source_bbox_xyxy=(0, 0, 10, 10),
-            normalized_primary_fraction=1.0,
-        )
-        sampler = RecipeSampler(
-            (self._sample("background"),),
-            (sparse, dense),
-            dataset_fingerprint="abcdef123456",
-            config=config,
-        )
-
-        self.assertEqual(
-            sampler._source_identity(dense),
-            ("abcdef123456", "dense-donor"),
-        )
-        self.assertAlmostEqual(
-            sampler._semantic_density(sparse, "G"),
-            sparse.normalized_primary_support_fraction,
-        )
-        self.assertEqual(sampler._semantic_density(dense, "G"), 1.0)
-        selected = sampler._choose_weighted(
-            np.random.default_rng(0),
-            (sparse, dense),
-            background_sample_id="background",
-            background_image_sha256="b" * 64,
-            used_asset_ids=set(),
-            used_donor_ids=set(),
-            target_factor="G",
-        )
-        self.assertEqual(selected.asset_id, "dense")
-
-    def test_asset_kind_is_chosen_before_factor_with_fallback(self) -> None:
-        background = self._sample("background")
-        factor = self._asset("factor", "G", "factor-donor")
-        composite = self._asset(
-            "composite",
-            "G",
-            "composite-donor",
-            asset_kind="composite_patch",
-            semantic_factors=("F", "G"),
-        )
-
-        def selected(
-            probability: float, assets: tuple[AssetRecord, ...]
-        ) -> tuple[str, str | None]:
-            config = load_config()
-            config["synthesis"]["samples_per_background"] = 1
-            config["synthesis"]["composite_asset_probability"] = probability
-            self._force_surface_profile(config, "G")
-            recipe = RecipeSampler(
-                (background,),
-                assets,
-                dataset_fingerprint="abcdef123456",
-                config=config,
-            ).sample(0, synthesis_mode_override="inject")
-            placement = recipe.placements[0]
-            return placement.asset_id, placement.asset_kind
-
-        indexed = RecipeSampler(
-            (background,),
-            (factor, composite),
-            dataset_fingerprint="abcdef123456",
-            config=load_config(),
-        )
-        self.assertEqual(
-            [asset.asset_id for asset in indexed.assets_by_factor["G"]],
-            ["composite", "factor"],
-        )
-        self.assertNotIn(
-            "composite",
-            [asset.asset_id for asset in indexed.assets_by_factor["D"]],
-        )
-        self.assertEqual(
-            selected(1.0, (factor, composite)),
-            ("composite", "composite_patch"),
-        )
-        self.assertEqual(
-            selected(0.0, (factor, composite)),
-            ("factor", "factor_patch"),
-        )
-        self.assertEqual(
-            selected(1.0, (factor,)),
-            ("factor", "factor_patch"),
-        )
-        self.assertEqual(
-            selected(0.0, (composite,)),
-            ("composite", "composite_patch"),
-        )
-
-    def test_primary_d_factor_patch_is_available_without_composite_sampling(
-        self,
-    ) -> None:
-        config = load_config()
-        config["synthesis"]["samples_per_background"] = 1
-        config["synthesis"]["composite_asset_probability"] = 0.0
-        self._force_surface_profile(config, "D")
-        d_base = self._asset(
-            "d-base",
-            "D",
-            "d-donor",
-            semantic_factors=("F", "D"),
-        )
-
         recipe = RecipeSampler(
             (self._sample("background"),),
-            (d_base,),
+            aliases,
             dataset_fingerprint="abcdef123456",
             config=config,
         ).sample(0, synthesis_mode_override="inject")
 
-        self.assertEqual(recipe.placements[0].asset_id, "d-base")
-        self.assertEqual(recipe.placements[0].asset_kind, "factor_patch")
-
-    def test_asset_kind_fallback_ignores_an_ineligible_self_donor(self) -> None:
-        background = replace(self._sample("background"), image_sha256="same")
-        self_composite = replace(
-            self._asset(
-                "self-composite",
-                "F",
-                "other-id",
-                asset_kind="composite_patch",
-            ),
-            source_image_sha256="same",
-        )
-        eligible_factor = replace(
-            self._asset("eligible-factor", "F", "donor"),
-            source_image_sha256="different",
-        )
-        config = load_config()
-        config["synthesis"]["samples_per_background"] = 1
-        config["synthesis"]["composite_asset_probability"] = 1.0
-        self._force_surface_profile(config, "F")
-
-        recipe = RecipeSampler(
-            (background,),
-            (self_composite, eligible_factor),
-            dataset_fingerprint="abcdef123456",
-            config=config,
-        ).sample(0, synthesis_mode_override="inject")
-
-        self.assertEqual(recipe.placements[0].asset_id, "eligible-factor")
-        self.assertEqual(recipe.placements[0].asset_kind, "factor_patch")
+        self.assertEqual(recipe.retention_target.surface_factor, "D")
+        self.assertEqual(len(recipe.placements), 1)
+        self.assertEqual(recipe.placements[0].asset_id, "atlas-d")
+        self.assertEqual(recipe.placements[0].target_factor, "D")
+        self.assertEqual(recipe.placements[0].semantic_factors, ("F", "G", "D"))
 
     def test_inject_mode_is_factor_agnostic_and_deterministic(self) -> None:
         config = load_config()
         config["synthesis"]["samples_per_background"] = 2
-        self._force_surface_profile(config, "G", count=2)
+        self._force_surface_profile(config, "G")
         samples = (self._sample("20_1_1"), self._sample("0_1_2"))
         assets = (
             self._asset("crack", "C", "-5_1_3"),
-            self._asset("paste", "F", "0_1_9"),
-            self._asset("powder", "G", "-10_1_4"),
-            self._asset("powder-2", "G", "-10_1_5"),
+            self._atlas("powder", "G", "-10_1_4"),
+            self._atlas("powder-2", "G", "-10_1_5"),
         )
         sampler = RecipeSampler(
             samples, assets, dataset_fingerprint="abcdef123456", config=config
@@ -1410,7 +1249,7 @@ class RecipeTests(unittest.TestCase):
         first = sampler.sample(0, synthesis_mode_override="inject")
         second = sampler.sample(0, synthesis_mode_override="inject")
         self.assertEqual(first, second)
-        self.assertEqual(len(first.placements), 2)
+        self.assertEqual(len(first.placements), 1)
         self.assertEqual(first.background_sample_id, "0_1_2")
         self.assertTrue(
             all(placement.semantic_factor_scores for placement in first.placements)
@@ -1434,7 +1273,7 @@ class RecipeTests(unittest.TestCase):
             "enabled"
         ] = False
         samples = (self._sample("20_1_1"),)
-        assets = (self._asset("paste", "F", "0_1_9"),)
+        assets = (self._atlas("paste", "F", "0_1_9"),)
         sampling_fingerprint = "c" * 64
         enabled_recipe = RecipeSampler(
             samples,
@@ -1489,7 +1328,7 @@ class RecipeTests(unittest.TestCase):
             self._sample("shared"), image_sha256="a" * 64
         )
         donor = replace(
-            self._asset("foreign", "F", "shared"),
+            self._atlas("foreign", "F", "shared"),
             source_dataset_fingerprint="d" * 64,
             source_image_sha256="b" * 64,
         )
@@ -1512,7 +1351,7 @@ class RecipeTests(unittest.TestCase):
             self._sample("background"), image_sha256=source_hash
         )
         copied_donor = replace(
-            self._asset("copy", "F", "different-local-id"),
+            self._atlas("copy", "F", "different-local-id"),
             source_dataset_fingerprint="d" * 64,
             source_image_sha256=source_hash,
         )
@@ -1540,7 +1379,7 @@ class RecipeTests(unittest.TestCase):
             source_image_sha256=source_hash,
         )
         eligible = replace(
-            self._asset("eligible", "F", "foreign"),
+            self._atlas("eligible", "F", "foreign"),
             source_dataset_fingerprint="d" * 64,
             source_image_sha256="b" * 64,
         )
@@ -1584,6 +1423,8 @@ class AssetTensorStoreContractTests(unittest.TestCase):
                 ).hexdigest(),
             }
         )
+        shape = binary_surface_shape_metrics(union)
+        primitive = binary_surface_primitive_metrics(union)
         return replace(
             RecipeTests._asset("surface", "F", "donor"),
             path=asset_path.name,
@@ -1592,6 +1433,31 @@ class AssetTensorStoreContractTests(unittest.TestCase):
             normalized_primary_support_fraction=16 / 64,
             normalized_semantic_pixel_counts={"F": 16},
             normalized_semantic_union_pixel_count=16,
+            normalized_semantic_union_maximum_axis_aligned_boundary_run_fraction=(
+                0.5
+            ),
+            normalized_semantic_union_maximum_rotation_invariant_straight_boundary_fraction=(
+                _normalized_semantic_union_maximum_rotation_invariant_straight_boundary_fraction(
+                    union
+                )
+            ),
+            normalized_semantic_union_compactness=shape[
+                "largest_component_compactness"
+            ],
+            normalized_semantic_union_feret_over_mean_interior_thickness=shape[
+                "largest_component_feret_over_mean_interior_thickness"
+            ],
+            normalized_semantic_union_robust_straight_boundary_fraction=primitive[
+                "robust_straight_boundary_fraction"
+            ],
+            normalized_semantic_union_oriented_aspect_ratio=primitive[
+                "oriented_aspect_ratio"
+            ],
+            normalized_semantic_union_solidity=primitive["solidity"],
+            normalized_semantic_union_convexity=primitive["convexity"],
+            normalized_semantic_union_maximum_convexity_defect_depth_over_feret=primitive[
+                "maximum_convexity_defect_depth_over_feret"
+            ],
             primary_normalized_frame_maximum_run_fraction=0.0,
             transfer_crop_xyxy=crop,
             transfer_zoom_factor=zoom,
@@ -1605,6 +1471,65 @@ class AssetTensorStoreContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaisesRegex(InputContractError, "DUPLICATE_ASSET_ID"):
                 AssetTensorStore(directory, (asset, asset), cache_items=1)
+
+    def test_aliases_share_one_physical_cache_entry_and_hash_check(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            valid = self._write_valid_surface_asset(root)
+            alias = replace(valid, asset_id="surface-alias")
+            store = AssetTensorStore(root, (valid, alias), cache_items=1)
+
+            with mock.patch(
+                "eafd_raw_synthesis.compositor.sha256_file",
+                wraps=sha256_file,
+            ) as digest:
+                first = store.get(valid.asset_id)
+                second = store.get(alias.asset_id)
+
+            self.assertEqual(digest.call_count, 1)
+            self.assertEqual(len(store.cache), 1)
+            self.assertEqual(
+                store.physical_keys[valid.asset_id],
+                store.physical_keys[alias.asset_id],
+            )
+            self.assertTrue(
+                all(left is right for left, right in zip(first, second))
+            )
+
+    def test_cached_physical_asset_still_validates_each_alias_record(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            valid = self._write_valid_surface_asset(root)
+            tampered_alias = replace(
+                valid,
+                asset_id="surface-tampered-alias",
+                normalized_semantic_pixel_counts={"F": 15},
+            )
+            store = AssetTensorStore(
+                root,
+                (valid, tampered_alias),
+                cache_items=1,
+            )
+
+            with mock.patch(
+                "eafd_raw_synthesis.compositor.sha256_file",
+                wraps=sha256_file,
+            ) as digest:
+                store.get(valid.asset_id)
+                with self.assertRaisesRegex(
+                    InputContractError,
+                    "ASSET_NORMALIZED_SEMANTIC_COUNT_MISMATCH",
+                ):
+                    store.get(tampered_alias.asset_id)
+
+            self.assertEqual(digest.call_count, 1)
+            self.assertEqual(len(store.cache), 1)
+            self.assertNotIn(
+                tampered_alias.asset_id,
+                store.validated_asset_ids,
+            )
 
     def test_asset_path_must_stay_inside_bank_root(self) -> None:
         asset = replace(
@@ -1631,7 +1556,7 @@ class AssetTensorStoreContractTests(unittest.TestCase):
             root = Path(directory)
             valid = self._write_valid_surface_asset(root)
             # Sanity-check that the fixture itself reaches and passes every
-            # persisted v6 tensor/metadata cross-check.
+            # persisted v9 tensor/metadata cross-check.
             AssetTensorStore(root, (valid,), cache_items=1).get(valid.asset_id)
             tampered = replace(
                 valid,
@@ -1661,6 +1586,144 @@ class AssetTensorStoreContractTests(unittest.TestCase):
                 AssetTensorStore(root, (tampered,), cache_items=1).get(
                     tampered.asset_id
                 )
+
+    def test_loader_rejects_malformed_union_boundary_run_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            valid = self._write_valid_surface_asset(root)
+            malformed = replace(
+                valid,
+                normalized_semantic_union_maximum_axis_aligned_boundary_run_fraction=(
+                    float("nan")
+                ),
+            )
+
+            with self.assertRaisesRegex(
+                InputContractError,
+                "ASSET_NORMALIZED_UNION_BOUNDARY_RUN_INVALID",
+            ):
+                AssetTensorStore(root, (malformed,), cache_items=1).get(
+                    malformed.asset_id
+                )
+
+    def test_loader_rejects_tampered_union_boundary_run_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            valid = self._write_valid_surface_asset(root)
+            tampered = replace(
+                valid,
+                normalized_semantic_union_maximum_axis_aligned_boundary_run_fraction=(
+                    0.25
+                ),
+            )
+
+            with self.assertRaisesRegex(
+                InputContractError,
+                "ASSET_NORMALIZED_UNION_BOUNDARY_RUN_MISMATCH",
+            ):
+                AssetTensorStore(root, (tampered,), cache_items=1).get(
+                    tampered.asset_id
+                )
+
+    def test_loader_rejects_tampered_rotation_invariant_boundary_metadata(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            valid = self._write_valid_surface_asset(root)
+            tampered = replace(
+                valid,
+                normalized_semantic_union_maximum_rotation_invariant_straight_boundary_fraction=(
+                    0.01
+                ),
+            )
+
+            with self.assertRaisesRegex(
+                InputContractError,
+                "ASSET_NORMALIZED_UNION_STRAIGHT_BOUNDARY_MISMATCH",
+            ):
+                AssetTensorStore(root, (tampered,), cache_items=1).get(
+                    tampered.asset_id
+                )
+
+    def test_loader_rejects_tampered_compact_thin_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            valid = self._write_valid_surface_asset(root)
+            for field, message in (
+                (
+                    "normalized_semantic_union_compactness",
+                    "ASSET_NORMALIZED_UNION_COMPACTNESS_MISMATCH",
+                ),
+                (
+                    "normalized_semantic_union_feret_over_mean_interior_thickness",
+                    "ASSET_NORMALIZED_UNION_FERET_OVER_MEAN_INTERIOR_THICKNESS_MISMATCH",
+                ),
+            ):
+                tampered = replace(valid, **{field: 999.0})
+                with self.subTest(field=field), self.assertRaisesRegex(
+                    InputContractError,
+                    message,
+                ):
+                    AssetTensorStore(root, (tampered,), cache_items=1).get(
+                        tampered.asset_id
+                    )
+
+    def test_loader_rejects_tampered_primitive_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            valid = self._write_valid_surface_asset(root)
+            for field, message in (
+                (
+                    "normalized_semantic_union_robust_straight_boundary_fraction",
+                    "ASSET_NORMALIZED_UNION_ROBUST_STRAIGHT_BOUNDARY_FRACTION_MISMATCH",
+                ),
+                (
+                    "normalized_semantic_union_oriented_aspect_ratio",
+                    "ASSET_NORMALIZED_UNION_ORIENTED_ASPECT_RATIO_MISMATCH",
+                ),
+                (
+                    "normalized_semantic_union_solidity",
+                    "ASSET_NORMALIZED_UNION_SOLIDITY_MISMATCH",
+                ),
+                (
+                    "normalized_semantic_union_convexity",
+                    "ASSET_NORMALIZED_UNION_CONVEXITY_MISMATCH",
+                ),
+                (
+                    "normalized_semantic_union_maximum_convexity_defect_depth_over_feret",
+                    "ASSET_NORMALIZED_UNION_MAXIMUM_CONVEXITY_DEFECT_DEPTH_OVER_FERET_MISMATCH",
+                ),
+            ):
+                value = float(getattr(valid, field))
+                tampered_value = value - 0.1 if value >= 0.9 else value + 0.1
+                tampered = replace(valid, **{field: tampered_value})
+                with self.subTest(field=field), self.assertRaisesRegex(
+                    InputContractError,
+                    message,
+                ):
+                    AssetTensorStore(root, (tampered,), cache_items=1).get(
+                        tampered.asset_id
+                    )
+
+    def test_loader_accepts_cross_platform_shape_roundoff(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            valid = self._write_valid_surface_asset(root)
+            rounded = replace(
+                valid,
+                normalized_semantic_union_compactness=(
+                    valid.normalized_semantic_union_compactness + 5e-7
+                ),
+                normalized_semantic_union_oriented_aspect_ratio=(
+                    valid.normalized_semantic_union_oriented_aspect_ratio
+                    + 5e-7
+                ),
+            )
+
+            AssetTensorStore(root, (rounded,), cache_items=1).get(
+                rounded.asset_id
+            )
 
 
 if __name__ == "__main__":

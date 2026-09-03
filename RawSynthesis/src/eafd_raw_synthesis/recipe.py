@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import itertools
+import math
 from dataclasses import asdict, dataclass
 from typing import Any, Callable, Iterable
 
@@ -12,13 +13,78 @@ from .errors import InputContractError
 from .records import AssetRecord, RawSampleRecord
 
 
-_ASSET_KINDS: tuple[str, str] = ("factor_patch", "composite_patch")
+_ASSET_KINDS: tuple[str, ...] = (
+    "factor_patch",
+    "composite_patch",
+    "surface_atlas",
+)
 _RETENTION_PROFILES: tuple[str, ...] = (
     "C_ONLY",
     "C_WITH_SURFACE",
     "SURFACE_ONLY",
 )
 _SURFACE_FACTORS: tuple[str, ...] = ("F", "G", "D")
+_SURFACE_ATLAS_POLICY = "whole_specimen_surface_atlas_v1"
+
+
+def surface_atlas_roi_buckets(synthesis: dict[str, Any]) -> tuple[int, ...]:
+    """Return atlas buckets, including bounded above-output overscan sizes.
+
+    ``roi_buckets`` is primarily a set of reusable execution sizes.  A
+    whole-specimen atlas must place the donor specimen edge outside the
+    recipient.  Sizes above the output are valid because the lossless rotation
+    canvas is pasted with ordinary output clipping.  Adding deterministic
+    step-sized buckets up to the configured overscan limit preserves batching
+    without forcing a near-frame specimen back to an under-sized ROI.
+    """
+
+    output_extent = max(
+        int(synthesis["output_height"]),
+        int(synthesis["output_width"]),
+    )
+    overscan = float(synthesis["surface_atlas_overscan_fraction"])
+    step = int(synthesis["surface_atlas_bucket_step"])
+    overscan_limit = int(math.ceil((output_extent * overscan) / step) * step)
+    first_above_output = int(math.ceil((output_extent + 1) / step) * step)
+    dynamic_overscan = range(
+        first_above_output,
+        overscan_limit + 1,
+        step,
+    )
+    return tuple(
+        sorted(
+            {
+                *(
+                    int(value)
+                    for value in synthesis["roi_buckets"]
+                    if int(value) <= overscan_limit
+                ),
+                output_extent,
+                *dynamic_overscan,
+            }
+        )
+    )
+
+
+def resolve_surface_atlas_roi_size(
+    synthesis: dict[str, Any], specimen_diameter: float
+) -> int:
+    """Resolve the smallest bucket covering the overscanned specimen domain.
+
+    The nominal donor canvas is intentionally larger than the recipient so its
+    physical specimen boundary cannot become a circular/rounded-square stamp.
+    A later pixel-exact source-domain gate proves complete recipient coverage;
+    this resolver supplies the bounded geometry needed to make that possible.
+    """
+
+    buckets = surface_atlas_roi_buckets(synthesis)
+    required = specimen_diameter * float(
+        synthesis["surface_atlas_overscan_fraction"]
+    )
+    return next(
+        (value for value in buckets if value >= required),
+        buckets[-1],
+    )
 
 
 @dataclass(frozen=True)
@@ -192,6 +258,18 @@ class RecipeSampler:
             for factor in FACTORS
             for kind in _ASSET_KINDS
         }
+        self.surface_atlases = tuple(
+            asset for asset in self.assets if asset.asset_kind == "surface_atlas"
+        )
+        self.surface_atlases_by_primary_factor = {
+            factor: tuple(
+                asset
+                for asset in self.surface_atlases
+                if asset.primary_factor == factor
+                and factor in asset.semantic_factors
+            )
+            for factor in _SURFACE_FACTORS
+        }
         source_primary: dict[tuple[str, str, str], list[AssetRecord]] = {}
         for asset in self.assets:
             source_primary.setdefault(
@@ -205,6 +283,35 @@ class RecipeSampler:
             factor for factor in FACTORS if self.assets_by_factor[factor]
         )
         self.retention_config = self.synthesis["retention_targets"]
+        # Surface locality and magnification gates depend only on immutable
+        # asset metadata plus the configured target ROI.  Keep those static
+        # pools separate from the per-recipe self/used-asset exclusions so the
+        # expensive geometry scan is paid once per factor/kind/ROI contract,
+        # not once per synthetic sample.
+        self._primary_geometry_pool_cache: dict[
+            tuple[str, str | None, bool, int | None],
+            tuple[AssetRecord, ...],
+        ] = {}
+        source_hash_assets: dict[str, set[str]] = {}
+        legacy_source_assets: dict[tuple[str, str], set[str]] = {}
+        for asset in self.assets:
+            if asset.source_image_sha256:
+                source_hash_assets.setdefault(
+                    asset.source_image_sha256, set()
+                ).add(asset.asset_id)
+            else:
+                legacy_source_assets.setdefault(
+                    self._source_identity(asset), set()
+                ).add(asset.asset_id)
+        self._asset_ids_by_source_image_sha256 = {
+            key: frozenset(value) for key, value in source_hash_assets.items()
+        }
+        self._legacy_asset_ids_by_source_identity = {
+            key: frozenset(value) for key, value in legacy_source_assets.items()
+        }
+        self._self_asset_ids_cache: dict[
+            tuple[str, str], frozenset[str]
+        ] = {}
 
     @property
     def total_samples(self) -> int:
@@ -258,18 +365,9 @@ class RecipeSampler:
                 pool = preferred
         if not pool:
             raise InputContractError("no eligible factor asset satisfies this recipe")
-        density_power = float(
-            self.retention_config["semantic_density_weight_power"]
-        )
         weights = np.asarray(
             [
                 max(asset.sampling_weight, 1e-6)
-                * (
-                    max(self._semantic_density(asset, target_factor), 1e-6)
-                    ** density_power
-                    if target_factor in _SURFACE_FACTORS
-                    else 1.0
-                )
                 for asset in pool
             ],
             dtype=np.float64,
@@ -318,19 +416,72 @@ class RecipeSampler:
         background_image_sha256: str,
         used_asset_ids: set[str],
     ) -> tuple[AssetRecord, ...]:
+        pool = candidates if isinstance(candidates, tuple) else tuple(candidates)
+        self_asset_ids: frozenset[str] = frozenset()
+        if bool(self.synthesis["avoid_self_donor"]):
+            identity = (background_sample_id, background_image_sha256)
+            self_asset_ids = self._self_asset_ids_cache.get(identity, frozenset())
+            if identity not in self._self_asset_ids_cache:
+                # Preserve the byte-first legacy semantics of _is_self_asset:
+                # records with an image hash match only by hash; records from
+                # older banks without one fall back to dataset-local identity.
+                self_asset_ids = frozenset(
+                    self._asset_ids_by_source_image_sha256.get(
+                        background_image_sha256, ()
+                    )
+                ) | frozenset(
+                    self._legacy_asset_ids_by_source_identity.get(
+                        (
+                            self.background_dataset_fingerprint,
+                            background_sample_id,
+                        ),
+                        (),
+                    )
+                )
+                self._self_asset_ids_cache[identity] = self_asset_ids
+        if not used_asset_ids and not self_asset_ids:
+            # This is the common cross-dataset path.  Returning the cached
+            # tuple itself makes retention availability effectively O(1).
+            return pool
+        excluded_asset_ids = set(used_asset_ids)
+        excluded_asset_ids.update(self_asset_ids)
         return tuple(
-            asset
-            for asset in candidates
-            if asset.asset_id not in used_asset_ids
-            and (
-                not bool(self.synthesis["avoid_self_donor"])
-                or not self._is_self_asset(
+            asset for asset in pool if asset.asset_id not in excluded_asset_ids
+        )
+
+    def _primary_geometry_pool(
+        self,
+        factor: str,
+        *,
+        kind: str | None,
+        forbid_c_semantic: bool,
+        target_roi_size: int | None,
+    ) -> tuple[AssetRecord, ...]:
+        """Return one immutable static pool for a geometry-selection key."""
+
+        key = (factor, kind, bool(forbid_c_semantic), target_roi_size)
+        cached = self._primary_geometry_pool_cache.get(key)
+        if cached is not None:
+            return cached
+        if kind is None:
+            candidates = self.assets_by_factor[factor]
+        else:
+            candidates = self.assets_by_primary_kind[(factor, kind)]
+        if factor in _SURFACE_FACTORS and kind != "surface_atlas":
+            candidates = tuple(
+                asset
+                for asset in candidates
+                if self._is_eligible_surface_anchor(
                     asset,
-                    background_sample_id=background_sample_id,
-                    background_image_sha256=background_image_sha256,
+                    target_roi_size=target_roi_size,
                 )
             )
-        )
+        if forbid_c_semantic:
+            candidates = tuple(
+                asset for asset in candidates if "C" not in asset.semantic_factors
+            )
+        self._primary_geometry_pool_cache[key] = candidates
+        return candidates
 
     def _is_self_asset(
         self,
@@ -391,29 +542,25 @@ class RecipeSampler:
         kind: str | None = None,
         forbid_c_semantic: bool = False,
         source_identity: tuple[str, str] | None = None,
+        target_roi_size: int | None = None,
     ) -> tuple[AssetRecord, ...]:
-        if source_identity is None:
-            if kind is None:
-                candidates = self.assets_by_factor[factor]
-            else:
-                candidates = self.assets_by_primary_kind[(factor, kind)]
-        else:
-            candidates = self.assets_by_source_primary.get(
-                (*source_identity, factor), ()
-            )
-            if kind is not None:
-                candidates = tuple(
-                    asset for asset in candidates if asset.asset_kind == kind
+        candidates = self._primary_geometry_pool(
+            factor,
+            kind=kind,
+            forbid_c_semantic=forbid_c_semantic,
+            target_roi_size=target_roi_size,
+        )
+        if source_identity is not None:
+            source_asset_ids = {
+                asset.asset_id
+                for asset in self.assets_by_source_primary.get(
+                    (*source_identity, factor), ()
                 )
-        if factor in _SURFACE_FACTORS:
+            }
             candidates = tuple(
                 asset
                 for asset in candidates
-                if self._is_eligible_surface_anchor(asset)
-            )
-        if forbid_c_semantic:
-            candidates = tuple(
-                asset for asset in candidates if "C" not in asset.semantic_factors
+                if asset.asset_id in source_asset_ids
             )
         return self._eligible_assets(
             candidates,
@@ -422,20 +569,94 @@ class RecipeSampler:
             used_asset_ids=used_asset_ids or set(),
         )
 
-    def _is_eligible_surface_anchor(self, asset: AssetRecord) -> bool:
+    def _eligible_surface_atlases(
+        self,
+        factor: str,
+        *,
+        background_sample_id: str,
+        background_image_sha256: str,
+        require_c_semantic: bool,
+        used_asset_ids: set[str] | None = None,
+    ) -> tuple[AssetRecord, ...]:
+        """Return coherent specimen atlases for one requested surface factor.
+
+        The selected primary alias preserves the configured F/G/D target
+        ratio, while one whole-specimen record can retain F/G/D together.
+        C_WITH_SURFACE requires C on that same atlas, whereas SURFACE_ONLY
+        explicitly excludes C.  No local-patch geometry or density gate
+        applies.
+        """
+
+        candidates = tuple(
+            asset
+            for asset in self.surface_atlases_by_primary_factor[factor]
+            if ("C" in asset.semantic_factors) == require_c_semantic
+        )
+        return self._eligible_assets(
+            candidates,
+            background_sample_id=background_sample_id,
+            background_image_sha256=background_image_sha256,
+            used_asset_ids=used_asset_ids or set(),
+        )
+
+    def _is_eligible_surface_anchor(
+        self,
+        asset: AssetRecord,
+        *,
+        target_roi_size: int | None = None,
+    ) -> bool:
         """Select local, compacted F/G/D assets with score headroom.
 
         Specimen-scale or crop-filling masks can transfer circular/sector
-        donor boundaries.  The v6 bank first compacts bounded local semantics
+        donor boundaries.  The v9 bank first compacts bounded local semantics
         with one common transform, then this gate excludes global geometry and
         assets whose exact post-compact primary support cannot reach the
         physical factor thresholds.  C assets are intentionally unaffected.
         """
 
-        return not self._surface_anchor_rejection_reasons(asset)
+        return not self._surface_anchor_rejection_reasons(
+            asset,
+            target_roi_size=target_roi_size,
+        )
+
+    def _surface_effective_linear_magnification(
+        self,
+        asset: AssetRecord,
+        target_roi_size: int,
+    ) -> float:
+        """Estimate source-to-output enlargement after tight-crop compaction.
+
+        ``source_bbox_xyxy`` describes the expanded source crop before the v9
+        transfer crop.  Tight-cropping reduces the represented source span by
+        ``transfer_zoom_factor``; placing that normalized tensor into a target
+        ROI then enlarges it by ``target_roi_size / output_min``.  Source and
+        recipient images use the same normalized full-frame reference, so the
+        resulting ratio is a deterministic conservative linear-magnification
+        proxy.  C never calls this surface-only contract.
+        """
+
+        x0, y0, x1, y1 = asset.source_bbox_xyxy
+        source_span = max(
+            max(x1 - x0, 0) / float(max(asset.source_width, 1)),
+            max(y1 - y0, 0) / float(max(asset.source_height, 1)),
+        )
+        if source_span <= 0.0:
+            return float("inf")
+        output_min = min(
+            int(self.synthesis["output_height"]),
+            int(self.synthesis["output_width"]),
+        )
+        return (
+            (float(target_roi_size) / float(max(output_min, 1)))
+            * float(asset.transfer_zoom_factor)
+            / source_span
+        )
 
     def _surface_anchor_rejection_reasons(
-        self, asset: AssetRecord
+        self,
+        asset: AssetRecord,
+        *,
+        target_roi_size: int | None = None,
     ) -> tuple[str, ...]:
         reasons: list[str] = []
         minimum_support = float(
@@ -481,13 +702,293 @@ class RecipeSampler:
             > maximum_edge_run
         ):
             reasons.append("content_edge_run")
+        maximum_axis_aligned_boundary_run = float(
+            self.retention_config[
+                "surface_asset_maximum_axis_aligned_boundary_run_fraction"
+            ]
+        )
+        boundary_run = (
+            asset.normalized_semantic_union_maximum_axis_aligned_boundary_run_fraction
+        )
+        try:
+            boundary_run_value = float(boundary_run)
+        except (TypeError, ValueError):
+            boundary_run_value = float("nan")
+        if (
+            isinstance(boundary_run, bool)
+            or not math.isfinite(boundary_run_value)
+            or not 0.0 <= boundary_run_value <= 1.0
+            or boundary_run_value > maximum_axis_aligned_boundary_run
+        ):
+            reasons.append("axis_aligned_boundary_run")
+        maximum_rotation_invariant_straight_boundary = float(
+            self.retention_config[
+                "surface_asset_maximum_rotation_invariant_straight_boundary_fraction"
+            ]
+        )
+        straight_boundary = (
+            asset.normalized_semantic_union_maximum_rotation_invariant_straight_boundary_fraction
+        )
+        try:
+            straight_boundary_value = float(straight_boundary)
+        except (TypeError, ValueError):
+            straight_boundary_value = float("nan")
+        if (
+            isinstance(straight_boundary, bool)
+            or not math.isfinite(straight_boundary_value)
+            or straight_boundary_value < 0.0
+            or straight_boundary_value > math.sqrt(2.0)
+            or straight_boundary_value
+            > maximum_rotation_invariant_straight_boundary
+        ):
+            reasons.append("rotation_invariant_straight_boundary")
+        primitive_metadata = (
+            asset.normalized_semantic_union_robust_straight_boundary_fraction,
+            asset.normalized_semantic_union_oriented_aspect_ratio,
+            asset.normalized_semantic_union_solidity,
+            asset.normalized_semantic_union_convexity,
+            asset.normalized_semantic_union_maximum_convexity_defect_depth_over_feret,
+        )
+        try:
+            (
+                robust_straight_boundary,
+                oriented_aspect_ratio,
+                solidity,
+                convexity,
+                convexity_defect_depth_over_feret,
+            ) = tuple(float(value) for value in primitive_metadata)
+        except (TypeError, ValueError):
+            robust_straight_boundary = float("nan")
+            oriented_aspect_ratio = float("nan")
+            solidity = float("nan")
+            convexity = float("nan")
+            convexity_defect_depth_over_feret = float("nan")
+        primitive_geometry_valid = (
+            all(
+                math.isfinite(value)
+                for value in (
+                    robust_straight_boundary,
+                    oriented_aspect_ratio,
+                    solidity,
+                    convexity,
+                    convexity_defect_depth_over_feret,
+                )
+            )
+            and robust_straight_boundary >= 0.0
+            and oriented_aspect_ratio >= 1.0
+            and 0.0 <= solidity <= 1.0
+            and 0.0 <= convexity <= 1.0
+            and 0.0 <= convexity_defect_depth_over_feret <= 1.0
+        )
+        if not primitive_geometry_valid:
+            reasons.append("primitive_geometry_invalid")
+        elif robust_straight_boundary > float(
+            self.retention_config[
+                "surface_asset_maximum_robust_straight_boundary_fraction"
+            ]
+        ):
+            reasons.append("robust_straight_boundary")
+        try:
+            compactness = float(asset.normalized_semantic_union_compactness)
+            feret_over_thickness = float(
+                asset.normalized_semantic_union_feret_over_mean_interior_thickness
+            )
+        except (TypeError, ValueError):
+            compactness = float("nan")
+            feret_over_thickness = float("nan")
+        if not (
+            math.isfinite(compactness)
+            and compactness >= 0.0
+            and math.isfinite(feret_over_thickness)
+            and feret_over_thickness >= 0.0
+        ):
+            reasons.append("compact_thin_geometry_invalid")
+        elif (
+            compactness
+            >= float(
+                self.retention_config[
+                    "surface_asset_compact_thin_guard_minimum_compactness"
+                ]
+            )
+            and feret_over_thickness
+            >= float(
+                self.retention_config[
+                    "surface_asset_compact_thin_guard_minimum_feret_over_mean_interior_thickness"
+                ]
+            )
+        ):
+            reasons.append("compact_thin_geometry")
+        if (
+            asset.primary_factor == "D"
+            and math.isfinite(compactness)
+            and math.isfinite(feret_over_thickness)
+            and compactness
+            >= float(
+                self.retention_config[
+                    "surface_asset_thin_d_guard_minimum_compactness"
+                ]
+            )
+            and feret_over_thickness
+            >= float(
+                self.retention_config[
+                    "surface_asset_thin_d_guard_minimum_feret_over_mean_interior_thickness"
+                ]
+            )
+        ):
+            reasons.append("thin_d_geometry")
+        if target_roi_size is not None:
+            maximum_magnification = float(
+                self.retention_config[
+                    "surface_asset_maximum_effective_linear_magnification"
+                ]
+            )
+            effective_magnification = (
+                self._surface_effective_linear_magnification(
+                    asset,
+                    target_roi_size,
+                )
+            )
+            if effective_magnification > maximum_magnification:
+                reasons.append("effective_linear_magnification")
+            if (
+                primitive_geometry_valid
+                and effective_magnification
+                >= float(
+                    self.retention_config[
+                        "surface_asset_primitive_guard_minimum_effective_linear_magnification"
+                    ]
+                )
+            ):
+                if (
+                    compactness
+                    <= float(
+                        self.retention_config[
+                            "surface_asset_capsule_guard_maximum_compactness"
+                        ]
+                    )
+                    and oriented_aspect_ratio
+                    >= float(
+                        self.retention_config[
+                            "surface_asset_capsule_guard_minimum_oriented_aspect_ratio"
+                        ]
+                    )
+                    and solidity
+                    >= float(
+                        self.retention_config[
+                            "surface_asset_capsule_guard_minimum_solidity"
+                        ]
+                    )
+                    and convexity
+                    >= float(
+                        self.retention_config[
+                            "surface_asset_capsule_guard_minimum_convexity"
+                        ]
+                    )
+                ):
+                    reasons.append("capsule_geometry")
+                if (
+                    compactness
+                    <= float(
+                        self.retention_config[
+                            "surface_asset_u_guard_maximum_compactness"
+                        ]
+                    )
+                    and float(
+                        self.retention_config[
+                            "surface_asset_u_guard_minimum_solidity"
+                        ]
+                    )
+                    <= solidity
+                    <= float(
+                        self.retention_config[
+                            "surface_asset_u_guard_maximum_solidity"
+                        ]
+                    )
+                    and convexity
+                    >= float(
+                        self.retention_config[
+                            "surface_asset_u_guard_minimum_convexity"
+                        ]
+                    )
+                    and convexity_defect_depth_over_feret
+                    >= float(
+                        self.retention_config[
+                            "surface_asset_u_guard_minimum_convexity_defect_depth_over_feret"
+                        ]
+                    )
+                    and oriented_aspect_ratio
+                    >= float(
+                        self.retention_config[
+                            "surface_asset_u_guard_minimum_oriented_aspect_ratio"
+                        ]
+                    )
+                ):
+                    reasons.append("u_geometry")
+                if (
+                    oriented_aspect_ratio
+                    >= float(
+                        self.retention_config[
+                            "surface_asset_ribbon_guard_minimum_oriented_aspect_ratio"
+                        ]
+                    )
+                    and solidity
+                    >= float(
+                        self.retention_config[
+                            "surface_asset_ribbon_guard_minimum_solidity"
+                        ]
+                    )
+                    and feret_over_thickness
+                    >= float(
+                        self.retention_config[
+                            "surface_asset_ribbon_guard_minimum_feret_over_mean_interior_thickness"
+                        ]
+                    )
+                ):
+                    reasons.append("ribbon_geometry")
         return tuple(reasons)
 
     @property
     def surface_asset_geometry_summary(self) -> dict[str, Any]:
-        """Expose the compact-local donor pool and every fail-closed gate."""
+        """Expose generic and actual ROI-specific surface donor eligibility."""
+
+        if (
+            self.retention_config["surface_asset_locality_policy_id"]
+            == _SURFACE_ATLAS_POLICY
+        ):
+            return {
+                "policy_id": _SURFACE_ATLAS_POLICY,
+                "asset_kind": "surface_atlas",
+                "placement_center_policy_id": (
+                    "recipient_specimen_bbox_center_parity_aware_v2"
+                ),
+                "roi_size_policy_id": (
+                    "overscanned_smallest_covering_bucket_for_recipient_specimen_bbox_v1"
+                ),
+                "local_surface_geometry_gates_applied": False,
+                "by_factor": {
+                    factor: {
+                        "semantic_atlas_count": len(
+                            self.surface_atlases_by_primary_factor[factor]
+                        ),
+                        "with_c_semantic_count": sum(
+                            "C" in asset.semantic_factors
+                            for asset in self.surface_atlases_by_primary_factor[
+                                factor
+                            ]
+                        ),
+                        "without_c_semantic_count": sum(
+                            "C" not in asset.semantic_factors
+                            for asset in self.surface_atlases_by_primary_factor[
+                                factor
+                            ]
+                        ),
+                    }
+                    for factor in _SURFACE_FACTORS
+                },
+            }
 
         by_factor: dict[str, dict[str, Any]] = {}
+        configured_roi_sizes = self._configured_surface_roi_sizes()
         for factor in _SURFACE_FACTORS:
             candidates = self.assets_by_factor[factor]
             rejection_counts = {
@@ -496,6 +997,16 @@ class RecipeSampler:
                 "source_dimension_span": 0,
                 "semantic_bbox_density": 0,
                 "content_edge_run": 0,
+                "axis_aligned_boundary_run": 0,
+                "rotation_invariant_straight_boundary": 0,
+                "robust_straight_boundary": 0,
+                "primitive_geometry_invalid": 0,
+                "compact_thin_geometry": 0,
+                "compact_thin_geometry_invalid": 0,
+                "thin_d_geometry": 0,
+                "capsule_geometry": 0,
+                "u_geometry": 0,
+                "ribbon_geometry": 0,
             }
             eligible_count = 0
             for asset in candidates:
@@ -509,9 +1020,53 @@ class RecipeSampler:
                 "eligible_primary_asset_count": eligible_count,
                 "rejected_primary_asset_count": len(candidates) - eligible_count,
                 "rejection_count_by_reason": rejection_counts,
+                "by_configured_roi_size": {},
             }
+            for roi_size in configured_roi_sizes:
+                roi_rejection_counts = {
+                    **{key: 0 for key in rejection_counts},
+                    "effective_linear_magnification": 0,
+                    "contains_c_semantic": 0,
+                }
+                roi_eligible_count = 0
+                for asset in candidates:
+                    reasons = list(
+                        self._surface_anchor_rejection_reasons(
+                            asset,
+                            target_roi_size=roi_size,
+                        )
+                    )
+                    if "C" in asset.semantic_factors:
+                        reasons.append("contains_c_semantic")
+                    if not reasons:
+                        roi_eligible_count += 1
+                    for reason in reasons:
+                        roi_rejection_counts[reason] += 1
+                cached_eligible_count = len(
+                    self._primary_geometry_pool(
+                        factor,
+                        kind=None,
+                        forbid_c_semantic=True,
+                        target_roi_size=roi_size,
+                    )
+                )
+                if cached_eligible_count != roi_eligible_count:  # pragma: no cover
+                    raise RuntimeError(
+                        "surface geometry summary/cache eligibility mismatch"
+                    )
+                by_factor[factor]["by_configured_roi_size"][str(roi_size)] = {
+                    "total_primary_asset_count": len(candidates),
+                    "eligible_primary_asset_count": roi_eligible_count,
+                    "rejected_primary_asset_count": (
+                        len(candidates) - roi_eligible_count
+                    ),
+                    "rejection_count_by_reason": roi_rejection_counts,
+                }
         return {
             "policy_id": self.retention_config["surface_asset_locality_policy_id"],
+            "configured_surface_roi_sizes": list(configured_roi_sizes),
+            "roi_specific_counts_include_c_semantic_exclusion": True,
+            "background_specific_self_and_used_asset_exclusions_included": False,
             "minimum_normalized_primary_support_fraction": dict(
                 self.retention_config[
                     "surface_asset_minimum_normalized_primary_support_fraction"
@@ -537,35 +1092,122 @@ class RecipeSampler:
                     "surface_asset_maximum_content_edge_run_fraction"
                 ]
             ),
+            "maximum_axis_aligned_boundary_run_fraction": float(
+                self.retention_config[
+                    "surface_asset_maximum_axis_aligned_boundary_run_fraction"
+                ]
+            ),
+            "maximum_rotation_invariant_straight_boundary_fraction": float(
+                self.retention_config[
+                    "surface_asset_maximum_rotation_invariant_straight_boundary_fraction"
+                ]
+            ),
+            "maximum_robust_straight_boundary_fraction": float(
+                self.retention_config[
+                    "surface_asset_maximum_robust_straight_boundary_fraction"
+                ]
+            ),
+            "compact_thin_guard_minimum_compactness": float(
+                self.retention_config[
+                    "surface_asset_compact_thin_guard_minimum_compactness"
+                ]
+            ),
+            "compact_thin_guard_minimum_feret_over_mean_interior_thickness": float(
+                self.retention_config[
+                    "surface_asset_compact_thin_guard_minimum_feret_over_mean_interior_thickness"
+                ]
+            ),
+            "rotation_invariant_contour_epsilon_pixels": 2.0,
+            "robust_straight_contour_epsilon_pixels": 3.0,
+            "maximum_effective_linear_magnification": float(
+                self.retention_config[
+                    "surface_asset_maximum_effective_linear_magnification"
+                ]
+            ),
+            "primitive_guard": {
+                key.removeprefix("surface_asset_"): float(
+                    self.retention_config[key]
+                )
+                for key in (
+                    "surface_asset_primitive_guard_minimum_effective_linear_magnification",
+                    "surface_asset_capsule_guard_maximum_compactness",
+                    "surface_asset_capsule_guard_minimum_oriented_aspect_ratio",
+                    "surface_asset_capsule_guard_minimum_solidity",
+                    "surface_asset_capsule_guard_minimum_convexity",
+                    "surface_asset_u_guard_maximum_compactness",
+                    "surface_asset_u_guard_minimum_solidity",
+                    "surface_asset_u_guard_maximum_solidity",
+                    "surface_asset_u_guard_minimum_convexity",
+                    "surface_asset_u_guard_minimum_convexity_defect_depth_over_feret",
+                    "surface_asset_u_guard_minimum_oriented_aspect_ratio",
+                    "surface_asset_ribbon_guard_minimum_oriented_aspect_ratio",
+                    "surface_asset_ribbon_guard_minimum_solidity",
+                    "surface_asset_ribbon_guard_minimum_feret_over_mean_interior_thickness",
+                    "surface_asset_thin_d_guard_minimum_compactness",
+                    "surface_asset_thin_d_guard_minimum_feret_over_mean_interior_thickness",
+                )
+            },
             "by_factor": by_factor,
         }
 
+    def _configured_surface_roi_sizes(self) -> tuple[int, ...]:
+        output_min = min(
+            int(self.synthesis["output_height"]),
+            int(self.synthesis["output_width"]),
+        )
+        return tuple(
+            sorted(
+                {
+                    self._bucket_size(float(scale) * output_min)
+                    for scale in self.retention_config[
+                        "surface_target_scale_fractions"
+                    ]
+                }
+            )
+        )
+
     def _profile_placement_count(
-        self, rng: np.random.Generator, profile: str
+        self,
+        rng: np.random.Generator,
+        profile: str,
+        *,
+        maximum_available: int | None = None,
     ) -> int:
         low, high = map(
             int,
             self.retention_config["asset_count_by_profile"][profile],
         )
+        if maximum_available is not None:
+            high = min(high, int(maximum_available))
+        if high < low:
+            configured_high = int(
+                self.retention_config["asset_count_by_profile"][profile][1]
+            )
+            raise InputContractError(
+                "no feasible placement count for retention profile: "
+                f"{profile}: configured=[{low},{configured_high}], "
+                f"available={maximum_available}"
+            )
         return int(rng.integers(low, high + 1))
 
-    def _surface_roi_plan(
+    def _surface_roi_plan_options(
         self,
-        rng: np.random.Generator,
         slot_count: int,
         surface_factor: str,
-    ) -> tuple[int, ...]:
-        """Choose a fixed, feasible multiscale plan for every retry.
+        *,
+        eligible_asset_counts_by_size: dict[int, int] | None = None,
+    ) -> tuple[tuple[tuple[int, ...], float], ...]:
+        """Enumerate nominal-area and candidate-cardinality feasible plans.
 
-        The previous geometry forced every surface slot to 512 px.  Sampling
-        the scale plan from the target seed preserves retry semantics while
-        allowing 256/384/512-like buckets.  The aggregate nominal ROI-area
-        floor prevents a small/peripheral plan from being predictably unable
-        to reach the physical F/G area-retention threshold.
+        Plans are canonicalized largest-ROI first.  Effective-magnification
+        eligibility is monotonic with ROI size, so this order prevents a small
+        slot from consuming an asset that is required by a later large slot.
+        For each ordered prefix, the corresponding eligible pool must contain
+        at least as many distinct asset IDs as the prefix length.
         """
 
         if slot_count <= 0:
-            return ()
+            return ((((), 1.0)),)
         output_height = int(self.synthesis["output_height"])
         output_width = int(self.synthesis["output_width"])
         output_min = min(output_height, output_width)
@@ -587,11 +1229,12 @@ class RecipeSampler:
             ][surface_factor]
         )
         denominator = float(output_height * output_width)
-        feasible: list[tuple[int, ...]] = []
-        feasible_weights: list[float] = []
+        weighted_plans: dict[tuple[int, ...], float] = {}
         indexed_sizes = tuple(enumerate(available_sizes))
         for indexed_plan in itertools.product(indexed_sizes, repeat=slot_count):
-            plan = tuple(int(value[1]) for value in indexed_plan)
+            plan = tuple(
+                sorted((int(value[1]) for value in indexed_plan), reverse=True)
+            )
             weight = float(
                 np.prod([probabilities[value[0]] for value in indexed_plan])
             )
@@ -599,13 +1242,44 @@ class RecipeSampler:
                 continue
             if sum(value * value for value in plan) / denominator < minimum_area:
                 continue
-            feasible.append(plan)
-            feasible_weights.append(weight)
-        if not feasible:
+            if eligible_asset_counts_by_size is not None and any(
+                int(eligible_asset_counts_by_size.get(size, 0)) < index + 1
+                for index, size in enumerate(plan)
+            ):
+                continue
+            weighted_plans[plan] = weighted_plans.get(plan, 0.0) + weight
+        return tuple(sorted(weighted_plans.items()))
+
+    def _surface_roi_plan(
+        self,
+        rng: np.random.Generator,
+        slot_count: int,
+        surface_factor: str,
+        *,
+        eligible_asset_counts_by_size: dict[int, int] | None = None,
+    ) -> tuple[int, ...]:
+        """Choose a fixed, feasible multiscale plan for every retry.
+
+        The previous geometry forced every surface slot to 512 px.  Sampling
+        the scale plan from the target seed preserves retry semantics while
+        allowing 256/384/512-like buckets.  The aggregate nominal ROI-area
+        floor prevents a small/peripheral plan from being predictably unable
+        to reach the physical F/G area-retention threshold.
+        """
+
+        options = self._surface_roi_plan_options(
+            slot_count,
+            surface_factor,
+            eligible_asset_counts_by_size=eligible_asset_counts_by_size,
+        )
+        if not options:
             raise InputContractError(
                 f"SURFACE_ROI_PLAN_UNREACHABLE: {surface_factor}/{slot_count}"
             )
-        normalized_weights = np.asarray(feasible_weights, dtype=np.float64)
+        feasible = [value[0] for value in options]
+        normalized_weights = np.asarray(
+            [value[1] for value in options], dtype=np.float64
+        )
         normalized_weights /= normalized_weights.sum()
         return feasible[int(rng.choice(len(feasible), p=normalized_weights))]
 
@@ -632,6 +1306,100 @@ class RecipeSampler:
         if mode != "inject":
             raise InputContractError(f"unsupported synthesis mode: {mode}")
         background_image_sha256 = self.sample_image_sha256[background_sample_id]
+        if (
+            self.retention_config["surface_asset_locality_policy_id"]
+            == _SURFACE_ATLAS_POLICY
+        ):
+            c_factor_assets = self._eligible_primary_assets(
+                "C",
+                kind="factor_patch",
+                background_sample_id=background_sample_id,
+                background_image_sha256=background_image_sha256,
+            )
+            count_ranges = self.retention_config["asset_count_by_profile"]
+            available_profiles: set[str] = set()
+            if len(c_factor_assets) >= int(count_ranges["C_ONLY"][0]):
+                available_profiles.add("C_ONLY")
+            surface_probabilities = self.retention_config[
+                "surface_factor_probabilities"
+            ]
+            surface_by_profile: dict[str, set[str]] = {
+                "C_WITH_SURFACE": set(),
+                "SURFACE_ONLY": set(),
+            }
+            for factor in _SURFACE_FACTORS:
+                if float(surface_probabilities[factor]) <= 0.0:
+                    continue
+                if self._eligible_surface_atlases(
+                    factor,
+                    background_sample_id=background_sample_id,
+                    background_image_sha256=background_image_sha256,
+                    require_c_semantic=True,
+                ):
+                    surface_by_profile["C_WITH_SURFACE"].add(factor)
+                if self._eligible_surface_atlases(
+                    factor,
+                    background_sample_id=background_sample_id,
+                    background_image_sha256=background_image_sha256,
+                    require_c_semantic=False,
+                ):
+                    surface_by_profile["SURFACE_ONLY"].add(factor)
+            for profile in ("C_WITH_SURFACE", "SURFACE_ONLY"):
+                if surface_by_profile[profile]:
+                    available_profiles.add(profile)
+            if not available_profiles and bool(self.synthesis["avoid_self_donor"]):
+                raise InputContractError(
+                    "no eligible non-self factor asset satisfies this recipe"
+                )
+            profile = self._choose_available_label(
+                rng,
+                order=_RETENTION_PROFILES,
+                probabilities=self.retention_config["profile_probabilities"],
+                available=available_profiles,
+                label="retention profile",
+            )
+            surface_factor: str | None = None
+            if profile != "C_ONLY":
+                surface_factor = self._choose_available_label(
+                    rng,
+                    order=_SURFACE_FACTORS,
+                    probabilities=surface_probabilities,
+                    available=surface_by_profile[profile],
+                    label=f"{profile} surface factor",
+                )
+            if profile == "C_ONLY":
+                required_factors = ("C",)
+                forbidden_factors = _SURFACE_FACTORS
+                placement_count = self._profile_placement_count(
+                    rng,
+                    profile,
+                    maximum_available=len(c_factor_assets),
+                )
+                selected_surface_roi_sizes: tuple[int, ...] = ()
+            elif profile == "C_WITH_SURFACE":
+                required_factors = ("C", str(surface_factor))
+                forbidden_factors = ()
+                placement_count = 1
+                selected_surface_roi_sizes = (
+                    self._surface_atlas_roi_size(background_sample_id),
+                )
+            else:
+                required_factors = (str(surface_factor),)
+                forbidden_factors = ("C",)
+                placement_count = 1
+                selected_surface_roi_sizes = (
+                    self._surface_atlas_roi_size(background_sample_id),
+                )
+            return RetentionTarget(
+                policy_id=policy_id,
+                profile=profile,
+                surface_factor=surface_factor,
+                required_factors=required_factors,
+                forbidden_factors=forbidden_factors,
+                target_seed=target_seed,
+                placement_count=placement_count,
+                surface_roi_sizes=selected_surface_roi_sizes,
+            )
         c_factor_assets = self._eligible_primary_assets(
             "C",
             kind="factor_patch",
@@ -644,30 +1412,58 @@ class RecipeSampler:
         }
         count_ranges = self.retention_config["asset_count_by_profile"]
         c_only_required = int(count_ranges["C_ONLY"][1])
-        c_with_surface_required = int(count_ranges["C_WITH_SURFACE"][1]) - 1
-        surface_only_required = int(count_ranges["SURFACE_ONLY"][1])
         surface_probabilities = self.retention_config[
             "surface_factor_probabilities"
         ]
+        surface_roi_sizes = self._configured_surface_roi_sizes()
+        surface_asset_counts_by_factor: dict[str, dict[int, int]] = {}
+        feasible_counts_by_profile_factor: dict[
+            tuple[str, str], tuple[int, ...]
+        ] = {}
         for factor in _SURFACE_FACTORS:
             if float(surface_probabilities[factor]) <= 0.0:
                 continue
-            c_with_candidates = self._eligible_primary_assets(
-                factor,
-                background_sample_id=background_sample_id,
-                background_image_sha256=background_image_sha256,
-                forbid_c_semantic=True,
+            eligible_asset_counts_by_size = {
+                size: len(
+                    self._eligible_primary_assets(
+                        factor,
+                        background_sample_id=background_sample_id,
+                        background_image_sha256=background_image_sha256,
+                        forbid_c_semantic=True,
+                        target_roi_size=size,
+                    )
+                )
+                for size in surface_roi_sizes
+            }
+            surface_asset_counts_by_factor[factor] = (
+                eligible_asset_counts_by_size
             )
-            if c_factor_assets and len(c_with_candidates) >= c_with_surface_required:
-                surface_by_profile["C_WITH_SURFACE"].add(factor)
-            surface_only_candidates = self._eligible_primary_assets(
-                factor,
-                background_sample_id=background_sample_id,
-                background_image_sha256=background_image_sha256,
-                forbid_c_semantic=True,
-            )
-            if len(surface_only_candidates) >= surface_only_required:
-                surface_by_profile["SURFACE_ONLY"].add(factor)
+            for candidate_profile in ("C_WITH_SURFACE", "SURFACE_ONLY"):
+                low, high = map(int, count_ranges[candidate_profile])
+                feasible_counts = tuple(
+                    placement_count
+                    for placement_count in range(low, high + 1)
+                    if (
+                        candidate_profile != "C_WITH_SURFACE"
+                        or bool(c_factor_assets)
+                    )
+                    and self._surface_roi_plan_options(
+                        (
+                            placement_count - 1
+                            if candidate_profile == "C_WITH_SURFACE"
+                            else placement_count
+                        ),
+                        factor,
+                        eligible_asset_counts_by_size=(
+                            eligible_asset_counts_by_size
+                        ),
+                    )
+                )
+                feasible_counts_by_profile_factor[
+                    (candidate_profile, factor)
+                ] = feasible_counts
+                if feasible_counts:
+                    surface_by_profile[candidate_profile].add(factor)
 
         available_profiles: set[str] = set()
         if len(c_factor_assets) >= c_only_required:
@@ -704,11 +1500,29 @@ class RecipeSampler:
         else:
             required_factors = (str(surface_factor),)
             forbidden_factors = ("C",)
-        placement_count = self._profile_placement_count(rng, profile)
+        if profile == "C_ONLY":
+            placement_count = self._profile_placement_count(rng, profile)
+        else:
+            feasible_counts = feasible_counts_by_profile_factor[
+                (profile, str(surface_factor))
+            ]
+            placement_count = int(rng.choice(feasible_counts))
         surface_slot_count = (
             placement_count - 1
             if profile == "C_WITH_SURFACE"
             else placement_count if profile == "SURFACE_ONLY" else 0
+        )
+        selected_surface_roi_sizes = (
+            self._surface_roi_plan(
+                rng,
+                surface_slot_count,
+                str(surface_factor),
+                eligible_asset_counts_by_size=surface_asset_counts_by_factor[
+                    str(surface_factor)
+                ],
+            )
+            if surface_factor is not None
+            else ()
         )
         return RetentionTarget(
             policy_id=policy_id,
@@ -718,15 +1532,7 @@ class RecipeSampler:
             forbidden_factors=forbidden_factors,
             target_seed=target_seed,
             placement_count=placement_count,
-            surface_roi_sizes=(
-                self._surface_roi_plan(
-                    rng,
-                    surface_slot_count,
-                    str(surface_factor),
-                )
-                if surface_factor is not None
-                else ()
-            ),
+            surface_roi_sizes=selected_surface_roi_sizes,
         )
 
     def _choose_kind_pool(
@@ -800,6 +1606,49 @@ class RecipeSampler:
                 )
             return selected
 
+        if (
+            self.retention_config["surface_asset_locality_policy_id"]
+            == _SURFACE_ATLAS_POLICY
+        ):
+            if surface_factor is None:
+                raise InputContractError(
+                    "surface retention profile does not define a surface factor"
+                )
+            if retention_target.profile not in {
+                "C_WITH_SURFACE",
+                "SURFACE_ONLY",
+            }:
+                raise InputContractError(
+                    "unsupported surface-atlas retention profile: "
+                    f"{retention_target.profile}"
+                )
+            candidates = self._eligible_surface_atlases(
+                surface_factor,
+                background_sample_id=background_sample_id,
+                background_image_sha256=background_image_sha256,
+                require_c_semantic=(
+                    retention_target.profile == "C_WITH_SURFACE"
+                ),
+            )
+            if not candidates:
+                raise InputContractError(
+                    "no eligible coherent surface atlas satisfies the "
+                    f"{retention_target.profile}/{surface_factor} target"
+                )
+            append_asset(
+                self._choose_weighted(
+                    rng,
+                    candidates,
+                    background_sample_id=background_sample_id,
+                    background_image_sha256=background_image_sha256,
+                    used_asset_ids=used_assets,
+                    used_donor_ids=used_donors,
+                    target_factor=surface_factor,
+                ),
+                surface_factor,
+            )
+            return selected
+
         if retention_target.profile == "C_WITH_SURFACE":
             # Primary-C assets intentionally bypass surface tight-cropping so
             # that crack geometry remains byte-identical.  A C composite could
@@ -832,7 +1681,15 @@ class RecipeSampler:
                 "surface retention profile does not define a surface factor"
             )
         first_surface_slot = True
+        surface_slot_index = 0
         while len(selected) < count:
+            if surface_slot_index >= len(retention_target.surface_roi_sizes):
+                raise InputContractError(
+                    "surface retention target has fewer ROI sizes than slots"
+                )
+            target_roi_size = int(
+                retention_target.surface_roi_sizes[surface_slot_index]
+            )
             source_identity = None
             if (
                 retention_target.profile == "C_WITH_SURFACE"
@@ -858,6 +1715,7 @@ class RecipeSampler:
                         used_asset_ids=used_assets,
                         forbid_c_semantic=forbid_c,
                         source_identity=preferred_source,
+                        target_roi_size=target_roi_size,
                     )
                     for kind in _ASSET_KINDS
                 }
@@ -881,6 +1739,7 @@ class RecipeSampler:
                 surface_factor,
             )
             first_surface_slot = False
+            surface_slot_index += 1
         return selected
 
     def _bucket_size(self, desired: float, *, round_up: bool = False) -> int:
@@ -888,19 +1747,85 @@ class RecipeSampler:
             int(self.synthesis["output_height"]),
             int(self.synthesis["output_width"]),
         )
-        buckets = [
+        # Local factor patches keep the explicitly configured execution
+        # buckets.  Only whole-specimen surface atlases may use the implicit
+        # output-size bucket resolved by ``resolve_surface_atlas_roi_size``.
+        buckets = tuple(
             int(value)
             for value in self.synthesis["roi_buckets"]
             if int(value) <= output_limit
-        ]
+        )
         if not buckets:
-            return output_limit
+            buckets = (output_limit,)
         if round_up:
             return next(
                 (value for value in buckets if value >= desired),
                 output_limit,
             )
         return min(buckets, key=lambda value: abs(value - desired))
+
+    def _surface_atlas_roi_size(self, sample_id: str) -> int:
+        """Resolve and preflight the atlas bucket for one recipient specimen.
+
+        The exact transformed-domain check can reject an unlucky donor/angle,
+        but retrying can never repair a nominal ROI ratio that is outside the
+        configured geometry contract.  Detect that structural condition before
+        composition so it cannot consume every inject attempt.
+        """
+
+        provided = self._specimen_geometry(sample_id)
+        if provided is None:
+            # Without a specimen geometry provider the only safe conservative
+            # proxy is the full output extent.  Use the longer side so a
+            # rectangular canvas cannot silently resolve an atlas bucket that
+            # is too small to cover its recipient domain.
+            diameter = max(
+                int(self.synthesis["output_height"]),
+                int(self.synthesis["output_width"]),
+            )
+        else:
+            _, geometry = provided
+            diameter = max(
+                geometry.x_max - geometry.x_min + 1,
+                geometry.y_max - geometry.y_min + 1,
+            )
+        roi_size = resolve_surface_atlas_roi_size(
+            self.synthesis,
+            float(diameter),
+        )
+        geometry_policy = self.synthesis["label_consistency"][
+            "retained_injected_surface_union_geometry"
+        ]
+        minimum_ratio = float(
+            geometry_policy["minimum_roi_to_specimen_diameter_ratio"]
+        )
+        maximum_ratio = float(
+            geometry_policy["maximum_roi_to_specimen_diameter_ratio"]
+        )
+        ratio = roi_size / float(diameter)
+        if not minimum_ratio <= ratio <= maximum_ratio:
+            raise InputContractError(
+                "SURFACE_ATLAS_ROI_RATIO_UNREACHABLE: "
+                f"{sample_id}: specimen_diameter={diameter}, "
+                f"resolved_roi_size={roi_size}, ratio={ratio:.12g}, "
+                f"configured=[{minimum_ratio:.12g},{maximum_ratio:.12g}]"
+            )
+        return roi_size
+
+    def _surface_atlas_center(self, sample_id: str) -> tuple[float, float]:
+        """Return the exact recipient specimen bounding-box center."""
+
+        provided = self._specimen_geometry(sample_id)
+        if provided is None:
+            return 0.5, 0.5
+        mask, geometry = provided
+        height, width = mask.shape
+        return (
+            ((geometry.x_min + geometry.x_max) * 0.5)
+            / float(max(width - 1, 1)),
+            ((geometry.y_min + geometry.y_max) * 0.5)
+            / float(max(height - 1, 1)),
+        )
 
     def _specimen_geometry(
         self, sample_id: str
@@ -1124,8 +2049,20 @@ class RecipeSampler:
         placement_roi_sizes: list[int] = []
         surface_slot = 0
         surface_periphery_slot_count = 0
-        for _, target_factor in selected_assets:
-            if target_factor in _SURFACE_FACTORS:
+        for asset, target_factor in selected_assets:
+            if asset.asset_kind == "surface_atlas":
+                placement_centers.append(
+                    self._surface_atlas_center(background.sample_id)
+                )
+                if surface_slot >= len(retention_target.surface_roi_sizes):
+                    raise InputContractError(
+                        "surface-atlas retention target is missing its ROI size"
+                    )
+                placement_roi_sizes.append(
+                    int(retention_target.surface_roi_sizes[surface_slot])
+                )
+                surface_slot += 1
+            elif target_factor in _SURFACE_FACTORS:
                 periphery = bool(
                     composition_rng.random()
                     < float(

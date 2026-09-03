@@ -1,13 +1,11 @@
 from __future__ import annotations
 
-import math
 import unittest
 from collections import Counter
 
 import numpy as np
 
 from eafd_raw_synthesis.config import load_config, validate_config
-from eafd_raw_synthesis.errors import InputContractError
 from eafd_raw_synthesis.recipe import RecipeSampler
 from eafd_raw_synthesis.records import AssetRecord, RawSampleRecord
 
@@ -44,13 +42,24 @@ def _sample(sample_id: str = "background") -> RawSampleRecord:
     )
 
 
-def _asset(asset_id: str, factor: str, donor: str) -> AssetRecord:
-    semantic_factors = ("F", "D") if factor == "D" else (factor,)
+def _asset(
+    asset_id: str,
+    factor: str,
+    donor: str,
+    *,
+    include_c: bool = False,
+) -> AssetRecord:
+    is_atlas = factor in SURFACE_FACTORS
+    semantic_factors = (
+        (("C", "F", "G", "D") if include_c else ("F", "G", "D"))
+        if is_atlas
+        else ("C",)
+    )
     return AssetRecord(
         asset_id=asset_id,
         primary_factor=factor,
         semantic_factors=semantic_factors,
-        asset_kind="factor_patch",
+        asset_kind="surface_atlas" if is_atlas else "factor_patch",
         source_sample_id=donor,
         source_mask_path=f"{donor}_{factor}_M.png",
         source_level="M",
@@ -59,12 +68,12 @@ def _asset(asset_id: str, factor: str, donor: str) -> AssetRecord:
         semantic_factor_scores={value: 0.60 for value in semantic_factors},
         path=f"assets/{asset_id}.npz",
         sha256="a" * 64,
-        source_bbox_xyxy=(8, 8, 40, 40),
+        source_bbox_xyxy=(0, 0, 64, 64) if is_atlas else (8, 8, 40, 40),
         source_pixel_count=128,
         source_width=64,
         source_height=64,
         normalized_size=64,
-        source_specimen_area_fraction=0.01,
+        source_specimen_area_fraction=1.0 if is_atlas else 0.01,
         semantic_pixel_counts={value: 128 for value in semantic_factors},
         overlap_fractions={value: 1.0 for value in semantic_factors},
         normalized_primary_support_fraction=0.25,
@@ -72,13 +81,15 @@ def _asset(asset_id: str, factor: str, donor: str) -> AssetRecord:
             value: 1024 for value in semantic_factors
         },
         normalized_semantic_union_pixel_count=1024,
+        normalized_semantic_union_maximum_axis_aligned_boundary_run_fraction=0.0,
+        normalized_semantic_union_maximum_rotation_invariant_straight_boundary_fraction=0.0,
         primary_normalized_frame_maximum_run_fraction=0.0,
         transfer_crop_xyxy=(0, 0, 64, 64),
         transfer_zoom_factor=1.0,
-        surface_transfer_applied=factor != "C",
+        surface_transfer_applied=False,
         transfer_geometry_policy_id=(
-            "semantic_union_tight_crop_max2x_v1"
-            if factor != "C"
+            "whole_specimen_surface_atlas_v1"
+            if is_atlas
             else "identity_C_unmodified_v1"
         ),
         transfer_geometry_sha256="f" * 64,
@@ -92,6 +103,7 @@ def _assets(*factors: str, count_per_factor: int = 12) -> tuple[AssetRecord, ...
             f"{factor.lower()}-{index:02d}",
             factor,
             f"{factor.lower()}-donor-{index:02d}",
+            include_c=(factor in SURFACE_FACTORS and index % 2 == 0),
         )
         for factor in factors
         for index in range(count_per_factor)
@@ -132,25 +144,20 @@ def _sampler(
 
 
 class GeometryDiversityTests(unittest.TestCase):
-    def test_surface_plan_fails_when_positive_probability_buckets_are_infeasible(
+    def test_surface_atlas_bypasses_legacy_multislot_scale_plan(
         self,
     ) -> None:
         config = load_config()
-        targets = config["synthesis"]["retention_targets"]
-        targets["surface_target_scale_fractions"] = [0.25, 0.50]
-        targets["surface_target_scale_probabilities"] = [1.0, 0.0]
-        targets[
-            "surface_target_minimum_total_roi_area_fraction_by_factor"
-        ]["G"] = 0.20
+        _force_profile(config, "SURFACE_ONLY")
+        validate_config(config)
         sampler = _sampler(config, _assets("G"), _elliptical_specimen_roi())
 
-        with self.assertRaisesRegex(
-            InputContractError,
-            "SURFACE_ROI_PLAN_UNREACHABLE",
-        ):
-            sampler._surface_roi_plan(np.random.default_rng(0), 2, "G")
+        recipe = sampler.sample(0, synthesis_mode_override="inject")
+        self.assertEqual(len(recipe.placements), 1)
+        self.assertEqual(recipe.placements[0].asset_kind, "surface_atlas")
+        self.assertEqual(recipe.placements[0].roi_size, 1088)
 
-    def test_surface_recipes_vary_count_scale_and_specimen_safe_position(self) -> None:
+    def test_surface_recipes_keep_atlas_geometry_and_vary_appearance(self) -> None:
         config = load_config()
         sample_count = 600
         config["synthesis"]["samples_per_background"] = sample_count
@@ -169,27 +176,22 @@ class GeometryDiversityTests(unittest.TestCase):
         counts = Counter(len(recipe.placements) for recipe in recipes)
         roi_sizes = Counter(placement.roi_size for placement in placements)
 
-        # The old policy generated exactly four 512 px surface patches every time.
-        self.assertGreaterEqual(len(counts), 2)
-        self.assertTrue(set(counts).issubset({3, 4}))
-        self.assertLess(counts.get(4, 0), sample_count)
-        self.assertGreaterEqual(len(roi_sizes), 2)
-        self.assertTrue(any(size < 512 for size in roi_sizes))
+        self.assertEqual(counts, {1: sample_count})
+        self.assertEqual(roi_sizes, {1088: sample_count})
+        self.assertGreater(
+            len({round(value.rotation_degrees, 3) for value in placements}),
+            100,
+        )
+        self.assertGreater(
+            len({round(value.residual_strength, 3) for value in placements}),
+            100,
+        )
 
-        center_pixels: list[tuple[int, int]] = []
         for placement in placements:
             x = int(round(placement.center_x_fraction * (roi.shape[1] - 1)))
             y = int(round(placement.center_y_fraction * (roi.shape[0] - 1)))
             self.assertTrue(roi[y, x])
-            center_pixels.append((x, y))
-
-        xs = [x / (roi.shape[1] - 1) for x, _ in center_pixels]
-        ys = [y / (roi.shape[0] - 1) for _, y in center_pixels]
-        # Both the specimen core and its safe periphery must be represented.
-        self.assertLess(min(xs), 0.20)
-        self.assertGreater(max(xs), 0.80)
-        self.assertLess(min(ys), 0.20)
-        self.assertGreater(max(ys), 0.80)
+            self.assertEqual((x, y), (512, 512))
 
     def test_surface_geometry_plan_is_stable_across_label_retries(self) -> None:
         config = load_config()
@@ -212,18 +214,24 @@ class GeometryDiversityTests(unittest.TestCase):
 
         self.assertEqual(first.retention_target, retry.retention_target)
         target = first.retention_target
-        self.assertEqual(len(first.placements), target.placement_count)
-        self.assertEqual(len(retry.placements), target.placement_count)
+        self.assertEqual(target.placement_count, 1)
+        self.assertEqual(len(first.placements), 1)
+        self.assertEqual(len(retry.placements), 1)
+        self.assertEqual(first.placements[0].roi_size, 1088)
+        self.assertEqual(retry.placements[0].roi_size, 1088)
         self.assertEqual(
-            tuple(value.roi_size for value in first.placements),
-            target.surface_roi_sizes,
+            (
+                first.placements[0].center_x_fraction,
+                first.placements[0].center_y_fraction,
+            ),
+            (
+                retry.placements[0].center_x_fraction,
+                retry.placements[0].center_y_fraction,
+            ),
         )
-        self.assertEqual(
-            tuple(value.roi_size for value in retry.placements),
-            target.surface_roi_sizes,
-        )
+        self.assertNotEqual(first.recipe_seed, retry.recipe_seed)
 
-    def test_c_surface_coupling_is_probabilistic_not_mandatory(self) -> None:
+    def test_c_with_surface_uses_same_coherent_atlas_without_relocation(self) -> None:
         config = load_config()
         sample_count = 800
         config["synthesis"]["samples_per_background"] = sample_count
@@ -232,37 +240,17 @@ class GeometryDiversityTests(unittest.TestCase):
         roi = _elliptical_specimen_roi()
         sampler = _sampler(config, _assets("C", "G"), roi)
 
-        distances: list[float] = []
         for index in range(sample_count):
             recipe = sampler.sample(index, synthesis_mode_override="inject")
-            c_placements = [
-                value for value in recipe.placements if value.target_factor == "C"
-            ]
-            surface_placements = [
-                value for value in recipe.placements if value.target_factor == "G"
-            ]
-            self.assertEqual(len(c_placements), 1)
-            self.assertEqual(len(surface_placements), 3)
-            c_placement = c_placements[0]
-            distances.append(
-                min(
-                    math.hypot(
-                        c_placement.center_x_fraction
-                        - surface.center_x_fraction,
-                        c_placement.center_y_fraction
-                        - surface.center_y_fraction,
-                    )
-                    for surface in surface_placements
-                )
-            )
-
-        near_count = sum(distance <= 0.17 for distance in distances)
-        far_count = sum(distance >= 0.25 for distance in distances)
-        # Coupling probability is 0.60; independent placements can also land nearby,
-        # so use broad statistical bounds instead of pinning exact seeded counts.
-        self.assertGreater(near_count, sample_count * 0.45)
-        self.assertLess(near_count, sample_count * 0.85)
-        self.assertGreater(far_count, sample_count * 0.05)
+            self.assertEqual(len(recipe.placements), 1)
+            placement = recipe.placements[0]
+            self.assertEqual(placement.target_factor, "G")
+            self.assertEqual(placement.asset_kind, "surface_atlas")
+            self.assertIn("C", placement.semantic_factors)
+            self.assertEqual(placement.roi_size, 1088)
+            self.assertAlmostEqual(placement.center_x_fraction, 0.5)
+            self.assertAlmostEqual(placement.center_y_fraction, 0.5)
+            self.assertFalse(recipe.c_surface_spatial_coupling_applied)
 
     def test_default_negative_ratio_and_retention_invariants_are_preserved(self) -> None:
         config = load_config()
@@ -293,15 +281,30 @@ class GeometryDiversityTests(unittest.TestCase):
             targeted = Counter(
                 placement.target_factor for placement in recipe.placements
             )
+            retained_semantics = {
+                factor
+                for placement in recipe.placements
+                for factor in placement.semantic_factors
+            }
             for factor in target.required_factors:
-                self.assertGreater(targeted[factor], 0)
+                self.assertIn(factor, retained_semantics)
+            if target.surface_factor is not None:
+                self.assertEqual(targeted[target.surface_factor], 1)
             for factor in target.forbidden_factors:
                 self.assertEqual(targeted[factor], 0)
+                self.assertNotIn(factor, retained_semantics)
+            if target.profile == "C_ONLY":
+                self.assertIn(len(recipe.placements), (1, 2))
                 self.assertTrue(
                     all(
-                        factor not in placement.semantic_factors
+                        placement.asset_kind == "factor_patch"
                         for placement in recipe.placements
                     )
+                )
+            else:
+                self.assertEqual(len(recipe.placements), 1)
+                self.assertEqual(
+                    recipe.placements[0].asset_kind, "surface_atlas"
                 )
 
 

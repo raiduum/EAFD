@@ -1,4 +1,4 @@
-version: 3
+version: 4
 seed: 20260825
 
 index:
@@ -11,27 +11,15 @@ index:
   area_score_validation_tolerance: 0.0005
 
 assets:
-  normalized_size: 256
+  normalized_size: 512
   context_margin_fraction: 0.025
   context_margin_min_pixels: 12
   feather_pixels: 2.0
   grouping_gap_pixels:
     C: 1
-    F: 8
-    G: 8
-    D: 6
   minimum_pixels:
     C: 8
-    F: 32
-    G: 32
-    D: 24
   maximum_assets_per_factor_per_source: 32
-  semantic_companion_policy: intersecting_component_iou_v1
-  overlap_semantic_fraction: 0.35
-  surface_transfer_geometry:
-    policy_id: semantic_union_tight_crop_max2x_v1
-    safety_border_pixels: 4
-    maximum_zoom: 2.0
 
 harmonization:
   mode: relative_log_luminance_chroma_v1
@@ -40,6 +28,10 @@ harmonization:
   luminance_log_ratio_clip: [-2.0, 0.7]
   chroma_log_ratio_clip: [-0.7, 0.7]
   chroma_strength: 1.0
+  c_factor_patch_visibility_floor:
+    policy_id: local_c_effective_darkening_floor_v1
+    minimum_alpha_on_semantic: 0.20
+    maximum_effective_log_luminance_ratio: -0.10
   local_luminance_auxiliary:
     policy_id: stochastic_severity_conditioned_lstar_v1
     enabled: true
@@ -62,9 +54,8 @@ synthesis:
   output_width: 1024
   background_schedule: round_robin_v1
   samples_per_background: 10
-  max_injected_assets: 4
+  max_injected_assets: 2
   avoid_self_donor: true
-  composite_asset_probability: 0.35
   recipe_probabilities:
     inject: 0.95
     no_injection: 0.05
@@ -73,13 +64,28 @@ synthesis:
   residual_strength: [0.75, 1.25]
   center_fraction: [0.18, 0.82]
   asset_cache_items: 512
-  roi_buckets: [128, 192, 256, 384, 512]
+  roi_buckets: [128, 192, 256, 384, 512, 768, 896, 1024]
+  surface_atlas_overscan_fraction: 1.20
+  surface_atlas_bucket_step: 64
+  placement_transform:
+    policy_id: parity_aware_centered_same_parity_diagonal_pad_v2
+    canvas_guard_pixels: 1
+    continuous_interpolation: bilinear
+    semantic_downscale_interpolation: area
+    semantic_upscale_interpolation: nearest
+    semantic_rotation_interpolation: bilinear
+    semantic_coverage_threshold: 0.10
+    padding_mode: zeros
+    align_corners: false
+    d_subset_f_postcondition: true
+    surface_atlas_source_domain_erosion_pixels: 2
+    surface_atlas_source_domain_coverage_threshold: 0.999999
   occlusion_alpha_threshold: 0.90
   writer_workers: 4
   output_image_format: png
   output_mask_polarity: black_foreground
   retention_targets:
-    policy_id: deterministic_retained_factor_target_v1
+    policy_id: deterministic_retained_factor_target_v2
     profile_probabilities:
       C_ONLY: 0.05
       C_WITH_SURFACE: 0.35
@@ -88,36 +94,38 @@ synthesis:
       F: 0.25
       G: 0.40
       D: 0.35
-    semantic_density_weight_power: 2.0
-    surface_asset_locality_policy_id: source_local_surface_component_after_tight_crop_v2
-    surface_asset_minimum_normalized_primary_support_fraction:
-      F: 0.20
-      G: 0.20
-      D: 0.10
-    surface_asset_maximum_source_specimen_area_fraction: 0.10
-    surface_asset_maximum_source_dimension_fraction: 0.50
-    surface_asset_maximum_semantic_bbox_fraction: 0.25
-    surface_asset_maximum_content_edge_run_fraction: 0.20
-    surface_target_minimum_total_roi_area_fraction_by_factor:
-      F: 0.75
-      G: 0.75
-      D: 0.40
-    surface_target_minimum_center_distance_fraction: 0.18
+    surface_asset_locality_policy_id: whole_specimen_surface_atlas_v1
     asset_count_by_profile:
       C_ONLY: [1, 2]
-      C_WITH_SURFACE: [4, 4]
-      SURFACE_ONLY: [3, 4]
-    surface_target_scale_fractions: [0.25, 0.375, 0.50]
-    surface_target_scale_probabilities: [0.10, 0.60, 0.30]
-    surface_target_periphery_probability: 0.35
-    surface_target_periphery_band_fraction: 0.25
-    c_surface_spatial_coupling_probability: 0.60
-    c_surface_spatial_coupling_distance_fraction: [0.02, 0.16]
-    prefer_same_source_companion: true
+      C_WITH_SURFACE: [1, 1]
+      SURFACE_ONLY: [1, 1]
   label_consistency:
-    policy_id: retry_inject_until_retention_target_v2
+    policy_id: retry_inject_until_retention_appearance_and_atlas_alignment_v10
     max_inject_attempts: 32
     clip_unretained_injected_appearance: true
+    recipient_surface_appearance_feather:
+      policy_id: recipient_surface_inner_cosine_feather_v1
+      width_fraction_of_min_output_dimension: 0.015625
+      delta_e_threshold: 2.0
+      minimum_eafd_delta_e_support_fraction: 0.80
+      minimum_factor_delta_e_support_fraction: 0.80
+    preobservation_appearance_support:
+      policy_id: retained_injected_preobservation_support_v1
+      delta_e_threshold: 2.0
+      minimum_eafd_delta_e_support_fraction: 0.80
+      minimum_factor_delta_e_support_fraction: 0.80
+      factor_strength_thresholds:
+        C: 0.15
+        F: 0.50
+        G: 0.50
+        D: 0.50
+      minimum_factor_strength_support_fraction: 0.90
+    retained_injected_surface_union_geometry:
+      policy_id: retained_injected_surface_atlas_alignment_v4
+      required_surface_placement_count: 1
+      maximum_center_error_pixels: 0.75
+      minimum_roi_to_specimen_diameter_ratio: 1.20
+      maximum_roi_to_specimen_diameter_ratio: 2.50
 
 observation:
   brightness: [0.88, 1.12]

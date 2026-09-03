@@ -6,10 +6,15 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
+from scipy import ndimage
 
-from eafd_raw_synthesis.assets import asset_bank_fingerprint
+from eafd_raw_synthesis.assets import (
+    SURFACE_ATLAS_MANIFEST_POLICY,
+    asset_bank_fingerprint,
+)
 from eafd_raw_synthesis.color import (
     apply_relative_log_appearance,
     extract_relative_log_appearance,
@@ -21,19 +26,179 @@ from eafd_raw_synthesis.compositor import (
     AssetTensorStore,
     BatchCompositor,
     CompositeBatch,
+    _count_meets_fraction_floor,
+    _linear_rgb_to_lab_torch,
     _linear_luminance_to_lstar_torch,
     _lstar_to_linear_luminance_torch,
+    _recipient_surface_inner_feather,
 )
 from eafd_raw_synthesis.errors import ConfigurationError, InputContractError
 from eafd_raw_synthesis.pipeline import _validate_asset_manifest
 from eafd_raw_synthesis.recipe import PlacementRecipe, SampleRecipe
 from eafd_raw_synthesis.records import AssetRecord
+from eafd_raw_synthesis.surface_geometry import (
+    binary_surface_primitive_metrics,
+    binary_surface_shape_metrics,
+)
 from eafd_raw_synthesis.utils import stable_digest
 
 try:
     import torch
 except ImportError:
     torch = None
+
+
+class RecipientSurfaceBoundaryFeatherTests(unittest.TestCase):
+    def test_cosine_feather_changes_only_the_inner_recipient_boundary(self) -> None:
+        surface = np.zeros((41, 41), dtype=bool)
+        surface[4:37, 5:36] = True
+
+        weight = _recipient_surface_inner_feather(
+            surface,
+            width_pixels=8.0,
+        )
+
+        self.assertEqual(weight.dtype, np.float32)
+        self.assertFalse(weight[~surface].any())
+        self.assertGreater(weight[20, 5], 0.0)
+        self.assertLess(weight[20, 5], 0.1)
+        self.assertEqual(weight[20, 20], 1.0)
+        self.assertTrue(np.all(np.diff(weight[20, 5:14]) >= 0.0))
+
+    def test_full_frame_surface_has_no_artificial_image_edge_feather(self) -> None:
+        weight = _recipient_surface_inner_feather(
+            np.ones((8, 11), dtype=bool),
+            width_pixels=16.0,
+        )
+        np.testing.assert_array_equal(weight, np.ones((8, 11), np.float32))
+
+
+@unittest.skipUnless(torch is not None, "PyTorch is not installed")
+class RecipientSurfacePostsealVisibilityTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.config = load_config()
+        self.config["synthesis"]["device"] = "cpu"
+        self.config["synthesis"]["require_cuda"] = False
+        self.config["harmonization"]["local_luminance_auxiliary"][
+            "enabled"
+        ] = False
+        self.config["synthesis"]["label_consistency"][
+            "recipient_surface_appearance_feather"
+        ]["width_fraction_of_min_output_dimension"] = 0.10
+        store = AssetTensorStore(self.temporary.name, (), cache_items=1)
+        self.compositor = BatchCompositor(
+            store,
+            config=self.config,
+            device=torch.device("cpu"),
+        )
+
+    def tearDown(self) -> None:
+        self.temporary.cleanup()
+
+    @staticmethod
+    def _recipe() -> SampleRecipe:
+        return SampleRecipe(
+            synthetic_id="syn-postseal",
+            synthetic_index=0,
+            background_sample_id="background",
+            synthesis_mode="inject",
+            recipe_seed=1,
+            attempt=0,
+            placements=(),
+            observation={
+                "brightness": 1.0,
+                "contrast": 1.0,
+                "gamma": 1.0,
+                "white_balance_r": 1.0,
+                "white_balance_g": 1.0,
+                "white_balance_b": 1.0,
+                "apply_blur": False,
+                "noise_std": 0.0,
+            },
+        )
+
+    def _case(self, c_mask: np.ndarray) -> tuple[CompositeBatch, dict]:
+        shape = c_mask.shape
+        surface = np.zeros(shape, dtype=bool)
+        surface[4:-4, 4:-4] = True
+        background = torch.full((1, 3, *shape), 0.50, dtype=torch.float32)
+        current = background.clone()
+        current[0, :, torch.from_numpy(c_mask)] = 0.10
+        factors = torch.zeros(
+            (1, len(FACTORS), *shape), dtype=torch.bool
+        )
+        factors[0, 0] = torch.from_numpy(c_mask)
+        total = torch.zeros((1, *shape), dtype=torch.bool)
+        composite = CompositeBatch(
+            recipes=(self._recipe(),),
+            rgb_linear=current,
+            background_linear=background,
+            raw_factor_visible=torch.zeros_like(factors),
+            injected_factor_visible=factors,
+            injected_factor_strength=factors.to(dtype=torch.float32),
+            combined_factor_masks=factors,
+            raw_total_visible=total,
+            candidate_total_mask=factors.any(dim=1),
+            surface_mask=torch.from_numpy(surface)[None],
+            occlusion_mask=total,
+            verified_clean=torch.ones((1,), dtype=torch.bool),
+            source_factor_scores=torch.zeros((1, len(FACTORS))),
+            visible_source_factor_scores=torch.ones((1, len(FACTORS))),
+        )
+        retained = np.zeros((len(FACTORS), *shape), dtype=bool)
+        retained[0] = c_mask
+        scoring = {
+            "eafd_level": "H",
+            "factor_scores": {"C": 1.0, "F": 0.0, "G": 0.0, "D": 0.0},
+            "retained_factor_masks": retained,
+            "eafd_mask": c_mask,
+        }
+        return composite, scoring
+
+    def test_rim_only_c_that_becomes_invisible_fails_postseal_gate(self) -> None:
+        surface = np.zeros((64, 64), dtype=bool)
+        surface[4:-4, 4:-4] = True
+        eroded = ndimage.binary_erosion(surface)
+        rim_c = surface & ~eroded
+        composite, scoring = self._case(rim_c)
+
+        output, metadata = self.compositor.finalize(composite, (scoring,))
+        feather = metadata[0]["retained_eafd_appearance_clip"][
+            "recipient_surface_boundary_feather"
+        ]
+
+        self.assertFalse(feather["accepted"])
+        self.assertEqual(
+            feather["postseal_8bit_delta_e"]["failing_factors"], ["C"]
+        )
+        outside = torch.from_numpy(~rim_c)
+        observed_background = self.compositor._apply_observation(
+            composite.background_linear,
+            composite.recipes,
+        )
+        self.assertTrue(
+            torch.equal(output[0, :, outside], observed_background[0, :, outside])
+        )
+
+    def test_interior_c_is_not_weakened_by_recipient_boundary_feather(self) -> None:
+        interior_c = np.zeros((64, 64), dtype=bool)
+        interior_c[30:34, 20:44] = True
+        composite, scoring = self._case(interior_c)
+
+        output, metadata = self.compositor.finalize(composite, (scoring,))
+        feather = metadata[0]["retained_eafd_appearance_clip"][
+            "recipient_surface_boundary_feather"
+        ]
+
+        self.assertTrue(feather["accepted"])
+        self.assertEqual(feather["retained_eafd_feathered_pixel_count"], 0)
+        expected = self.compositor._apply_observation(
+            composite.rgb_linear,
+            composite.recipes,
+        )
+        support = torch.from_numpy(interior_c)
+        self.assertTrue(torch.equal(output[0, :, support], expected[0, :, support]))
 
 
 class RelativeColorHarmonizationTests(unittest.TestCase):
@@ -191,6 +356,22 @@ class HarmonizationConfigurationTests(unittest.TestCase):
         with self.assertRaises(ConfigurationError):
             validate_config(invalid_delta)
 
+    def test_invalid_local_c_visibility_floor_is_rejected(self) -> None:
+        config = load_config()
+        invalid_alpha = copy.deepcopy(config)
+        invalid_alpha["harmonization"][
+            "c_factor_patch_visibility_floor"
+        ]["minimum_alpha_on_semantic"] = 0.0
+        with self.assertRaises(ConfigurationError):
+            validate_config(invalid_alpha)
+
+        invalid_ratio = copy.deepcopy(config)
+        invalid_ratio["harmonization"][
+            "c_factor_patch_visibility_floor"
+        ]["maximum_effective_log_luminance_ratio"] = 0.0
+        with self.assertRaises(ConfigurationError):
+            validate_config(invalid_ratio)
+
     def test_asset_bank_color_encoding_and_raw_identity_must_match(self) -> None:
         config = load_config()
         raw_fingerprint = "a" * 64
@@ -209,7 +390,7 @@ class HarmonizationConfigurationTests(unittest.TestCase):
             ),
         }
         asset = {
-            "schema_version": "eafd.factor_asset_bank.v6",
+            "schema_version": "eafd.factor_asset_bank.v10",
             "raw_dataset_fingerprint": raw_fingerprint,
             "source_annotation_manifest_sha256": annotation_sha256,
             "asset_config_fingerprint": stable_digest(
@@ -232,6 +413,9 @@ class HarmonizationConfigurationTests(unittest.TestCase):
             "source_specimen_roi_policy": copy.deepcopy(SPECIMEN_ROI_POLICY),
             "surface_transfer_geometry": copy.deepcopy(
                 config["assets"]["surface_transfer_geometry"]
+            ),
+            "surface_atlas_geometry": copy.deepcopy(
+                SURFACE_ATLAS_MANIFEST_POLICY
             ),
             "appearance_encoding": {
                 "mode": config["harmonization"]["mode"],
@@ -259,6 +443,32 @@ class HarmonizationConfigurationTests(unittest.TestCase):
 
 @unittest.skipUnless(torch is not None, "PyTorch is not installed")
 class TorchColorHarmonizationTests(unittest.TestCase):
+    def test_linear_rgb_to_lab_uses_d65_reference(self) -> None:
+        values = torch.tensor(
+            [
+                [[[0.0]], [[0.0]], [[0.0]]],
+                [[[1.0]], [[1.0]], [[1.0]]],
+            ],
+            dtype=torch.float32,
+        )
+        lab = _linear_rgb_to_lab_torch(values)
+        self.assertTrue(
+            torch.allclose(lab[0, :, 0, 0], torch.zeros(3), atol=1e-6)
+        )
+        self.assertTrue(
+            torch.allclose(
+                lab[1, :, 0, 0],
+                torch.tensor([100.0, 0.0, 0.0]),
+                atol=2e-4,
+                rtol=0.0,
+            )
+        )
+
+    def test_fraction_floor_uses_exact_integer_boundary(self) -> None:
+        self.assertTrue(_count_meets_fraction_floor(4, 5, 0.80))
+        self.assertFalse(_count_meets_fraction_floor(3, 5, 0.80))
+        self.assertFalse(_count_meets_fraction_floor(0, 0, 0.0))
+
     def test_torch_matches_numpy_reference(self) -> None:
         config = load_config()
         target = np.asarray(
@@ -305,6 +515,52 @@ class TorchColorHarmonizationTests(unittest.TestCase):
         ).permute(1, 2, 0).numpy()
         np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=2e-6)
 
+    def test_local_c_floor_guarantees_bounded_effective_darkening(self) -> None:
+        config = load_config()
+        compositor = BatchCompositor.__new__(BatchCompositor)
+        compositor.torch = torch
+        compositor.config = config
+        compositor.asset_store = SimpleNamespace(
+            assets={
+                "c": SimpleNamespace(
+                    asset_kind="factor_patch",
+                    primary_factor="C",
+                )
+            }
+        )
+        semantic = torch.zeros((len(FACTORS), 3, 4), dtype=torch.bool)
+        semantic[FACTORS.index("C"), 1, 1:3] = True
+        luminance = torch.zeros((1, 3, 4), dtype=torch.float32)
+        alpha = torch.full((1, 3, 4), 0.01, dtype=torch.float32)
+        residual_strength = 0.75
+        adjusted_luminance, adjusted_alpha = (
+            compositor._apply_c_factor_patch_visibility_floor(
+                "c",
+                luminance,
+                alpha,
+                semantic,
+                residual_strength=residual_strength,
+            )
+        )
+        c_mask = semantic[FACTORS.index("C")]
+        minimum_alpha = config["harmonization"][
+            "c_factor_patch_visibility_floor"
+        ]["minimum_alpha_on_semantic"]
+        maximum_effective = config["harmonization"][
+            "c_factor_patch_visibility_floor"
+        ]["maximum_effective_log_luminance_ratio"]
+        self.assertTrue(
+            bool((adjusted_alpha[0][c_mask] >= minimum_alpha).all())
+        )
+        effective = (
+            adjusted_luminance
+            * adjusted_alpha
+            * residual_strength
+        )
+        self.assertTrue(bool((effective[0][c_mask] <= maximum_effective).all()))
+        self.assertTrue(bool((adjusted_alpha[0][~c_mask] == 0.01).all()))
+        self.assertTrue(bool((adjusted_luminance[0][~c_mask] == 0.0).all()))
+
     def test_overlap_preserves_existing_raw_label(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -330,6 +586,9 @@ class TorchColorHarmonizationTests(unittest.TestCase):
                     ).hexdigest(),
                 }
             )
+            semantic_union = np.any(semantic > 0, axis=0)
+            shape = binary_surface_shape_metrics(semantic_union)
+            primitives = binary_surface_primitive_metrics(semantic_union)
             record = AssetRecord(
                 asset_id="asset",
                 primary_factor=FACTORS[0],
@@ -354,6 +613,31 @@ class TorchColorHarmonizationTests(unittest.TestCase):
                 normalized_primary_support_fraction=1.0,
                 normalized_semantic_pixel_counts={FACTORS[0]: 64},
                 normalized_semantic_union_pixel_count=64,
+                normalized_semantic_union_maximum_axis_aligned_boundary_run_fraction=(
+                    1.0
+                ),
+                normalized_semantic_union_maximum_rotation_invariant_straight_boundary_fraction=(
+                    7.0 / 8.0
+                ),
+                normalized_semantic_union_compactness=shape[
+                    "largest_component_compactness"
+                ],
+                normalized_semantic_union_feret_over_mean_interior_thickness=shape[
+                    "largest_component_feret_over_mean_interior_thickness"
+                ],
+                normalized_semantic_union_robust_straight_boundary_fraction=(
+                    primitives["robust_straight_boundary_fraction"]
+                ),
+                normalized_semantic_union_oriented_aspect_ratio=primitives[
+                    "oriented_aspect_ratio"
+                ],
+                normalized_semantic_union_solidity=primitives["solidity"],
+                normalized_semantic_union_convexity=primitives["convexity"],
+                normalized_semantic_union_maximum_convexity_defect_depth_over_feret=(
+                    primitives[
+                        "maximum_convexity_defect_depth_over_feret"
+                    ]
+                ),
                 primary_normalized_frame_maximum_run_fraction=1.0,
                 transfer_crop_xyxy=(0, 0, 8, 8),
                 transfer_zoom_factor=1.0,
@@ -473,6 +757,130 @@ class TorchColorHarmonizationTests(unittest.TestCase):
             self.assertEqual(result.rgb_linear.device.type, "mps")
             self.assertEqual(result.source_factor_scores.device.type, "cpu")
             self.assertEqual(result.source_factor_scores.dtype, torch.float64)
+
+
+@unittest.skipUnless(torch is not None, "PyTorch is not installed")
+class PreobservationAppearanceSupportTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.config = load_config()
+        compositor = BatchCompositor.__new__(BatchCompositor)
+        compositor.torch = torch
+        compositor.config = self.config
+        compositor.device = torch.device("cpu")
+        self.compositor = compositor
+
+    @staticmethod
+    def _recipe() -> SampleRecipe:
+        return SampleRecipe(
+            synthetic_id="syn-appearance-support",
+            synthetic_index=0,
+            background_sample_id="background",
+            synthesis_mode="inject",
+            recipe_seed=1,
+            attempt=0,
+            placements=(),
+            observation={},
+        )
+
+    def _composite(self, changed: np.ndarray) -> CompositeBatch:
+        background = torch.full((1, 3, 2, 2), 0.50, dtype=torch.float32)
+        current = background.clone()
+        changed_torch = torch.from_numpy(changed.astype(bool))
+        current[0, :, changed_torch] = 0.35
+        factor = torch.zeros((1, len(FACTORS), 2, 2), dtype=torch.bool)
+        factor[:, 1] = True
+        total = torch.zeros((1, 2, 2), dtype=torch.bool)
+        return CompositeBatch(
+            recipes=(self._recipe(),),
+            rgb_linear=current,
+            background_linear=background,
+            raw_factor_visible=torch.zeros_like(factor),
+            injected_factor_visible=factor,
+            injected_factor_strength=factor.to(dtype=torch.float32),
+            combined_factor_masks=factor,
+            raw_total_visible=total,
+            candidate_total_mask=factor.any(dim=1),
+            surface_mask=torch.ones_like(total),
+            occlusion_mask=total,
+            verified_clean=torch.ones((1,), dtype=torch.bool),
+            source_factor_scores=torch.zeros((1, len(FACTORS))),
+            visible_source_factor_scores=torch.zeros((1, len(FACTORS))),
+        )
+
+    @staticmethod
+    def _scoring() -> tuple[dict[str, object], ...]:
+        retained = np.zeros((len(FACTORS), 2, 2), dtype=bool)
+        retained[1] = True
+        return ({"retained_factor_masks": retained},)
+
+    def test_delta_e_floor_rejects_three_of_four_supported_pixels(self) -> None:
+        metadata = self.compositor.measure_preobservation_appearance_support(
+            self._composite(
+                np.asarray([[True, True], [True, False]], dtype=bool)
+            ),
+            self._scoring(),
+        )[0]
+        self.assertAlmostEqual(metadata["delta_e"]["support_fraction"], 0.75)
+        self.assertFalse(metadata["delta_e"]["accepted"])
+        self.assertTrue(metadata["factor_blend_support"]["accepted"])
+        self.assertEqual(
+            metadata["failure_reasons"],
+            [
+                "eafd_change_support_below_floor",
+                "factor_delta_e_support_below_floor",
+            ],
+        )
+        self.assertFalse(metadata["accepted"])
+
+    def test_full_visible_support_is_accepted(self) -> None:
+        metadata = self.compositor.measure_preobservation_appearance_support(
+            self._composite(np.ones((2, 2), dtype=bool)),
+            self._scoring(),
+        )[0]
+        self.assertEqual(metadata["delta_e"]["support_fraction"], 1.0)
+        self.assertTrue(metadata["accepted"])
+
+    def test_union_delta_e_cannot_hide_an_invisible_retained_factor(self) -> None:
+        background = torch.full((1, 3, 1, 5), 0.50, dtype=torch.float32)
+        current = background.clone()
+        current[0, :, 0, 1:] = 0.35
+        factors = torch.zeros(
+            (1, len(FACTORS), 1, 5), dtype=torch.bool
+        )
+        factors[0, 1, 0, 0] = True  # F has no actual RGB change.
+        factors[0, 2, 0, 1:] = True  # G supplies 4/5 union Delta-E.
+        total = torch.zeros((1, 1, 5), dtype=torch.bool)
+        composite = CompositeBatch(
+            recipes=(self._recipe(),),
+            rgb_linear=current,
+            background_linear=background,
+            raw_factor_visible=torch.zeros_like(factors),
+            injected_factor_visible=factors,
+            injected_factor_strength=factors.to(dtype=torch.float32),
+            combined_factor_masks=factors,
+            raw_total_visible=total,
+            candidate_total_mask=factors.any(dim=1),
+            surface_mask=torch.ones_like(total),
+            occlusion_mask=total,
+            verified_clean=torch.ones((1,), dtype=torch.bool),
+            source_factor_scores=torch.zeros((1, len(FACTORS))),
+            visible_source_factor_scores=torch.zeros((1, len(FACTORS))),
+        )
+        retained = factors[0].numpy()
+        metadata = self.compositor.measure_preobservation_appearance_support(
+            composite,
+            ({"retained_factor_masks": retained},),
+        )[0]
+
+        self.assertEqual(metadata["delta_e"]["support_fraction"], 0.8)
+        self.assertTrue(metadata["delta_e"]["accepted"])
+        self.assertTrue(metadata["factor_blend_support"]["accepted"])
+        self.assertFalse(metadata["factor_delta_e_support"]["accepted"])
+        self.assertEqual(
+            metadata["factor_delta_e_support"]["failing_factors"],
+            ["F"],
+        )
+        self.assertFalse(metadata["accepted"])
 
 
 @unittest.skipUnless(torch is not None, "PyTorch is not installed")

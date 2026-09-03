@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+import cv2
 import numpy as np
 from PIL import Image, ImageOps
 from scipy import ndimage
@@ -20,12 +21,32 @@ from .mask_io import load_logical_mask
 from .records import AssetRecord, RawSampleRecord
 from .regions import grouped_regions
 from .specimen_roi import load_sealed_production_specimen_roi
+from .surface_geometry import (
+    binary_surface_primitive_metrics,
+    binary_surface_shape_metrics,
+)
 from .utils import read_json, sha256_file, stable_digest, write_json_atomic
 
 
-ASSET_BANK_SCHEMA_VERSION = "eafd.factor_asset_bank.v6"
+ASSET_BANK_SCHEMA_VERSION = "eafd.factor_asset_bank.v10"
 _SEMANTIC_COMPANION_POLICY = "intersecting_component_iou_v1"
+_WHOLE_SPECIMEN_SURFACE_ATLAS_POLICY = "whole_specimen_surface_atlas_v1"
+_SURFACE_REFERENCE_GRID_MAX_SIZE = 128
+_SURFACE_REFERENCE_SIGMA_FRACTION = 1.0 / 16.0
+SURFACE_ATLAS_MANIFEST_POLICY: dict[str, Any] = {
+    "policy_id": _WHOLE_SPECIMEN_SURFACE_ATLAS_POLICY,
+    "coordinate_frame": "source_specimen_bbox_letterbox_v1",
+    "semantic_planes": "canonical_C_F_G_D_shared_v1",
+    "appearance_reference": "specimen_masked_low_frequency_v1",
+    "appearance_reference_grid_max_size": _SURFACE_REFERENCE_GRID_MAX_SIZE,
+    "appearance_reference_sigma_fraction": _SURFACE_REFERENCE_SIGMA_FRACTION,
+    "appearance_support": "semantic_union_hard_zero_v1",
+    "surface_boundary_policy": "overscanned_source_domain_recipient_clip_v1",
+    "alpha_policy": "semantic_inner_distance_feather_no_floor_v1",
+    "primary_aliases": ["F", "G", "D"],
+}
 _EIGHT_CONNECTED_STRUCTURE = np.ones((3, 3), dtype=np.uint8)
+_ROTATION_INVARIANT_CONTOUR_EPSILON_PIXELS = 2.0
 _ASSET_BANK_FINGERPRINT_FIELDS: tuple[str, ...] = (
     "schema_version",
     "raw_dataset_fingerprint",
@@ -37,6 +58,7 @@ _ASSET_BANK_FINGERPRINT_FIELDS: tuple[str, ...] = (
     "source_scoring_policy",
     "source_specimen_roi_policy",
     "surface_transfer_geometry",
+    "surface_atlas_geometry",
     "assets",
 )
 
@@ -178,7 +200,12 @@ def _letterbox_asset(
         semantic_canvas[index, y0:y1, x0:x1] = _resize_binary_conservative(
             semantic_masks[index], size
         ).astype(np.uint8)
-    alpha_canvas *= np.any(semantic_canvas > 0, axis=0).astype(np.float16)
+    semantic_union = np.any(semantic_canvas > 0, axis=0)
+    hard_support_2d = semantic_union.astype(np.float16)
+    hard_support_3d = hard_support_2d[:, :, None]
+    luminance_canvas *= hard_support_2d
+    chroma_canvas *= hard_support_3d
+    alpha_canvas *= hard_support_2d
     return {
         "donor_rgb": donor_canvas,
         "healthy_rgb": healthy_canvas,
@@ -216,6 +243,80 @@ def _normalized_frame_maximum_run_fraction(mask: np.ndarray) -> float:
         _longest_true_run(primary[:, -1]) / vertical,
     )
     return float(max(fractions))
+
+
+def _normalized_semantic_union_maximum_axis_aligned_boundary_run_fraction(
+    mask: np.ndarray,
+) -> float:
+    """Measure the longest horizontal or vertical run on the union boundary.
+
+    The boundary is defined by an eight-connected one-pixel erosion with a
+    zero-valued exterior.  Measuring every row and column catches internal
+    crop/block edges as well as normalized-frame contact, while remaining a
+    deterministic property of the exact persisted semantic tensor.
+    """
+
+    semantic_union = np.asarray(mask, dtype=bool)
+    if semantic_union.ndim != 2 or (
+        semantic_union.shape[0] != semantic_union.shape[1]
+    ):
+        raise ValueError("normalized semantic union must be a square 2D mask")
+    normalized_size = max(int(semantic_union.shape[0]), 1)
+    eroded = ndimage.binary_erosion(
+        semantic_union,
+        structure=_EIGHT_CONNECTED_STRUCTURE,
+        border_value=0,
+    )
+    boundary = semantic_union & ~eroded
+    longest_horizontal = max(
+        (_longest_true_run(row) for row in boundary),
+        default=0,
+    )
+    longest_vertical = max(
+        (_longest_true_run(column) for column in boundary.T),
+        default=0,
+    )
+    return float(max(longest_horizontal, longest_vertical) / normalized_size)
+
+
+def _normalized_semantic_union_maximum_rotation_invariant_straight_boundary_fraction(
+    mask: np.ndarray,
+) -> float:
+    """Return the longest simplified contour segment divided by frame size.
+
+    Unlike row/column runs, Euclidean segments from an approximated contour
+    retain their physical length when the same donor geometry is rotated.  All
+    outer and hole contours are inspected so a long donor crop/ribbon boundary
+    cannot hide behind its orientation.
+    """
+
+    semantic_union = np.asarray(mask, dtype=bool)
+    if semantic_union.ndim != 2 or (
+        semantic_union.shape[0] != semantic_union.shape[1]
+    ):
+        raise ValueError("normalized semantic union must be a square 2D mask")
+    normalized_size = max(int(semantic_union.shape[0]), 1)
+    contours, _ = cv2.findContours(
+        np.ascontiguousarray(semantic_union, dtype=np.uint8),
+        cv2.RETR_LIST,
+        cv2.CHAIN_APPROX_NONE,
+    )
+    maximum_segment_length = 0.0
+    for contour in contours:
+        approximated = cv2.approxPolyDP(
+            contour,
+            epsilon=_ROTATION_INVARIANT_CONTOUR_EPSILON_PIXELS,
+            closed=True,
+        )
+        points = np.asarray(approximated, dtype=np.float64).reshape(-1, 2)
+        if len(points) < 2:
+            continue
+        segments = np.roll(points, -1, axis=0) - points
+        maximum_segment_length = max(
+            maximum_segment_length,
+            float(np.linalg.norm(segments, axis=1).max(initial=0.0)),
+        )
+    return float(maximum_segment_length / normalized_size)
 
 
 def _square_interval(
@@ -312,6 +413,14 @@ def _compact_surface_transfer(
         raise ValueError("surface compaction changed semantic plane presence")
     compacted["semantic_masks"] = compacted_semantic
     compacted_union = np.any(compacted_semantic > 0, axis=0)
+    compacted["relative_log_luminance"] = (
+        np.asarray(compacted["relative_log_luminance"], dtype=np.float32)
+        * compacted_union.astype(np.float32)
+    ).astype(arrays["relative_log_luminance"].dtype)
+    compacted["relative_log_chroma"] = (
+        np.asarray(compacted["relative_log_chroma"], dtype=np.float32)
+        * compacted_union[:, :, None].astype(np.float32)
+    ).astype(arrays["relative_log_chroma"].dtype)
     compacted["soft_alpha"] = (
         np.asarray(compacted["soft_alpha"], dtype=np.float32)
         * compacted_union.astype(np.float32)
@@ -471,6 +580,190 @@ def _write_asset_npz(path: Path, arrays: dict[str, np.ndarray]) -> None:
     temporary.replace(path)
 
 
+def _specimen_bbox(mask: np.ndarray) -> tuple[int, int, int, int]:
+    """Return the inclusive-exclusive bounding box of a sealed specimen ROI."""
+
+    specimen = np.asarray(mask, dtype=bool)
+    ys, xs = np.nonzero(specimen)
+    if xs.size == 0:
+        raise InputContractError("EMPTY_PRODUCTION_SPECIMEN_ROI")
+    return (
+        int(xs.min()),
+        int(ys.min()),
+        int(xs.max()) + 1,
+        int(ys.max()) + 1,
+    )
+
+
+def _specimen_low_frequency_reference(
+    donor_linear: np.ndarray,
+    specimen_roi: np.ndarray,
+) -> np.ndarray:
+    """Return an artifact-free low-frequency specimen appearance reference.
+
+    A whole-specimen F/G/D annotation can legitimately cover nearly all of a
+    donor.  Expanding the few remaining unannotated pixels by nearest-neighbor
+    assignment creates Voronoi sectors that become visible as radial seams in
+    a composite.  Instead, this reference removes only the donor's smooth
+    specimen-scale illumination field.  The normalized convolution is formed
+    from specimen pixels only, so the photographic background can never leak
+    into the transfer.  It is evaluated on a bounded grid for deterministic,
+    practical full-bank preparation cost.
+    """
+
+    specimen = np.asarray(specimen_roi, dtype=bool)
+    donor = np.asarray(donor_linear, dtype=np.float32)
+    if specimen.shape != donor.shape[:2] or donor.ndim != 3 or donor.shape[2] != 3:
+        raise ValueError("specimen and donor dimensions must match")
+    if not specimen.any():
+        raise ValueError("specimen reference requires nonempty specimen pixels")
+
+    height, width = specimen.shape
+    scale = min(
+        1.0,
+        _SURFACE_REFERENCE_GRID_MAX_SIZE / float(max(height, width, 1)),
+    )
+    work_width = max(1, int(round(width * scale)))
+    work_height = max(1, int(round(height * scale)))
+    work_size = (work_width, work_height)
+    specimen_weight = specimen.astype(np.float32)
+    weighted_donor = donor * specimen_weight[:, :, None]
+    work_weight = np.clip(
+        _resize_float(specimen_weight, work_size),
+        0.0,
+        1.0,
+    )
+    work_weighted_donor = _resize_float(weighted_donor, work_size)
+    sigma = max(work_height, work_width) * _SURFACE_REFERENCE_SIGMA_FRACTION
+    sigma = max(float(sigma), 1.0)
+    denominator = ndimage.gaussian_filter(
+        work_weight,
+        sigma=sigma,
+        mode="nearest",
+    ).astype(np.float32)
+    numerator = ndimage.gaussian_filter(
+        work_weighted_donor,
+        sigma=(sigma, sigma, 0.0),
+        mode="nearest",
+    ).astype(np.float32)
+    specimen_mean = donor[specimen].mean(axis=0, dtype=np.float64).astype(
+        np.float32
+    )
+    work_reference = np.where(
+        denominator[:, :, None] > 1e-6,
+        numerator / np.maximum(denominator[:, :, None], 1e-6),
+        specimen_mean[None, None, :],
+    ).astype(np.float32)
+    reference = _resize_float(work_reference, (width, height))
+    if not np.isfinite(reference).all():
+        raise ValueError("specimen reference produced non-finite values")
+    return np.ascontiguousarray(np.clip(reference, 0.0, 1.0), dtype=np.float32)
+
+
+def _whole_specimen_atlas_arrays(
+    image: np.ndarray,
+    specimen_roi: np.ndarray,
+    masks: dict[str, np.ndarray],
+    *,
+    normalized_size: int,
+    feather_pixels: float,
+    epsilon: float,
+    shadow_chroma_floor: float,
+) -> tuple[
+    dict[str, np.ndarray],
+    tuple[int, int, int, int],
+] | None:
+    """Encode one source specimen as a normalized four-plane surface atlas.
+
+    The specimen ROI bounding box is letterboxed into one global coordinate
+    frame.  All emitted semantic planes use that exact transform, so F/G/D
+    aliases can share one physical tensor without coordinate drift.  Relative
+    appearance is encoded relative to a specimen-only low-frequency field, so
+    sparse unannotated pixels cannot create radial nearest-neighbor seams.
+    The source specimen domain remains a separate plane.  Generation must
+    overscan and prove that its transformed domain fully covers the recipient,
+    so the recipient ROI—not a donor circle or rounded-square edge—is the sole
+    visible outer clip.  The normalized alpha is recomputed after resampling
+    as a true distance taper; unlike the legacy patch path it has no fixed
+    positive boundary floor.
+    """
+
+    bbox = _specimen_bbox(specimen_roi)
+    x0, y0, x1, y1 = bbox
+    donor_rgb = np.ascontiguousarray(image[y0:y1, x0:x1], dtype=np.uint8)
+    specimen_crop = np.ascontiguousarray(
+        specimen_roi[y0:y1, x0:x1],
+        dtype=bool,
+    )
+    semantic_masks = np.stack(
+        [masks[factor][y0:y1, x0:x1] for factor in FACTORS],
+        axis=0,
+    ).astype(bool, copy=False)
+    support = np.any(semantic_masks, axis=0) & specimen_crop
+    if not support.any():
+        return None
+    donor_linear = srgb_to_linear(donor_rgb)
+    healthy_linear = _specimen_low_frequency_reference(
+        donor_linear,
+        specimen_crop,
+    )
+    log_luminance_ratio, log_chroma_ratio = extract_relative_log_appearance(
+        donor_linear,
+        healthy_linear,
+        support,
+        epsilon=epsilon,
+        shadow_chroma_floor=shadow_chroma_floor,
+    )
+    arrays = _letterbox_asset(
+        donor_rgb,
+        linear_to_srgb(healthy_linear),
+        log_luminance_ratio,
+        log_chroma_ratio,
+        semantic_masks,
+        np.zeros_like(support, dtype=np.float32),
+        normalized_size=normalized_size,
+    )
+    content_box = tuple(
+        int(value) for value in arrays["content_box_xyxy"].tolist()
+    )
+    cx0, cy0, cx1, cy1 = content_box
+    specimen_canvas = np.zeros(
+        (normalized_size, normalized_size),
+        dtype=np.uint8,
+    )
+    specimen_canvas[cy0:cy1, cx0:cx1] = _resize_binary_conservative(
+        specimen_crop,
+        (cx1 - cx0, cy1 - cy0),
+    ).astype(np.uint8)
+    normalized_semantic = np.asarray(arrays["semantic_masks"], dtype=np.uint8)
+    normalized_semantic *= specimen_canvas[None, :, :]
+    # The structural invariant is asserted again after conservative resampling.
+    d_index = FACTORS.index("D")
+    f_index = FACTORS.index("F")
+    normalized_semantic[f_index] |= normalized_semantic[d_index]
+    arrays["semantic_masks"] = normalized_semantic
+    arrays["specimen_roi"] = specimen_canvas
+
+    normalized_union = np.any(normalized_semantic > 0, axis=0)
+    arrays["relative_log_luminance"] = (
+        np.asarray(arrays["relative_log_luminance"], dtype=np.float32)
+        * normalized_union.astype(np.float32)
+    ).astype(np.float16)
+    arrays["relative_log_chroma"] = (
+        np.asarray(arrays["relative_log_chroma"], dtype=np.float32)
+        * normalized_union[:, :, None].astype(np.float32)
+    ).astype(np.float16)
+    inner_distance = ndimage.distance_transform_edt(normalized_union)
+    normalized_feather = max(float(feather_pixels), 1.0)
+    soft_alpha = np.where(
+        normalized_union,
+        np.clip(inner_distance / normalized_feather, 0.0, 1.0),
+        0.0,
+    ).astype(np.float16)
+    arrays["soft_alpha"] = soft_alpha
+    return arrays, bbox
+
+
 def build_asset_bank(
     raw_manifest: str | Path | dict[str, Any],
     *,
@@ -519,7 +812,6 @@ def build_asset_bank(
             "UNSUPPORTED_SEMANTIC_COMPANION_POLICY: "
             f"{semantic_companion_policy}"
         )
-    overlap_threshold = float(asset_config["overlap_semantic_fraction"])
     config_fingerprint = stable_digest(
         {
             "assets": asset_config,
@@ -588,7 +880,271 @@ def build_asset_bank(
                 f"{sample.sample_id}/{OVERALL_MASK}"
             )
 
-        for primary_factor in FACTORS:
+        if np.any(masks["D"] & ~masks["F"]):
+            raise InputContractError(
+                f"SOURCE_D_WITHOUT_STRUCTURAL_F: {sample.sample_id}"
+            )
+
+        # F/G/D are transferred as one specimen-coordinate surface atlas.
+        # Every surface-primary alias below points to the same physical NPZ;
+        # the alias only changes sampling provenance and primary-factor score.
+        surface_primary_factors = tuple(
+            factor for factor in ("F", "G", "D") if masks[factor].any()
+        )
+        if surface_primary_factors:
+            atlas_result = _whole_specimen_atlas_arrays(
+                image,
+                specimen_roi,
+                masks,
+                normalized_size=normalized_size,
+                feather_pixels=float(asset_config["feather_pixels"]),
+                epsilon=float(harmonization_config["epsilon"]),
+                shadow_chroma_floor=float(
+                    harmonization_config["shadow_chroma_floor"]
+                ),
+            )
+            if atlas_result is not None:
+                atlas_arrays, specimen_bbox = atlas_result
+                normalized_semantic = np.asarray(
+                    atlas_arrays["semantic_masks"],
+                    dtype=np.uint8,
+                )
+                semantic_factors = tuple(
+                    factor
+                    for index, factor in enumerate(FACTORS)
+                    if normalized_semantic[index].any()
+                )
+                normalized_semantic_pixel_counts = {
+                    factor: int(np.count_nonzero(normalized_semantic[index]))
+                    for index, factor in enumerate(FACTORS)
+                    if normalized_semantic[index].any()
+                }
+                semantic_pixel_counts = {
+                    factor: int(np.count_nonzero(masks[factor]))
+                    for factor in semantic_factors
+                }
+                normalized_semantic_union = np.any(
+                    normalized_semantic > 0,
+                    axis=0,
+                )
+                normalized_semantic_union_pixel_count = int(
+                    np.count_nonzero(normalized_semantic_union)
+                )
+                normalized_union_shape = binary_surface_shape_metrics(
+                    normalized_semantic_union
+                )
+                normalized_union_primitives = binary_surface_primitive_metrics(
+                    normalized_semantic_union
+                )
+                atlas_geometry_sha256 = stable_digest(
+                    {
+                        "policy_id": _WHOLE_SPECIMEN_SURFACE_ATLAS_POLICY,
+                        "crop_xyxy": [
+                            0,
+                            0,
+                            normalized_size,
+                            normalized_size,
+                        ],
+                        "zoom_factor": 1.0,
+                        "normalized_semantic_geometry_sha256": hashlib.sha256(
+                            np.ascontiguousarray(
+                                normalized_semantic,
+                                dtype=np.uint8,
+                            ).tobytes()
+                        ).hexdigest(),
+                    }
+                )
+                atlas_signature = stable_digest(
+                    {
+                        "source_dataset_fingerprint": manifest[
+                            "dataset_fingerprint"
+                        ],
+                        "sample": sample.sample_id,
+                        "source_image_sha256": sample.image_sha256,
+                        "asset_kind": "surface_atlas",
+                        "source_specimen_bbox_xyxy": list(specimen_bbox),
+                        "semantics": list(semantic_factors),
+                        "semantic_geometry_sha256": {
+                            factor: hashlib.sha256(
+                                np.ascontiguousarray(
+                                    masks[factor],
+                                    dtype=np.uint8,
+                                ).tobytes()
+                            ).hexdigest()
+                            for factor in semantic_factors
+                        },
+                        "semantic_scores": {
+                            factor: sample.masks[factor].score
+                            for factor in semantic_factors
+                        },
+                        "semantic_mask_sha256": {
+                            factor: sample.masks[factor].sha256
+                            for factor in semantic_factors
+                        },
+                        "config": config_fingerprint,
+                        "transfer_policy": (
+                            _WHOLE_SPECIMEN_SURFACE_ATLAS_POLICY
+                        ),
+                    }
+                )
+                atlas_relative_path = (
+                    Path("assets")
+                    / "surface_atlas"
+                    / f"atlas_{atlas_signature}.npz"
+                )
+                atlas_path = destination / atlas_relative_path
+                _write_asset_npz(atlas_path, atlas_arrays)
+                atlas_sha256 = sha256_file(atlas_path)
+                full_transfer_crop = (
+                    0,
+                    0,
+                    normalized_size,
+                    normalized_size,
+                )
+                for primary_factor in surface_primary_factors:
+                    primary_index = FACTORS.index(primary_factor)
+                    normalized_primary = np.asarray(
+                        normalized_semantic[primary_index],
+                        dtype=bool,
+                    )
+                    if not normalized_primary.any():
+                        raise InputContractError(
+                            "SURFACE_ATLAS_PRIMARY_LOST_DURING_NORMALIZATION: "
+                            f"{sample.sample_id}/{primary_factor}"
+                        )
+                    alias_signature = stable_digest(
+                        {
+                            "surface_atlas_signature": atlas_signature,
+                            "primary_factor": primary_factor,
+                        }
+                    )
+                    asset_id = f"asset_{alias_signature}"
+                    if asset_id in dedupe:
+                        continue
+                    dedupe.add(asset_id)
+                    primary_mask = masks[primary_factor]
+                    overlap_fractions: dict[str, float] = {}
+                    for factor in semantic_factors:
+                        candidate = masks[factor]
+                        intersection = int(
+                            np.count_nonzero(primary_mask & candidate)
+                        )
+                        union = int(np.count_nonzero(primary_mask | candidate))
+                        overlap_fractions[factor] = intersection / float(
+                            max(union, 1)
+                        )
+                    records.append(
+                        AssetRecord(
+                            asset_id=asset_id,
+                            primary_factor=primary_factor,
+                            semantic_factors=semantic_factors,
+                            asset_kind="surface_atlas",
+                            source_sample_id=sample.sample_id,
+                            source_mask_path=str(
+                                sample.masks[primary_factor].path
+                            ),
+                            source_level=str(
+                                sample.masks[primary_factor].level
+                            ),
+                            source_score=float(
+                                sample.masks[primary_factor].score
+                            ),
+                            sampling_weight=max(
+                                float(sample.masks[primary_factor].score),
+                                0.25,
+                            ),
+                            semantic_factor_scores={
+                                factor: float(sample.masks[factor].score)
+                                for factor in semantic_factors
+                            },
+                            path=atlas_relative_path.as_posix(),
+                            sha256=atlas_sha256,
+                            source_bbox_xyxy=specimen_bbox,
+                            source_pixel_count=int(
+                                np.count_nonzero(primary_mask)
+                            ),
+                            source_width=width,
+                            source_height=height,
+                            normalized_size=normalized_size,
+                            source_specimen_area_fraction=(
+                                np.count_nonzero(primary_mask)
+                                / float(sample.specimen_pixel_count)
+                            ),
+                            semantic_pixel_counts=semantic_pixel_counts,
+                            overlap_fractions=overlap_fractions,
+                            normalized_primary_support_fraction=(
+                                np.count_nonzero(normalized_primary)
+                                / float(normalized_size * normalized_size)
+                            ),
+                            normalized_semantic_pixel_counts=(
+                                normalized_semantic_pixel_counts
+                            ),
+                            normalized_semantic_union_pixel_count=(
+                                normalized_semantic_union_pixel_count
+                            ),
+                            normalized_semantic_union_maximum_axis_aligned_boundary_run_fraction=(
+                                _normalized_semantic_union_maximum_axis_aligned_boundary_run_fraction(
+                                    normalized_semantic_union
+                                )
+                            ),
+                            normalized_semantic_union_maximum_rotation_invariant_straight_boundary_fraction=(
+                                _normalized_semantic_union_maximum_rotation_invariant_straight_boundary_fraction(
+                                    normalized_semantic_union
+                                )
+                            ),
+                            normalized_semantic_union_compactness=float(
+                                normalized_union_shape[
+                                    "largest_component_compactness"
+                                ]
+                            ),
+                            normalized_semantic_union_feret_over_mean_interior_thickness=float(
+                                normalized_union_shape[
+                                    "largest_component_feret_over_mean_interior_thickness"
+                                ]
+                            ),
+                            normalized_semantic_union_robust_straight_boundary_fraction=float(
+                                normalized_union_primitives[
+                                    "robust_straight_boundary_fraction"
+                                ]
+                            ),
+                            normalized_semantic_union_oriented_aspect_ratio=float(
+                                normalized_union_primitives[
+                                    "oriented_aspect_ratio"
+                                ]
+                            ),
+                            normalized_semantic_union_solidity=float(
+                                normalized_union_primitives["solidity"]
+                            ),
+                            normalized_semantic_union_convexity=float(
+                                normalized_union_primitives["convexity"]
+                            ),
+                            normalized_semantic_union_maximum_convexity_defect_depth_over_feret=float(
+                                normalized_union_primitives[
+                                    "maximum_convexity_defect_depth_over_feret"
+                                ]
+                            ),
+                            primary_normalized_frame_maximum_run_fraction=(
+                                _normalized_frame_maximum_run_fraction(
+                                    normalized_primary
+                                )
+                            ),
+                            transfer_crop_xyxy=full_transfer_crop,
+                            transfer_zoom_factor=1.0,
+                            surface_transfer_applied=True,
+                            transfer_geometry_policy_id=(
+                                _WHOLE_SPECIMEN_SURFACE_ATLAS_POLICY
+                            ),
+                            transfer_geometry_sha256=atlas_geometry_sha256,
+                            source_dataset_fingerprint=manifest[
+                                "dataset_fingerprint"
+                            ],
+                            source_image_sha256=sample.image_sha256,
+                        )
+                    )
+
+        # C retains the existing local connected-region transfer path.  Local
+        # grouped F/G/D assets are deliberately not emitted in production.
+        for primary_factor in ("C",):
             binary = masks[primary_factor]
             if not binary.any():
                 continue
@@ -630,17 +1186,6 @@ def build_asset_bank(
                         region.support_mask,
                     )
                 )
-                composite_masks, composite_factors, composite_overlap = (
-                    _semantic_planes_for_region(
-                        primary_factor,
-                        masks,
-                        crop_bbox,
-                        region.bbox_xyxy,
-                        region_support=region.support_mask,
-                        overlap_threshold=overlap_threshold,
-                        semantic_companion_policy=semantic_companion_policy,
-                    )
-                )
                 variants = [
                     (
                         "primary_only",
@@ -649,15 +1194,6 @@ def build_asset_bank(
                         primary_overlap,
                     )
                 ]
-                if not np.array_equal(composite_masks, primary_masks):
-                    variants.append(
-                        (
-                            "composite",
-                            composite_masks,
-                            composite_factors,
-                            composite_overlap,
-                        )
-                    )
                 x0, y0, x1, y1 = crop_bbox
                 donor_rgb = image[y0:y1, x0:x1]
                 donor_linear = srgb_to_linear(donor_rgb)
@@ -745,6 +1281,28 @@ def build_asset_bank(
                     normalized_semantic_union_pixel_count = int(
                         np.count_nonzero(
                             np.any(normalized_semantic > 0, axis=0)
+                        )
+                    )
+                    normalized_semantic_union = np.any(
+                        normalized_semantic > 0,
+                        axis=0,
+                    )
+                    normalized_semantic_union_maximum_axis_aligned_boundary_run_fraction = (
+                        _normalized_semantic_union_maximum_axis_aligned_boundary_run_fraction(
+                            normalized_semantic_union
+                        )
+                    )
+                    normalized_semantic_union_maximum_rotation_invariant_straight_boundary_fraction = (
+                        _normalized_semantic_union_maximum_rotation_invariant_straight_boundary_fraction(
+                            normalized_semantic_union
+                        )
+                    )
+                    normalized_union_shape = binary_surface_shape_metrics(
+                        normalized_semantic_union
+                    )
+                    normalized_union_primitives = (
+                        binary_surface_primitive_metrics(
+                            normalized_semantic_union
                         )
                     )
                     transfer_geometry_policy_id = (
@@ -853,6 +1411,43 @@ def build_asset_bank(
                             normalized_semantic_union_pixel_count=(
                                 normalized_semantic_union_pixel_count
                             ),
+                            normalized_semantic_union_maximum_axis_aligned_boundary_run_fraction=(
+                                normalized_semantic_union_maximum_axis_aligned_boundary_run_fraction
+                            ),
+                            normalized_semantic_union_maximum_rotation_invariant_straight_boundary_fraction=(
+                                normalized_semantic_union_maximum_rotation_invariant_straight_boundary_fraction
+                            ),
+                            normalized_semantic_union_compactness=float(
+                                normalized_union_shape[
+                                    "largest_component_compactness"
+                                ]
+                            ),
+                            normalized_semantic_union_feret_over_mean_interior_thickness=float(
+                                normalized_union_shape[
+                                    "largest_component_feret_over_mean_interior_thickness"
+                                ]
+                            ),
+                            normalized_semantic_union_robust_straight_boundary_fraction=float(
+                                normalized_union_primitives[
+                                    "robust_straight_boundary_fraction"
+                                ]
+                            ),
+                            normalized_semantic_union_oriented_aspect_ratio=float(
+                                normalized_union_primitives[
+                                    "oriented_aspect_ratio"
+                                ]
+                            ),
+                            normalized_semantic_union_solidity=float(
+                                normalized_union_primitives["solidity"]
+                            ),
+                            normalized_semantic_union_convexity=float(
+                                normalized_union_primitives["convexity"]
+                            ),
+                            normalized_semantic_union_maximum_convexity_defect_depth_over_feret=float(
+                                normalized_union_primitives[
+                                    "maximum_convexity_defect_depth_over_feret"
+                                ]
+                            ),
                             primary_normalized_frame_maximum_run_fraction=(
                                 primary_normalized_frame_maximum_run_fraction
                             ),
@@ -893,6 +1488,7 @@ def build_asset_bank(
         "source_scoring_policy": dict(config["scoring"]),
         "source_specimen_roi_policy": dict(SPECIMEN_ROI_POLICY),
         "surface_transfer_geometry": dict(surface_transfer_policy),
+        "surface_atlas_geometry": dict(SURFACE_ATLAS_MANIFEST_POLICY),
         "assets": [record.to_dict() for record in records],
     }
     asset_manifest["asset_bank_fingerprint"] = asset_bank_fingerprint(
@@ -900,11 +1496,31 @@ def build_asset_bank(
     )
     asset_manifest["summary"] = {
         "asset_count": len(records),
+        "physical_asset_file_count": len(
+            {record.path for record in records}
+        ),
         "factor_patch_count": sum(
             record.asset_kind == "factor_patch" for record in records
         ),
         "composite_patch_count": sum(
             record.asset_kind == "composite_patch" for record in records
+        ),
+        "surface_atlas_alias_count": sum(
+            record.asset_kind == "surface_atlas" for record in records
+        ),
+        "surface_atlas_file_count": len(
+            {
+                record.path
+                for record in records
+                if record.asset_kind == "surface_atlas"
+            }
+        ),
+        "surface_atlas_source_count": len(
+            {
+                record.source_sample_id
+                for record in records
+                if record.asset_kind == "surface_atlas"
+            }
         ),
         "assets_containing_factor": {
             factor: sum(factor in record.semantic_factors for record in records)

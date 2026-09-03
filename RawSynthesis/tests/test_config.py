@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import copy
 import unittest
+from pathlib import Path
 
-from eafd_raw_synthesis.config import DEFAULT_CONFIG, validate_config
+import yaml
+
+from eafd_raw_synthesis.config import DEFAULT_CONFIG, load_config, validate_config
 from eafd_raw_synthesis.errors import ConfigurationError
 
 
@@ -59,15 +62,55 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
     def _retention_config() -> dict[str, object]:
         return copy.deepcopy(DEFAULT_CONFIG)
 
+    def test_output_image_format_is_lossless_png(self) -> None:
+        for value in ("jpg", "jpeg", "webp", "PNG"):
+            with self.subTest(value=value), self.assertRaises(ConfigurationError):
+                config = self._retention_config()
+                config["synthesis"]["output_image_format"] = value
+                validate_config(config)
+
+    def test_public_defaults_hide_locked_legacy_noop_controls(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        public_path = root / "configs" / "default.yaml"
+        resource_path = (
+            root
+            / "src"
+            / "eafd_raw_synthesis"
+            / "resources"
+            / "default.yaml"
+        )
+        self.assertEqual(public_path.read_bytes(), resource_path.read_bytes())
+        public = yaml.safe_load(public_path.read_text(encoding="utf-8"))
+        targets = public["synthesis"]["retention_targets"]
+        self.assertNotIn("semantic_density_weight_power", targets)
+        self.assertNotIn("surface_target_scale_fractions", targets)
+        self.assertNotIn("prefer_same_source_companion", targets)
+        self.assertNotIn(
+            "surface_asset_maximum_effective_linear_magnification",
+            targets,
+        )
+        self.assertNotIn(
+            "composite_asset_probability",
+            public["synthesis"],
+        )
+        self.assertEqual(
+            set(public["assets"]["grouping_gap_pixels"]),
+            {"C"},
+        )
+        self.assertNotIn("surface_transfer_geometry", public["assets"])
+        self.assertEqual(load_config(public_path), DEFAULT_CONFIG)
+
     def test_retention_target_defaults_and_label_policy_are_fixed(self) -> None:
         config = self._retention_config()
         targets = config["synthesis"]["retention_targets"]
 
-        self.assertEqual(config["version"], 3)
+        self.assertEqual(config["version"], 4)
+        self.assertEqual(config["assets"]["normalized_size"], 512)
+        self.assertEqual(config["synthesis"]["max_injected_assets"], 2)
         self.assertEqual(
             targets,
             {
-                "policy_id": "deterministic_retained_factor_target_v1",
+                "policy_id": "deterministic_retained_factor_target_v2",
                 "profile_probabilities": {
                     "C_ONLY": 0.05,
                     "C_WITH_SURFACE": 0.35,
@@ -78,9 +121,9 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
                     "G": 0.40,
                     "D": 0.35,
                 },
-                "semantic_density_weight_power": 2.0,
+                "semantic_density_weight_power": 0.0,
                 "surface_asset_locality_policy_id": (
-                    "source_local_surface_component_after_tight_crop_v2"
+                    "whole_specimen_surface_atlas_v1"
                 ),
                 "surface_asset_minimum_normalized_primary_support_fraction": {
                     "F": 0.20,
@@ -91,6 +134,28 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
                 "surface_asset_maximum_source_dimension_fraction": 0.50,
                 "surface_asset_maximum_semantic_bbox_fraction": 0.25,
                 "surface_asset_maximum_content_edge_run_fraction": 0.20,
+                "surface_asset_maximum_axis_aligned_boundary_run_fraction": 0.10,
+                "surface_asset_maximum_rotation_invariant_straight_boundary_fraction": 0.11,
+                "surface_asset_maximum_robust_straight_boundary_fraction": 0.35,
+                "surface_asset_compact_thin_guard_minimum_compactness": 15.0,
+                "surface_asset_compact_thin_guard_minimum_feret_over_mean_interior_thickness": 23.5,
+                "surface_asset_maximum_effective_linear_magnification": 2.5,
+                "surface_asset_primitive_guard_minimum_effective_linear_magnification": 2.0,
+                "surface_asset_capsule_guard_maximum_compactness": 5.0,
+                "surface_asset_capsule_guard_minimum_oriented_aspect_ratio": 2.2,
+                "surface_asset_capsule_guard_minimum_solidity": 0.695,
+                "surface_asset_capsule_guard_minimum_convexity": 0.65,
+                "surface_asset_u_guard_maximum_compactness": 6.0,
+                "surface_asset_u_guard_minimum_solidity": 0.60,
+                "surface_asset_u_guard_maximum_solidity": 0.75,
+                "surface_asset_u_guard_minimum_convexity": 0.55,
+                "surface_asset_u_guard_minimum_convexity_defect_depth_over_feret": 0.22,
+                "surface_asset_u_guard_minimum_oriented_aspect_ratio": 1.6,
+                "surface_asset_ribbon_guard_minimum_oriented_aspect_ratio": 4.0,
+                "surface_asset_ribbon_guard_minimum_solidity": 0.60,
+                "surface_asset_ribbon_guard_minimum_feret_over_mean_interior_thickness": 15.0,
+                "surface_asset_thin_d_guard_minimum_compactness": 11.0,
+                "surface_asset_thin_d_guard_minimum_feret_over_mean_interior_thickness": 26.0,
                 "surface_target_minimum_total_roi_area_fraction_by_factor": {
                     "F": 0.75,
                     "G": 0.75,
@@ -99,8 +164,8 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
                 "surface_target_minimum_center_distance_fraction": 0.18,
                 "asset_count_by_profile": {
                     "C_ONLY": [1, 2],
-                    "C_WITH_SURFACE": [4, 4],
-                    "SURFACE_ONLY": [3, 4],
+                    "C_WITH_SURFACE": [1, 1],
+                    "SURFACE_ONLY": [1, 1],
                 },
                 "surface_target_scale_fractions": [0.25, 0.375, 0.50],
                 "surface_target_scale_probabilities": [0.10, 0.60, 0.30],
@@ -113,7 +178,48 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
         )
         self.assertEqual(
             config["synthesis"]["label_consistency"]["policy_id"],
-            "retry_inject_until_retention_target_v2",
+            "retry_inject_until_retention_appearance_and_atlas_alignment_v10",
+        )
+        self.assertEqual(
+            config["synthesis"]["label_consistency"][
+                "recipient_surface_appearance_feather"
+            ],
+            {
+                "policy_id": "recipient_surface_inner_cosine_feather_v1",
+                "width_fraction_of_min_output_dimension": 0.015625,
+                "delta_e_threshold": 2.0,
+                "minimum_eafd_delta_e_support_fraction": 0.80,
+                "minimum_factor_delta_e_support_fraction": 0.80,
+            },
+        )
+        appearance = config["synthesis"]["label_consistency"][
+            "preobservation_appearance_support"
+        ]
+        self.assertEqual(appearance["delta_e_threshold"], 2.0)
+        self.assertEqual(
+            appearance["minimum_eafd_delta_e_support_fraction"], 0.80
+        )
+        self.assertEqual(
+            appearance["minimum_factor_delta_e_support_fraction"], 0.80
+        )
+        self.assertEqual(
+            appearance["factor_strength_thresholds"],
+            {"C": 0.15, "F": 0.50, "G": 0.50, "D": 0.50},
+        )
+        self.assertEqual(
+            appearance["minimum_factor_strength_support_fraction"], 0.90
+        )
+        self.assertEqual(
+            config["synthesis"]["label_consistency"][
+                "retained_injected_surface_union_geometry"
+            ],
+            {
+                "policy_id": "retained_injected_surface_atlas_alignment_v4",
+                "required_surface_placement_count": 1,
+                "maximum_center_error_pixels": 0.75,
+                "minimum_roi_to_specimen_diameter_ratio": 1.20,
+                "maximum_roi_to_specimen_diameter_ratio": 2.50,
+            },
         )
         validate_config(config)
 
@@ -158,12 +264,174 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
         with self.assertRaises(ConfigurationError):
             validate_config(config)
 
+        for value in (-0.1, 1.1, True, float("nan"), "invalid"):
+            config = self._retention_config()
+            config["synthesis"]["retention_targets"][
+                "surface_asset_maximum_axis_aligned_boundary_run_fraction"
+            ] = value
+            with self.subTest(
+                key="surface_asset_maximum_axis_aligned_boundary_run_fraction",
+                value=value,
+            ), self.assertRaises(ConfigurationError):
+                validate_config(config)
+
+        for value in (-0.1, 1.1, True, float("nan"), "invalid"):
+            config = self._retention_config()
+            config["synthesis"]["retention_targets"][
+                "surface_asset_maximum_rotation_invariant_straight_boundary_fraction"
+            ] = value
+            with self.subTest(
+                key=(
+                    "surface_asset_maximum_rotation_invariant_"
+                    "straight_boundary_fraction"
+                ),
+                value=value,
+            ), self.assertRaises(ConfigurationError):
+                validate_config(config)
+
+        for value in (0.0, 0.5, 8.1, True, float("nan"), "invalid"):
+            config = self._retention_config()
+            config["synthesis"]["retention_targets"][
+                "surface_asset_maximum_effective_linear_magnification"
+            ] = value
+            with self.subTest(
+                key="surface_asset_maximum_effective_linear_magnification",
+                value=value,
+            ), self.assertRaises(ConfigurationError):
+                validate_config(config)
+
+        for key in (
+            "surface_asset_compact_thin_guard_minimum_compactness",
+            "surface_asset_compact_thin_guard_minimum_feret_over_mean_interior_thickness",
+        ):
+            for value in (0.0, 0.5, 1000.1, True, float("nan"), "invalid"):
+                config = self._retention_config()
+                config["synthesis"]["retention_targets"][key] = value
+                with self.subTest(key=key, value=value), self.assertRaises(
+                    ConfigurationError
+                ):
+                    validate_config(config)
+
         config = self._retention_config()
         config["synthesis"]["retention_targets"][
             "surface_asset_locality_policy_id"
         ] = "unsupported"
         with self.assertRaises(ConfigurationError):
             validate_config(config)
+
+    def test_appearance_and_final_geometry_policies_fail_closed(self) -> None:
+        consistency_path = ("synthesis", "label_consistency")
+
+        config = self._retention_config()
+        config[consistency_path[0]][consistency_path[1]][
+            "preobservation_appearance_support"
+        ]["policy_id"] = "unsupported"
+        with self.assertRaises(ConfigurationError):
+            validate_config(config)
+
+        config = self._retention_config()
+        config["synthesis"]["label_consistency"][
+            "recipient_surface_appearance_feather"
+        ]["policy_id"] = "unsupported"
+        with self.assertRaises(ConfigurationError):
+            validate_config(config)
+
+        for value in (0.0, 0.101, True, float("nan"), "0.015625"):
+            config = self._retention_config()
+            config["synthesis"]["label_consistency"][
+                "recipient_surface_appearance_feather"
+            ]["width_fraction_of_min_output_dimension"] = value
+            with self.subTest(key="recipient_feather", value=value), self.assertRaises(
+                ConfigurationError
+            ):
+                validate_config(config)
+
+        for key, values in (
+            ("delta_e_threshold", (0.0, 100.1, True, float("nan"))),
+            (
+                "minimum_eafd_delta_e_support_fraction",
+                (-0.1, 1.1, True, float("nan")),
+            ),
+            (
+                "minimum_factor_delta_e_support_fraction",
+                (-0.1, 1.1, True, float("nan")),
+            ),
+        ):
+            for value in values:
+                config = self._retention_config()
+                config["synthesis"]["label_consistency"][
+                    "recipient_surface_appearance_feather"
+                ][key] = value
+                with self.subTest(key=key, value=value), self.assertRaises(
+                    ConfigurationError
+                ):
+                    validate_config(config)
+
+        for key, values in (
+            ("delta_e_threshold", (0.0, 100.1, True, float("nan"))),
+            (
+                "minimum_eafd_delta_e_support_fraction",
+                (-0.1, 1.1, True, float("nan")),
+            ),
+            (
+                "minimum_factor_delta_e_support_fraction",
+                (-0.1, 1.1, True, float("nan")),
+            ),
+            (
+                "minimum_factor_strength_support_fraction",
+                (-0.1, 1.1, True, float("nan")),
+            ),
+        ):
+            for value in values:
+                config = self._retention_config()
+                config["synthesis"]["label_consistency"][
+                    "preobservation_appearance_support"
+                ][key] = value
+                with self.subTest(key=key, value=value), self.assertRaises(
+                    ConfigurationError
+                ):
+                    validate_config(config)
+
+        config = self._retention_config()
+        config["synthesis"]["label_consistency"][
+            "retained_injected_surface_union_geometry"
+        ]["policy_id"] = "unsupported"
+        with self.assertRaises(ConfigurationError):
+            validate_config(config)
+
+        for value in (0, 2, 1.5, True, float("nan"), "invalid"):
+            config = self._retention_config()
+            config["synthesis"]["label_consistency"][
+                "retained_injected_surface_union_geometry"
+            ]["required_surface_placement_count"] = value
+            with self.subTest(key="required_count", value=value), self.assertRaises(
+                ConfigurationError
+            ):
+                validate_config(config)
+
+        for key, values in (
+            (
+                "maximum_center_error_pixels",
+                (-0.1, 2.1, True, float("nan"), "0.75"),
+            ),
+            (
+                "minimum_roi_to_specimen_diameter_ratio",
+                (0.0, 1.01, True, float("nan"), "0.75"),
+            ),
+            (
+                "maximum_roi_to_specimen_diameter_ratio",
+                (0.99, 3.01, True, float("nan"), "1.25"),
+            ),
+        ):
+            for value in values:
+                config = self._retention_config()
+                config["synthesis"]["label_consistency"][
+                    "retained_injected_surface_union_geometry"
+                ][key] = value
+                with self.subTest(key=key, value=value), self.assertRaises(
+                    ConfigurationError
+                ):
+                    validate_config(config)
 
         config = self._retention_config()
         config["synthesis"]["label_consistency"]["policy_id"] = (
@@ -239,15 +507,23 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
             ):
                 validate_config(config)
 
-    def test_semantic_density_weight_power_is_finite_and_bounded(self) -> None:
-        for value in (0.0, 4.0):
-            config = self._retention_config()
-            config["synthesis"]["retention_targets"][
-                "semantic_density_weight_power"
-            ] = value
-            validate_config(config)
+    def test_atlas_semantic_density_weight_is_fixed_zero(self) -> None:
+        config = self._retention_config()
+        config["synthesis"]["retention_targets"][
+            "semantic_density_weight_power"
+        ] = 0.0
+        validate_config(config)
 
-        for value in (-0.001, 4.001, True, float("nan"), float("inf"), "2.0"):
+        for value in (
+            -0.001,
+            0.001,
+            4.0,
+            4.001,
+            True,
+            float("nan"),
+            float("inf"),
+            "0.0",
+        ):
             config = self._retention_config()
             config["synthesis"]["retention_targets"][
                 "semantic_density_weight_power"
@@ -255,36 +531,25 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ConfigurationError):
                 validate_config(config)
 
-    def test_surface_target_scale_plan_is_validated(self) -> None:
-        valid_plans = (
+    def test_legacy_local_surface_scale_plan_is_compatibility_locked(self) -> None:
+        alternative_plans = (
             ([0.25, 0.50], [0.25, 0.75]),
             ([0.125, 0.25, 0.50], [0.0, 0.5, 0.5]),
-        )
-        for scales, probabilities in valid_plans:
-            config = self._retention_config()
-            targets = config["synthesis"]["retention_targets"]
-            targets["surface_target_scale_fractions"] = scales
-            targets["surface_target_scale_probabilities"] = probabilities
-            validate_config(config)
-
-        invalid_plans = (
             ([0.25], [1.0]),
-            ([0.25, 0.25], [0.5, 0.5]),
-            ([0.50, 0.25], [0.5, 0.5]),
-            ([0.0, 0.25], [0.5, 0.5]),
-            ([0.25, 1.01], [0.5, 0.5]),
-            ([0.25, 0.50], [0.5]),
-            ([0.25, 0.50], [-0.1, 1.1]),
-            ([0.25, 0.50], [0.4, 0.5]),
         )
-        for scales, probabilities in invalid_plans:
+        for scales, probabilities in alternative_plans:
             config = self._retention_config()
             targets = config["synthesis"]["retention_targets"]
             targets["surface_target_scale_fractions"] = scales
             targets["surface_target_scale_probabilities"] = probabilities
-            with self.subTest(scales=scales, probabilities=probabilities):
-                with self.assertRaises(ConfigurationError):
-                    validate_config(config)
+            with (
+                self.subTest(scales=scales, probabilities=probabilities),
+                self.assertRaisesRegex(
+                    ConfigurationError,
+                    "legacy local-surface retention overrides",
+                ),
+            ):
+                validate_config(config)
 
     def test_surface_area_periphery_and_coupling_controls_are_bounded(self) -> None:
         scalar_cases = (
@@ -344,43 +609,50 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ConfigurationError):
                 validate_config(config)
 
-    def test_surface_area_floor_must_be_reachable_for_each_active_profile(
-        self,
-    ) -> None:
-        for profile, minimum_count in (("SURFACE_ONLY", [1, 4]),):
+    def test_surface_profiles_use_exactly_one_atlas_placement(self) -> None:
+        for profile in ("C_WITH_SURFACE", "SURFACE_ONLY"):
             config = self._retention_config()
             targets = config["synthesis"]["retention_targets"]
-            targets["profile_probabilities"] = {
-                key: float(key == profile)
-                for key in ("C_ONLY", "C_WITH_SURFACE", "SURFACE_ONLY")
-            }
-            targets["asset_count_by_profile"][profile] = minimum_count
+            self.assertEqual(targets["asset_count_by_profile"][profile], [1, 1])
+            targets["asset_count_by_profile"][profile] = [1, 2]
             with (
                 self.subTest(profile=profile),
-                self.assertRaisesRegex(ConfigurationError, "unreachable"),
+                self.assertRaisesRegex(
+                    ConfigurationError,
+                    "whole_specimen_surface_atlas_v1 requires",
+                ),
             ):
                 validate_config(config)
 
-    def test_surface_area_reachability_ignores_zero_probability_scales(
-        self,
-    ) -> None:
+    def test_whole_specimen_atlas_requires_normalized_size_512(self) -> None:
         config = self._retention_config()
-        targets = config["synthesis"]["retention_targets"]
-        targets["profile_probabilities"] = {
-            "C_ONLY": 0.0,
-            "C_WITH_SURFACE": 1.0,
-            "SURFACE_ONLY": 0.0,
-        }
-        targets["surface_target_scale_probabilities"] = [1.0, 0.0, 0.0]
-        with self.assertRaisesRegex(ConfigurationError, "unreachable"):
-            validate_config(config)
-
-        targets["profile_probabilities"] = {
-            "C_ONLY": 1.0,
-            "C_WITH_SURFACE": 0.0,
-            "SURFACE_ONLY": 0.0,
-        }
+        self.assertEqual(config["assets"]["normalized_size"], 512)
         validate_config(config)
+
+        for value in (32, 64, 256, 1024):
+            config = self._retention_config()
+            config["assets"]["normalized_size"] = value
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(
+                    ConfigurationError,
+                    "assets.normalized_size=512",
+                ),
+            ):
+                validate_config(config)
+
+    def test_whole_specimen_atlas_fixes_global_asset_cap_at_two(self) -> None:
+        for value in (1, 3, 4):
+            config = self._retention_config()
+            config["synthesis"]["max_injected_assets"] = value
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(
+                    ConfigurationError,
+                    "synthesis.max_injected_assets=2",
+                ),
+            ):
+                validate_config(config)
 
     def test_prefer_same_source_companion_must_be_boolean(self) -> None:
         for value in (0, 1, 0.0, 1.0, "true", None):
@@ -391,14 +663,17 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ConfigurationError):
                 validate_config(config)
 
-    def test_profile_asset_count_ranges_are_bounded_and_coupled_count_is_four(
+    def test_profile_asset_count_ranges_are_bounded_and_atlas_fixed(
         self,
     ) -> None:
         config = self._retention_config()
         config["synthesis"]["retention_targets"]["asset_count_by_profile"][
             "C_WITH_SURFACE"
-        ] = [3, 4]
-        with self.assertRaises(ConfigurationError):
+        ] = [1, 2]
+        with self.assertRaisesRegex(
+            ConfigurationError,
+            "whole_specimen_surface_atlas_v1 requires",
+        ):
             validate_config(config)
 
         invalid_values = ([0, 1], [2, 1], [1.5, 2], [1, 5], [1], (1, 2))
@@ -439,19 +714,29 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
                 with self.assertRaises(ConfigurationError):
                     validate_config(config)
 
-    def test_probabilities_and_overlap_are_bounded(self) -> None:
-        for value in (-0.1, 1.1, True, float("nan"), "invalid"):
+    def test_legacy_composite_and_overlap_controls_are_locked(self) -> None:
+        for value in (0.0, 0.5, 1.0, True, float("nan"), "invalid"):
             config = copy.deepcopy(DEFAULT_CONFIG)
             config["synthesis"]["composite_asset_probability"] = value
             with self.subTest(kind="composite", value=value):
                 with self.assertRaises(ConfigurationError):
                     validate_config(config)
-        for value in (0.0, -0.1, 1.1, True, float("nan"), "invalid"):
+        for value in (0.0, 0.5, 1.0, True, float("nan"), "invalid"):
             config = copy.deepcopy(DEFAULT_CONFIG)
             config["assets"]["overlap_semantic_fraction"] = value
             with self.subTest(kind="overlap", value=value):
                 with self.assertRaises(ConfigurationError):
                     validate_config(config)
+
+        config = copy.deepcopy(DEFAULT_CONFIG)
+        config["assets"]["grouping_gap_pixels"]["F"] = 9
+        with self.assertRaisesRegex(ConfigurationError, "legacy F/G/D local"):
+            validate_config(config)
+
+        config = copy.deepcopy(DEFAULT_CONFIG)
+        config["assets"]["surface_transfer_geometry"]["maximum_zoom"] = 1.5
+        with self.assertRaisesRegex(ConfigurationError, "legacy local-surface"):
+            validate_config(config)
 
     def test_maximum_assets_per_factor_per_source_is_positive_integer(self) -> None:
         for value in (0, -1, 1.5, True, float("inf"), "invalid"):

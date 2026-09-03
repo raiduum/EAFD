@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 import copy
 from dataclasses import replace
 import math
@@ -11,6 +11,7 @@ import numpy as np
 
 from .assets import (
     ASSET_BANK_SCHEMA_VERSION,
+    SURFACE_ATLAS_MANIFEST_POLICY,
     asset_bank_fingerprint,
     build_asset_bank,
 )
@@ -20,13 +21,23 @@ from .background_index import (
     validate_background_manifest,
 )
 from .backgrounds import BackgroundStore, CleanBackgroundStore
-from .compositor import AssetTensorStore, BatchCompositor
+from .compositor import (
+    AssetTensorStore,
+    BatchCompositor,
+    _centered_canvas_axis_placement,
+    _lossless_rotation_canvas_size,
+)
 from .constants import FACTORS, SPECIMEN_ROI_POLICY
 from .evidence import score_synthetic_masks
 from .errors import InputContractError
 from .indexer import index_raw_folder
-from .recipe import RecipeSampler, SampleRecipe
+from .recipe import (
+    RecipeSampler,
+    SampleRecipe,
+    resolve_surface_atlas_roi_size,
+)
 from .records import AssetRecord, BackgroundSampleRecord, RawSampleRecord
+from .surface_geometry import binary_surface_shape_metrics
 from .utils import read_json, sha256_file, stable_digest
 from .writer import AsyncRunWriter
 
@@ -140,6 +151,13 @@ def _validate_donor_asset_manifest(
             "factor asset bank uses a different surface transfer geometry; "
             "run prepare-donors again"
         )
+    if asset_manifest.get("surface_atlas_geometry") != (
+        SURFACE_ATLAS_MANIFEST_POLICY
+    ):
+        raise InputContractError(
+            "factor asset bank uses a different whole-specimen surface atlas "
+            "geometry; run prepare-donors again"
+        )
     encoded = asset_manifest.get("appearance_encoding")
     expected = config["harmonization"]
     if not isinstance(encoded, dict) or encoded.get("mode") != expected["mode"]:
@@ -170,7 +188,33 @@ def _validate_donor_asset_manifest(
         raise InputContractError("DONOR_BANK_ASSETS_INVALID")
     asset_ids: set[str] = set()
     for item in asset_items:
-        record = AssetRecord.from_dict(item)
+        if not isinstance(item, dict):
+            raise InputContractError("DONOR_BANK_ASSET_RECORD_INVALID")
+        required_v10_shape_fields = {
+            "normalized_semantic_union_maximum_axis_aligned_boundary_run_fraction",
+            "normalized_semantic_union_maximum_rotation_invariant_straight_boundary_fraction",
+            "normalized_semantic_union_compactness",
+            "normalized_semantic_union_feret_over_mean_interior_thickness",
+            "normalized_semantic_union_robust_straight_boundary_fraction",
+            "normalized_semantic_union_oriented_aspect_ratio",
+            "normalized_semantic_union_solidity",
+            "normalized_semantic_union_convexity",
+            "normalized_semantic_union_maximum_convexity_defect_depth_over_feret",
+        }
+        missing_v10_shape_fields = sorted(
+            required_v10_shape_fields - set(item)
+        )
+        if missing_v10_shape_fields:
+            raise InputContractError(
+                "ASSET_V10_SHAPE_ATTESTATION_MISSING: "
+                + ",".join(missing_v10_shape_fields)
+            )
+        try:
+            record = AssetRecord.from_dict(item)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise InputContractError(
+                "DONOR_BANK_ASSET_RECORD_INVALID"
+            ) from exc
         if record.asset_id in asset_ids:
             raise InputContractError(f"DUPLICATE_ASSET_ID: {record.asset_id}")
         asset_ids.add(record.asset_id)
@@ -312,6 +356,105 @@ def _validate_donor_asset_manifest(
             raise InputContractError(
                 f"ASSET_NORMALIZED_FRAME_RUN_INVALID: {record.asset_id}"
             )
+        boundary_run = (
+            record.normalized_semantic_union_maximum_axis_aligned_boundary_run_fraction
+        )
+        try:
+            boundary_run_value = float(boundary_run)
+        except (TypeError, ValueError):
+            boundary_run_value = float("nan")
+        if (
+            isinstance(boundary_run, bool)
+            or not math.isfinite(boundary_run_value)
+            or not 0.0 <= boundary_run_value <= 1.0
+        ):
+            raise InputContractError(
+                "ASSET_NORMALIZED_UNION_BOUNDARY_RUN_INVALID: "
+                f"{record.asset_id}"
+            )
+        straight_boundary = (
+            record.normalized_semantic_union_maximum_rotation_invariant_straight_boundary_fraction
+        )
+        try:
+            straight_boundary_value = float(straight_boundary)
+        except (TypeError, ValueError):
+            straight_boundary_value = float("nan")
+        if (
+            isinstance(straight_boundary, bool)
+            or not math.isfinite(straight_boundary_value)
+            or not 0.0 <= straight_boundary_value <= math.sqrt(2.0)
+        ):
+            raise InputContractError(
+                "ASSET_NORMALIZED_UNION_STRAIGHT_BOUNDARY_INVALID: "
+                f"{record.asset_id}"
+            )
+        for label, value in (
+            (
+                "COMPACTNESS",
+                record.normalized_semantic_union_compactness,
+            ),
+            (
+                "FERET_OVER_MEAN_INTERIOR_THICKNESS",
+                record.normalized_semantic_union_feret_over_mean_interior_thickness,
+            ),
+        ):
+            try:
+                numeric = float(value)
+            except (TypeError, ValueError):
+                numeric = float("nan")
+            if (
+                isinstance(value, bool)
+                or not math.isfinite(numeric)
+                or numeric <= 0.0
+            ):
+                raise InputContractError(
+                    f"ASSET_NORMALIZED_UNION_{label}_INVALID: {record.asset_id}"
+                )
+        primitive_ranges = (
+            (
+                "ROBUST_STRAIGHT_BOUNDARY_FRACTION",
+                record.normalized_semantic_union_robust_straight_boundary_fraction,
+                0.0,
+                math.sqrt(2.0),
+            ),
+            (
+                "ORIENTED_ASPECT_RATIO",
+                record.normalized_semantic_union_oriented_aspect_ratio,
+                1.0,
+                float(record.normalized_size),
+            ),
+            (
+                "SOLIDITY",
+                record.normalized_semantic_union_solidity,
+                0.0,
+                1.0,
+            ),
+            (
+                "CONVEXITY",
+                record.normalized_semantic_union_convexity,
+                0.0,
+                1.0,
+            ),
+            (
+                "MAXIMUM_CONVEXITY_DEFECT_DEPTH_OVER_FERET",
+                record.normalized_semantic_union_maximum_convexity_defect_depth_over_feret,
+                0.0,
+                1.0,
+            ),
+        )
+        for label, value, minimum, maximum in primitive_ranges:
+            try:
+                numeric = float(value)
+            except (TypeError, ValueError):
+                numeric = float("nan")
+            if (
+                isinstance(value, bool)
+                or not math.isfinite(numeric)
+                or not minimum <= numeric <= maximum
+            ):
+                raise InputContractError(
+                    f"ASSET_NORMALIZED_UNION_{label}_INVALID: {record.asset_id}"
+                )
         tx0, ty0, tx1, ty1 = record.transfer_crop_xyxy
         if not (
             0 <= tx0 < tx1 <= record.normalized_size
@@ -339,7 +482,34 @@ def _validate_donor_asset_manifest(
             raise InputContractError(
                 f"ASSET_TRANSFER_ZOOM_INVALID: {record.asset_id}"
             )
-        if record.primary_factor == "C":
+        if record.asset_kind == "surface_atlas":
+            if (
+                record.primary_factor not in {"F", "G", "D"}
+                or not any(
+                    factor in record.semantic_factors
+                    for factor in ("F", "G", "D")
+                )
+            ):
+                raise InputContractError(
+                    f"ASSET_SURFACE_ATLAS_PRIMARY_INVALID: {record.asset_id}"
+                )
+            if (
+                not record.surface_transfer_applied
+                or record.transfer_geometry_policy_id
+                != "whole_specimen_surface_atlas_v1"
+                or record.transfer_crop_xyxy
+                != (0, 0, record.normalized_size, record.normalized_size)
+                or not math.isclose(
+                    float(record.transfer_zoom_factor),
+                    1.0,
+                    rel_tol=0.0,
+                    abs_tol=0.0,
+                )
+            ):
+                raise InputContractError(
+                    f"ASSET_SURFACE_ATLAS_POLICY_INVALID: {record.asset_id}"
+                )
+        elif record.primary_factor == "C":
             if (
                 record.surface_transfer_applied
                 or record.transfer_geometry_policy_id
@@ -381,7 +551,11 @@ def _validate_donor_asset_manifest(
             if record.primary_factor == "D"
             else (record.primary_factor,)
         )
-        if record.asset_kind not in {"factor_patch", "composite_patch"}:
+        if record.asset_kind not in {
+            "factor_patch",
+            "composite_patch",
+            "surface_atlas",
+        }:
             raise InputContractError(
                 f"ASSET_KIND_INVALID: {record.asset_id}"
             )
@@ -472,7 +646,7 @@ def _recipe_config_fingerprint(config: dict[str, Any]) -> str:
     }
     return stable_digest(
         {
-            "contract": "eafd.recipe_config.v5",
+            "contract": "eafd.recipe_config.v6",
             "config_version": config["version"],
             "seed": config["seed"],
             "harmonization": config["harmonization"],
@@ -520,7 +694,7 @@ def _composition_recipe_config_fingerprint(config: dict[str, Any]) -> str:
     }
     return stable_digest(
         {
-            "contract": "eafd.composition_recipe_config.v4",
+            "contract": "eafd.composition_recipe_config.v5",
             "config_version": config["version"],
             "seed": config["seed"],
             "harmonization": harmonization,
@@ -591,12 +765,15 @@ def _load_donor_banks(
                 "asset_config_fingerprint": manifest[
                     "asset_config_fingerprint"
                 ],
+                "surface_atlas_geometry": manifest[
+                    "surface_atlas_geometry"
+                ],
                 "asset_count": len(manifest["assets"]),
             }
         )
     donor_set_fingerprint = stable_digest(
         {
-            "contract": "eafd.donor_bank_set.v1",
+            "contract": "eafd.donor_bank_set.v2",
             "bank_fingerprints": [
                 item["bank_fingerprint"] for item in provenance
             ],
@@ -646,6 +823,290 @@ def _evaluate_result(
     )
 
 
+def _expected_surface_atlas_roi_bucket(
+    config: dict[str, Any], specimen_diameter: float
+) -> int:
+    """Mirror recipe atlas sizing through the shared deterministic resolver."""
+
+    return resolve_surface_atlas_roi_size(
+        config["synthesis"], specimen_diameter
+    )
+
+
+def _measure_retained_injected_surface_union_geometry(
+    result: dict[str, Any],
+    scoring: dict[str, Any],
+    *,
+    recipe: SampleRecipe,
+    config: dict[str, Any],
+) -> dict[str, Any]:
+    """Validate one coherent whole-specimen atlas after final scoring.
+
+    Specimen-scale F/G/D support is expected for the atlas representation and
+    must not be rejected by the legacy local-patch compactness/Feret gate.
+    Instead, this contract proves that exactly one surface atlas was mapped to
+    the recipient specimen center in the smallest bucket that covers its bbox
+    diameter, subject only to the output-size hard cap.
+    Natural F/G/D component geometry remains measured for audit only.
+    """
+
+    policy = config["synthesis"]["label_consistency"][
+        "retained_injected_surface_union_geometry"
+    ]
+    required_count = int(policy["required_surface_placement_count"])
+    maximum_center_error = float(policy["maximum_center_error_pixels"])
+    minimum_ratio = float(policy["minimum_roi_to_specimen_diameter_ratio"])
+    maximum_ratio = float(policy["maximum_roi_to_specimen_diameter_ratio"])
+    transform_policy = config["synthesis"]["placement_transform"]
+    source_domain_erosion_pixels = int(
+        transform_policy["surface_atlas_source_domain_erosion_pixels"]
+    )
+    source_domain_coverage_threshold = float(
+        transform_policy["surface_atlas_source_domain_coverage_threshold"]
+    )
+    retained = np.asarray(scoring["retained_factor_masks"], dtype=bool)
+    injected = np.asarray(result["injected_factor_visible"], dtype=bool)
+    if retained.shape != injected.shape or retained.shape[0] != len(FACTORS):
+        raise ValueError("retained and injected factor masks are incompatible")
+    surface_union = np.any(retained[1:] & injected[1:], axis=0)
+    metrics = binary_surface_shape_metrics(surface_union)
+    specimen = np.asarray(result["surface_mask"], dtype=bool)
+    specimen_pixel_count = int(np.count_nonzero(specimen))
+    if specimen_pixel_count <= 0:
+        raise ValueError("surface mask must contain specimen pixels")
+    ys, xs = np.nonzero(specimen)
+    x_min, x_max = int(xs.min()), int(xs.max())
+    y_min, y_max = int(ys.min()), int(ys.max())
+    specimen_center_x = (x_min + x_max) * 0.5
+    specimen_center_y = (y_min + y_max) * 0.5
+    specimen_diameter = max(x_max - x_min + 1, y_max - y_min + 1)
+    height, width = specimen.shape
+    surface_placements = [
+        placement
+        for placement in recipe.placements
+        if placement.target_factor in {"F", "G", "D"}
+    ]
+    applicable = recipe.retention_target.surface_factor is not None
+    failure_reasons: list[str] = []
+    atlas_center_x: float | None = None
+    atlas_center_y: float | None = None
+    atlas_requested_center_x: float | None = None
+    atlas_requested_center_y: float | None = None
+    atlas_rotation_canvas_size: int | None = None
+    center_error: float | None = None
+    atlas_roi_size: int | None = None
+    roi_to_specimen_ratio: float | None = None
+    expected_roi_bucket: int | None = None
+    atlas_semantic_factors: list[str] = []
+    atlas_domain_coverage_by_placement: list[dict[str, Any]] = []
+    atlas_uncovered_pixel_count: int | None = None
+    atlas_uncovered_fraction: float | None = None
+    if not applicable:
+        if surface_placements:
+            failure_reasons.append("unexpected_surface_placement")
+    else:
+        if len(surface_placements) != required_count:
+            failure_reasons.append("surface_atlas_placement_count_mismatch")
+        if any(
+            placement.asset_kind != "surface_atlas"
+            for placement in surface_placements
+        ):
+            failure_reasons.append("surface_placement_is_not_atlas")
+        if metrics["surface_pixel_count"] <= 0:
+            failure_reasons.append("surface_union_empty")
+        if len(surface_placements) == 1:
+            placement = surface_placements[0]
+            atlas_roi_size = int(placement.roi_size)
+            atlas_rotation_canvas_size = _lossless_rotation_canvas_size(
+                atlas_roi_size,
+                guard_pixels=int(transform_policy["canvas_guard_pixels"]),
+            )
+            _, atlas_center_x, atlas_requested_center_x = (
+                _centered_canvas_axis_placement(
+                    placement.center_x_fraction,
+                    width,
+                    atlas_rotation_canvas_size,
+                )
+            )
+            _, atlas_center_y, atlas_requested_center_y = (
+                _centered_canvas_axis_placement(
+                    placement.center_y_fraction,
+                    height,
+                    atlas_rotation_canvas_size,
+                )
+            )
+            center_error = math.hypot(
+                atlas_center_x - specimen_center_x,
+                atlas_center_y - specimen_center_y,
+            )
+            if center_error > maximum_center_error:
+                failure_reasons.append("surface_atlas_center_mismatch")
+            roi_to_specimen_ratio = atlas_roi_size / float(specimen_diameter)
+            if not minimum_ratio <= roi_to_specimen_ratio <= maximum_ratio:
+                failure_reasons.append("surface_atlas_scale_ratio_out_of_bounds")
+            expected_roi_bucket = _expected_surface_atlas_roi_bucket(
+                config, float(specimen_diameter)
+            )
+            if atlas_roi_size != expected_roi_bucket:
+                failure_reasons.append("surface_atlas_roi_bucket_mismatch")
+            atlas_semantic_factors = list(placement.semantic_factors)
+            target_factor = str(recipe.retention_target.surface_factor)
+            if target_factor not in placement.semantic_factors:
+                failure_reasons.append("surface_atlas_target_factor_missing")
+            if (
+                recipe.retention_target.profile == "C_WITH_SURFACE"
+                and "C" not in placement.semantic_factors
+            ):
+                failure_reasons.append("surface_atlas_c_companion_missing")
+            if (
+                recipe.retention_target.profile == "SURFACE_ONLY"
+                and "C" in placement.semantic_factors
+            ):
+                failure_reasons.append("surface_only_atlas_contains_c")
+        transformed_domains = result.get(
+            "transformed_source_specimen_domains"
+        )
+        transformed_domain_present = result.get(
+            "transformed_source_specimen_domain_present"
+        )
+        domains_valid = bool(
+            isinstance(transformed_domains, np.ndarray)
+            and transformed_domains.dtype == np.bool_
+            and transformed_domains.ndim == 3
+            and transformed_domains.shape[1:] == specimen.shape
+            and isinstance(transformed_domain_present, np.ndarray)
+            and transformed_domain_present.dtype == np.bool_
+            and transformed_domain_present.ndim == 1
+            and transformed_domain_present.shape[0]
+            == transformed_domains.shape[0]
+        )
+        atlas_uncovered_counts: list[int] = []
+        for slot, placement in enumerate(recipe.placements):
+            if (
+                placement.target_factor not in {"F", "G", "D"}
+                or placement.asset_kind != "surface_atlas"
+            ):
+                # C-only/local patches do not carry a specimen-scale domain
+                # and therefore never participate in this gate.
+                continue
+            coverage: dict[str, Any] = {
+                "placement_slot": slot,
+                "asset_id": placement.asset_id,
+                "asset_kind": placement.asset_kind,
+                "source_specimen_domain_erosion_pixels": (
+                    source_domain_erosion_pixels
+                ),
+                "transformed_domain_coverage_threshold": (
+                    source_domain_coverage_threshold
+                ),
+                "metadata_present": False,
+                "transformed_source_domain_pixel_count": None,
+                "transformed_source_domain_pixel_count_within_recipient_surface": None,
+                "recipient_surface_pixel_count": specimen_pixel_count,
+                "recipient_surface_uncovered_pixel_count": None,
+                "recipient_surface_uncovered_fraction": None,
+                "accepted": False,
+            }
+            if (
+                domains_valid
+                and slot < int(transformed_domains.shape[0])
+                and bool(transformed_domain_present[slot])
+            ):
+                domain = np.asarray(
+                    transformed_domains[slot], dtype=bool
+                )
+                uncovered = specimen & ~domain
+                uncovered_count = int(np.count_nonzero(uncovered))
+                uncovered_fraction = uncovered_count / float(
+                    specimen_pixel_count
+                )
+                atlas_uncovered_counts.append(uncovered_count)
+                coverage.update(
+                    {
+                        "metadata_present": True,
+                        "transformed_source_domain_pixel_count": int(
+                            np.count_nonzero(domain)
+                        ),
+                        "transformed_source_domain_pixel_count_within_recipient_surface": int(
+                            np.count_nonzero(domain & specimen)
+                        ),
+                        "recipient_surface_uncovered_pixel_count": (
+                            uncovered_count
+                        ),
+                        "recipient_surface_uncovered_fraction": (
+                            uncovered_fraction
+                        ),
+                        "accepted": uncovered_count == 0,
+                    }
+                )
+                if uncovered_count:
+                    failure_reasons.append(
+                        "surface_atlas_source_domain_does_not_cover_recipient"
+                    )
+            else:
+                failure_reasons.append(
+                    "surface_atlas_source_domain_metadata_missing"
+                )
+            atlas_domain_coverage_by_placement.append(coverage)
+        if atlas_uncovered_counts:
+            atlas_uncovered_pixel_count = max(atlas_uncovered_counts)
+            atlas_uncovered_fraction = atlas_uncovered_pixel_count / float(
+                specimen_pixel_count
+            )
+    failure_reasons = list(dict.fromkeys(failure_reasons))
+    accepted = not failure_reasons
+    return {
+        "policy_id": policy["policy_id"],
+        "reference": "retained_intersection_injected_F_union_G_union_D",
+        "applicable": applicable,
+        "required_surface_placement_count": required_count,
+        "observed_surface_placement_count": len(surface_placements),
+        "surface_placement_asset_kinds": [
+            placement.asset_kind for placement in surface_placements
+        ],
+        "specimen_pixel_count": specimen_pixel_count,
+        "specimen_bbox_xyxy": [x_min, y_min, x_max + 1, y_max + 1],
+        "specimen_bbox_center_xy": [specimen_center_x, specimen_center_y],
+        "specimen_bbox_diameter_pixels": specimen_diameter,
+        "surface_atlas_center_xy": (
+            [atlas_center_x, atlas_center_y]
+            if atlas_center_x is not None and atlas_center_y is not None
+            else None
+        ),
+        "surface_atlas_requested_center_xy": (
+            [atlas_requested_center_x, atlas_requested_center_y]
+            if atlas_requested_center_x is not None
+            and atlas_requested_center_y is not None
+            else None
+        ),
+        "surface_atlas_center_error_pixels": center_error,
+        "surface_atlas_rotation_canvas_size": atlas_rotation_canvas_size,
+        "surface_atlas_roi_size": atlas_roi_size,
+        "expected_surface_atlas_roi_bucket": expected_roi_bucket,
+        "surface_atlas_roi_to_specimen_diameter_ratio": (
+            roi_to_specimen_ratio
+        ),
+        "surface_atlas_semantic_factors": atlas_semantic_factors,
+        "surface_atlas_source_domain_coverage_by_placement": (
+            atlas_domain_coverage_by_placement
+        ),
+        "surface_atlas_recipient_surface_uncovered_pixel_count": (
+            atlas_uncovered_pixel_count
+        ),
+        "surface_atlas_recipient_surface_uncovered_fraction": (
+            atlas_uncovered_fraction
+        ),
+        "configured_alignment_bounds": {
+            "maximum_center_error_pixels": maximum_center_error,
+            "minimum_roi_to_specimen_diameter_ratio": minimum_ratio,
+            "maximum_roi_to_specimen_diameter_ratio": maximum_ratio,
+        },
+        **metrics,
+        "failure_reasons": failure_reasons,
+        "accepted": accepted,
+    }
+
+
 def _compose_batch(
     recipes: list[SampleRecipe],
     *,
@@ -665,11 +1126,32 @@ def _compose_batch(
         )
         for index, recipe in enumerate(recipes)
     )
+    surface_union_geometry = tuple(
+        _measure_retained_injected_surface_union_geometry(
+            {key: value[index] for key, value in outputs.items()},
+            scoring_results[index],
+            recipe=recipe,
+            config=compositor.config,
+        )
+        for index, recipe in enumerate(recipes)
+    )
+    preobservation_appearance_support = (
+        compositor.measure_preobservation_appearance_support(
+            composite,
+            scoring_results,
+        )
+    )
     rgb, luminance_metadata = compositor.finalize(
         composite, scoring_results
     )
     outputs["rgb"] = rgb.detach().cpu().permute(0, 2, 3, 1).numpy()
     outputs["scoring"] = scoring_results
+    outputs["preobservation_appearance_support"] = (
+        preobservation_appearance_support
+    )
+    outputs["retained_injected_surface_union_geometry"] = (
+        surface_union_geometry
+    )
     outputs["local_luminance_auxiliary"] = luminance_metadata
     return outputs
 
@@ -703,10 +1185,59 @@ def _retained_injected_factor_pixel_counts(
     }
 
 
+def _linear_percentile(values: Sequence[float], fraction: float) -> float | None:
+    """Return a deterministic linearly interpolated percentile."""
+
+    if not values:
+        return None
+    ordered = sorted(float(value) for value in values)
+    position = (len(ordered) - 1) * float(fraction)
+    lower = int(math.floor(position))
+    upper = int(math.ceil(position))
+    if lower == upper:
+        return ordered[lower]
+    weight = position - lower
+    return ordered[lower] * (1.0 - weight) + ordered[upper] * weight
+
+
+def _surface_magnification_summary(
+    values: Sequence[float],
+    *,
+    configured_cap: float,
+) -> dict[str, int | float | None]:
+    ordered = sorted(float(value) for value in values)
+    return {
+        "count": len(ordered),
+        "min": ordered[0] if ordered else None,
+        "mean": math.fsum(ordered) / len(ordered) if ordered else None,
+        "p50": _linear_percentile(ordered, 0.50),
+        "p95": _linear_percentile(ordered, 0.95),
+        "max": ordered[-1] if ordered else None,
+        "configured_cap": float(configured_cap),
+        "cap_exceeded_count": sum(
+            value > float(configured_cap) for value in ordered
+        ),
+    }
+
+
+def _distribution_summary(
+    values: Sequence[float],
+) -> dict[str, int | float | None]:
+    ordered = sorted(float(value) for value in values)
+    return {
+        "count": len(ordered),
+        "min": ordered[0] if ordered else None,
+        "p05": _linear_percentile(ordered, 0.05),
+        "p50": _linear_percentile(ordered, 0.50),
+        "p95": _linear_percentile(ordered, 0.95),
+        "max": ordered[-1] if ordered else None,
+    }
+
+
 def _inject_result_acceptance(
     recipe: SampleRecipe, result: dict[str, Any]
 ) -> tuple[bool, dict[str, Any]]:
-    """Evaluate the fixed retention target against injected evidence only."""
+    """Evaluate retention, appearance integrity, and final surface geometry."""
 
     scoring = result["scoring"]
     injected = np.asarray(result["injected_factor_visible"], dtype=bool)
@@ -723,6 +1254,49 @@ def _inject_result_acceptance(
         if retained_counts[factor] > 0
     ]
     invalid_target = target.profile == "NO_INJECTION"
+    appearance_support = result.get("preobservation_appearance_support")
+    appearance_support_valid = bool(
+        isinstance(appearance_support, dict)
+        and appearance_support.get("accepted") is True
+    )
+    appearance_failure_reasons = (
+        list(appearance_support.get("failure_reasons", ()))
+        if isinstance(appearance_support, dict)
+        else ["appearance_support_metadata_missing"]
+    )
+    local_luminance_metadata = result.get("local_luminance_auxiliary")
+    retained_clip = (
+        local_luminance_metadata.get("retained_eafd_appearance_clip")
+        if isinstance(local_luminance_metadata, dict)
+        else None
+    )
+    recipient_feather = (
+        retained_clip.get("recipient_surface_boundary_feather")
+        if isinstance(retained_clip, dict)
+        else None
+    )
+    postseal_appearance_valid = bool(
+        isinstance(recipient_feather, dict)
+        and recipient_feather.get("accepted") is True
+    )
+    postseal_failure_reasons = (
+        list(recipient_feather.get("failure_reasons", ()))
+        if isinstance(recipient_feather, dict)
+        else ["postseal_appearance_support_metadata_missing"]
+    )
+    appearance_failure_reasons.extend(postseal_failure_reasons)
+    surface_geometry = result.get(
+        "retained_injected_surface_union_geometry"
+    )
+    surface_geometry_valid = bool(
+        isinstance(surface_geometry, dict)
+        and surface_geometry.get("accepted") is True
+    )
+    surface_geometry_failure_reasons = (
+        list(surface_geometry.get("failure_reasons", ()))
+        if isinstance(surface_geometry, dict)
+        else ["surface_union_geometry_metadata_missing"]
+    )
     base_label_valid = bool(
         recipe.placements
         and injected.any()
@@ -734,6 +1308,9 @@ def _inject_result_acceptance(
         and not invalid_target
         and not missing
         and not forbidden
+        and appearance_support_valid
+        and postseal_appearance_valid
+        and surface_geometry_valid
     )
     return accepted, {
         "retention_target_satisfied": accepted,
@@ -745,6 +1322,20 @@ def _inject_result_acceptance(
         "present_forbidden_factors": forbidden,
         "base_label_valid": base_label_valid,
         "invalid_target_for_inject": invalid_target,
+        "preobservation_appearance_support_valid": (
+            appearance_support_valid
+        ),
+        "appearance_failure_reasons": appearance_failure_reasons,
+        "preobservation_appearance_support": appearance_support,
+        "postseal_appearance_support_valid": postseal_appearance_valid,
+        "recipient_surface_boundary_feather": recipient_feather,
+        "retained_injected_surface_union_geometry_valid": (
+            surface_geometry_valid
+        ),
+        "surface_geometry_failure_reasons": (
+            surface_geometry_failure_reasons
+        ),
+        "retained_injected_surface_union_geometry": surface_geometry,
     }
 
 
@@ -779,6 +1370,9 @@ def _resolve_label_consistent_batch(
         sampler.sample(index) for index in indices
     ]
     results_by_position: list[dict[str, Any] | None] = [None] * len(indices)
+    attempt_histories_by_position: list[list[dict[str, Any]]] = [
+        [] for _ in indices
+    ]
     pending = list(range(len(indices)))
 
     while pending:
@@ -799,18 +1393,29 @@ def _resolve_label_consistent_batch(
         for batch_position, original_position in enumerate(pending):
             recipe = concrete_recipes[batch_position]
             result = _result_at(outputs, batch_position)
-            accepted = recipe.synthesis_mode == "no_injection" or (
-                recipe.synthesis_mode == "inject"
-                and _inject_result_is_accepted(recipe, result)
-            )
+            if recipe.synthesis_mode == "no_injection":
+                accepted = True
+                acceptance: dict[str, Any] | None = None
+            else:
+                accepted, acceptance = _inject_result_acceptance(
+                    recipe, result
+                )
+                attempt_histories_by_position[original_position].append(
+                    {"attempt": int(recipe.attempt), **acceptance}
+                )
             if accepted:
-                results_by_position[original_position] = result
+                accepted_result = dict(result)
+                accepted_result["label_consistency_attempt_history"] = tuple(
+                    attempt_histories_by_position[original_position]
+                )
+                results_by_position[original_position] = accepted_result
                 continue
 
             next_attempt = int(recipe.attempt) + 1
             if next_attempt >= max_inject_attempts:
                 scoring = result["scoring"]
-                _, acceptance = _inject_result_acceptance(recipe, result)
+                if acceptance is None:  # pragma: no cover
+                    _, acceptance = _inject_result_acceptance(recipe, result)
                 diagnostic = {
                     "synthetic_id": recipe.synthetic_id,
                     "synthetic_index": recipe.synthetic_index,
@@ -946,7 +1551,7 @@ def generate_dataset(
     )
     synthesis_namespace_fingerprint = stable_digest(
         {
-            "contract": "eafd.synthesis_namespace.v6",
+            "contract": "eafd.synthesis_namespace.v7",
             "background_dataset_fingerprint": background_dataset_fingerprint,
             "donor_bank_set_fingerprint": donor_bank_set_fingerprint,
             "recipe_config_fingerprint": recipe_config_fingerprint,
@@ -954,7 +1559,7 @@ def generate_dataset(
     )
     sampling_namespace_fingerprint = stable_digest(
         {
-            "contract": "eafd.composition_sampling_namespace.v4",
+            "contract": "eafd.composition_sampling_namespace.v5",
             "background_dataset_fingerprint": background_dataset_fingerprint,
             "donor_bank_set_fingerprint": donor_bank_set_fingerprint,
             "composition_recipe_config_fingerprint": (
@@ -1017,6 +1622,12 @@ def generate_dataset(
     label_consistency_policy = dict(
         config["synthesis"]["label_consistency"]
     )
+    placement_transform_policy = copy.deepcopy(
+        config["synthesis"]["placement_transform"]
+    )
+    placement_transform_policy_fingerprint = stable_digest(
+        placement_transform_policy
+    )
     maximum_inject_attempts = int(
         label_consistency_policy["max_inject_attempts"]
     )
@@ -1030,12 +1641,41 @@ def generate_dataset(
     retention_target_surface_factor_counts: Counter[str] = Counter()
     accepted_placement_count_by_profile: Counter[tuple[str, int]] = Counter()
     accepted_surface_roi_size_counts: Counter[int] = Counter()
+    accepted_surface_effective_linear_magnifications: list[float] = []
+    accepted_surface_atlas_center_errors: list[float] = []
+    accepted_surface_atlas_roi_to_specimen_ratios: list[float] = []
+    accepted_surface_atlas_uncovered_pixel_counts: list[float] = []
+    accepted_surface_atlas_uncovered_fractions: list[float] = []
     accepted_surface_slot_count = 0
-    accepted_surface_periphery_slot_count = 0
-    c_surface_spatial_coupling_applied_count = 0
     retained_injected_pattern_counts: Counter[str] = Counter()
     retried_sample_count = 0
     rejected_attempt_count = 0
+    appearance_support_rejection_counts: Counter[str] = Counter()
+    surface_geometry_rejection_counts: Counter[str] = Counter()
+    accepted_eafd_delta_e_support_fractions: list[float] = []
+    accepted_eafd_delta_e_support_by_level: dict[str, list[float]] = {
+        level: [] for level in ("L", "M", "H")
+    }
+    accepted_eafd_delta_e_support_by_profile: dict[str, list[float]] = (
+        defaultdict(list)
+    )
+    accepted_factor_strength_support_fractions: dict[str, list[float]] = {
+        factor: [] for factor in FACTORS
+    }
+    accepted_factor_delta_e_support_fractions: dict[str, list[float]] = {
+        factor: [] for factor in FACTORS
+    }
+    accepted_postseal_eafd_delta_e_support_fractions: list[float] = []
+    accepted_postseal_eafd_delta_e_support_by_level: dict[
+        str, list[float]
+    ] = {level: [] for level in ("L", "M", "H")}
+    accepted_postseal_eafd_delta_e_support_by_profile: dict[
+        str, list[float]
+    ] = defaultdict(list)
+    accepted_postseal_factor_delta_e_support_fractions: dict[
+        str, list[float]
+    ] = {factor: [] for factor in FACTORS}
+    accepted_surface_union_feret_fractions: list[float] = []
     retained_injected_pixel_count = 0
     clipped_unretained_injected_pixel_count = 0
     post_observation_preseal_outside_pixel_count = 0
@@ -1123,6 +1763,146 @@ def generate_dataset(
             )
             eafd_level = scoring["eafd_level"]
             level_counts[eafd_level or "omitted_below_0.25"] += 1
+            attempt_history = tuple(
+                result.get("label_consistency_attempt_history", ())
+            )
+            sample_appearance_rejection_counts: Counter[str] = Counter()
+            sample_surface_geometry_rejection_counts: Counter[str] = Counter()
+            for attempt_status in attempt_history:
+                if attempt_status.get("retention_target_satisfied") is True:
+                    continue
+                for reason in attempt_status.get(
+                    "appearance_failure_reasons", ()
+                ):
+                    sample_appearance_rejection_counts[str(reason)] += 1
+                    appearance_support_rejection_counts[str(reason)] += 1
+                for reason in attempt_status.get(
+                    "surface_geometry_failure_reasons", ()
+                ):
+                    sample_surface_geometry_rejection_counts[str(reason)] += 1
+                    surface_geometry_rejection_counts[str(reason)] += 1
+            appearance_support = result[
+                "preobservation_appearance_support"
+            ]
+            postseal_appearance_support = clip_metadata.get(
+                "recipient_surface_boundary_feather"
+            )
+            if not isinstance(postseal_appearance_support, dict):
+                raise RuntimeError(
+                    "postseal appearance support metadata is missing: "
+                    f"{recipe.synthetic_id}"
+                )
+            surface_union_geometry = result[
+                "retained_injected_surface_union_geometry"
+            ]
+            if recipe.synthesis_mode == "inject":
+                if appearance_support.get("accepted") is not True:
+                    raise RuntimeError(
+                        "accepted appearance support is unsatisfied: "
+                        f"{recipe.synthetic_id}"
+                    )
+                delta_e_support_fraction = appearance_support["delta_e"][
+                    "support_fraction"
+                ]
+                if delta_e_support_fraction is None:  # pragma: no cover
+                    raise RuntimeError("accepted injection has empty EAFD support")
+                accepted_eafd_delta_e_support_fractions.append(
+                    float(delta_e_support_fraction)
+                )
+                accepted_eafd_delta_e_support_by_level[str(eafd_level)].append(
+                    float(delta_e_support_fraction)
+                )
+                accepted_eafd_delta_e_support_by_profile[
+                    recipe.retention_target.profile
+                ].append(float(delta_e_support_fraction))
+                for factor in FACTORS:
+                    factor_support = appearance_support[
+                        "factor_blend_support"
+                    ]["factors"][factor]
+                    if factor_support["support_fraction"] is not None:
+                        accepted_factor_strength_support_fractions[
+                            factor
+                        ].append(float(factor_support["support_fraction"]))
+                    factor_delta_e_support = appearance_support[
+                        "factor_delta_e_support"
+                    ]["factors"][factor]
+                    if factor_delta_e_support["support_fraction"] is not None:
+                        accepted_factor_delta_e_support_fractions[
+                            factor
+                        ].append(
+                            float(factor_delta_e_support["support_fraction"])
+                        )
+                if postseal_appearance_support.get("accepted") is not True:
+                    raise RuntimeError(
+                        "accepted postseal appearance support is unsatisfied: "
+                        f"{recipe.synthetic_id}"
+                    )
+                postseal_delta_e = postseal_appearance_support[
+                    "postseal_8bit_delta_e"
+                ]
+                postseal_support_fraction = postseal_delta_e["support_fraction"]
+                if postseal_support_fraction is None:  # pragma: no cover
+                    raise RuntimeError(
+                        "accepted injection has empty postseal EAFD support"
+                    )
+                accepted_postseal_eafd_delta_e_support_fractions.append(
+                    float(postseal_support_fraction)
+                )
+                accepted_postseal_eafd_delta_e_support_by_level[
+                    str(eafd_level)
+                ].append(float(postseal_support_fraction))
+                accepted_postseal_eafd_delta_e_support_by_profile[
+                    recipe.retention_target.profile
+                ].append(float(postseal_support_fraction))
+                for factor in FACTORS:
+                    factor_postseal_support = postseal_delta_e["factors"][factor][
+                        "support_fraction"
+                    ]
+                    if factor_postseal_support is not None:
+                        accepted_postseal_factor_delta_e_support_fractions[
+                            factor
+                        ].append(float(factor_postseal_support))
+                if surface_union_geometry.get("accepted") is not True:
+                    raise RuntimeError(
+                        "accepted surface-union geometry is unsatisfied: "
+                        f"{recipe.synthetic_id}"
+                    )
+                if surface_union_geometry.get("applicable") is True:
+                    accepted_surface_union_feret_fractions.append(
+                        float(
+                            surface_union_geometry[
+                                "maximum_component_feret_fraction_output_diagonal"
+                            ]
+                        )
+                    )
+                    center_error = surface_union_geometry.get(
+                        "surface_atlas_center_error_pixels"
+                    )
+                    if center_error is not None:
+                        accepted_surface_atlas_center_errors.append(
+                            float(center_error)
+                        )
+                    atlas_ratio = surface_union_geometry.get(
+                        "surface_atlas_roi_to_specimen_diameter_ratio"
+                    )
+                    if atlas_ratio is not None:
+                        accepted_surface_atlas_roi_to_specimen_ratios.append(
+                            float(atlas_ratio)
+                        )
+                    uncovered_count = surface_union_geometry.get(
+                        "surface_atlas_recipient_surface_uncovered_pixel_count"
+                    )
+                    if uncovered_count is not None:
+                        accepted_surface_atlas_uncovered_pixel_counts.append(
+                            float(uncovered_count)
+                        )
+                    uncovered_fraction = surface_union_geometry.get(
+                        "surface_atlas_recipient_surface_uncovered_fraction"
+                    )
+                    if uncovered_fraction is not None:
+                        accepted_surface_atlas_uncovered_fractions.append(
+                            float(uncovered_fraction)
+                        )
             background_usage_by_sample_id[recipe.background_sample_id] += 1
             accepted_attempt_histogram[int(recipe.attempt)] += 1
             accepted_attempt_histogram_by_profile[
@@ -1140,16 +1920,35 @@ def generate_dataset(
                 if placement.target_factor in {"F", "G", "D"}
             ]
             accepted_surface_slot_count += len(accepted_surface_placements)
-            accepted_surface_periphery_slot_count += int(
-                recipe.surface_periphery_slot_count
-            )
-            c_surface_spatial_coupling_applied_count += int(
-                recipe.c_surface_spatial_coupling_applied
-            )
             accepted_surface_roi_size_counts.update(
                 placement.roi_size
                 for placement in accepted_surface_placements
             )
+            for placement in accepted_surface_placements:
+                asset = sampler.assets_by_id[placement.asset_id]
+                if asset.asset_kind == "surface_atlas":
+                    continue
+                maximum_surface_magnification = float(
+                    config["synthesis"]["retention_targets"][
+                        "surface_asset_maximum_effective_linear_magnification"
+                    ]
+                )
+                effective_magnification = (
+                    sampler._surface_effective_linear_magnification(
+                        asset,
+                        int(placement.roi_size),
+                    )
+                )
+                if effective_magnification > maximum_surface_magnification:
+                    raise InputContractError(
+                        "SURFACE_EFFECTIVE_LINEAR_MAGNIFICATION_CAP_EXCEEDED: "
+                        f"{recipe.synthetic_id}/{placement.asset_id}/"
+                        f"{effective_magnification:.12g}>"
+                        f"{maximum_surface_magnification:.12g}"
+                    )
+                accepted_surface_effective_linear_magnifications.append(
+                    effective_magnification
+                )
             if recipe.retention_target.surface_factor is not None:
                 retention_target_surface_factor_counts[
                     recipe.retention_target.surface_factor
@@ -1193,7 +1992,7 @@ def generate_dataset(
                         (placement.donor_bank_id, factor)
                     ] += 1
             record = {
-                "schema_version": "eafd.synthetic_record.v7",
+                "schema_version": "eafd.synthetic_record.v10",
                 "synthetic_id": recipe.synthetic_id,
                 "synthetic_index": synthetic_index,
                 "background_sample_id": recipe.background_sample_id,
@@ -1210,6 +2009,29 @@ def generate_dataset(
                     else "annotated_damage_present"
                 ),
                 "synthesis_mode": recipe.synthesis_mode,
+                "placement_transform": {
+                    "policy": placement_transform_policy,
+                    "policy_fingerprint": (
+                        placement_transform_policy_fingerprint
+                    ),
+                    "placement_rotation_canvas_sizes": [
+                        {
+                            "z_order": int(placement.z_order),
+                            "nominal_roi_size": int(placement.roi_size),
+                            "rotation_canvas_size": (
+                                _lossless_rotation_canvas_size(
+                                    int(placement.roi_size),
+                                    guard_pixels=int(
+                                        placement_transform_policy[
+                                            "canvas_guard_pixels"
+                                        ]
+                                    ),
+                                )
+                            ),
+                        }
+                        for placement in recipe.placements
+                    ],
+                },
                 "retention_target": recipe.retention_target.to_dict(),
                 "background_schedule_policy_id": (
                     background_schedule_policy_id
@@ -1228,6 +2050,14 @@ def generate_dataset(
                     "accepted_attempt": int(recipe.attempt),
                     "attempts_evaluated": int(recipe.attempt) + 1,
                     "rejected_attempt_count": int(recipe.attempt),
+                    "appearance_rejection_reason_counts": dict(
+                        sorted(sample_appearance_rejection_counts.items())
+                    ),
+                    "surface_geometry_rejection_reason_counts": dict(
+                        sorted(
+                            sample_surface_geometry_rejection_counts.items()
+                        )
+                    ),
                     "retained_injected_pixel_count": (
                         retained_injected_pixels
                     ),
@@ -1244,6 +2074,15 @@ def generate_dataset(
                     ),
                     "post_observation_postseal_outside_retained_eafd_pixel_count": (
                         postseal_count
+                    ),
+                    "preobservation_appearance_support": (
+                        appearance_support
+                    ),
+                    "postseal_appearance_support": (
+                        postseal_appearance_support
+                    ),
+                    "retained_injected_surface_union_geometry": (
+                        surface_union_geometry
                     ),
                 },
                 "factor_scores": scoring["factor_scores"],
@@ -1313,7 +2152,7 @@ def generate_dataset(
                 raise
 
     summary = {
-        "schema_version": "eafd.synthesis_run_summary.v7",
+        "schema_version": "eafd.synthesis_run_summary.v10",
         "background_manifest_schema_version": background["schema_version"],
         "background_manifest_sha256": background_manifest_sha256,
         "background_dataset_fingerprint": background_dataset_fingerprint,
@@ -1368,6 +2207,10 @@ def generate_dataset(
         "run_seed": int(config["seed"]),
         "run_config_fingerprint": stable_digest(config),
         "run_config": config,
+        "placement_transform": {
+            "policy": placement_transform_policy,
+            "policy_fingerprint": placement_transform_policy_fingerprint,
+        },
         "surface_asset_geometry": sampler.surface_asset_geometry_summary,
         "eafd_level_counts": dict(sorted(level_counts.items())),
         "scoring_policy": dict(config["scoring"]),
@@ -1409,6 +2252,92 @@ def generate_dataset(
             },
             "retried_sample_count": retried_sample_count,
             "rejected_attempt_count": rejected_attempt_count,
+            "appearance_support_rejection_reason_counts": dict(
+                sorted(appearance_support_rejection_counts.items())
+            ),
+            "surface_geometry_rejection_reason_counts": dict(
+                sorted(surface_geometry_rejection_counts.items())
+            ),
+            "accepted_preobservation_appearance_support": {
+                "eafd_delta_e_support_fraction": _distribution_summary(
+                    accepted_eafd_delta_e_support_fractions
+                ),
+                "eafd_delta_e_support_fraction_by_level": {
+                    level: _distribution_summary(
+                        accepted_eafd_delta_e_support_by_level[level]
+                    )
+                    for level in ("L", "M", "H")
+                },
+                "eafd_delta_e_support_fraction_by_profile": {
+                    profile: _distribution_summary(values)
+                    for profile, values in sorted(
+                        accepted_eafd_delta_e_support_by_profile.items()
+                    )
+                },
+                "factor_strength_support_fraction": {
+                    factor: _distribution_summary(
+                        accepted_factor_strength_support_fractions[factor]
+                    )
+                    for factor in FACTORS
+                },
+                "factor_delta_e_support_fraction": {
+                    factor: _distribution_summary(
+                        accepted_factor_delta_e_support_fractions[factor]
+                    )
+                    for factor in FACTORS
+                },
+            },
+            "accepted_postseal_appearance_support": {
+                "reference": "final_written_8bit_rgb_vs_observed_clean_background",
+                "eafd_delta_e_support_fraction": _distribution_summary(
+                    accepted_postseal_eafd_delta_e_support_fractions
+                ),
+                "eafd_delta_e_support_fraction_by_level": {
+                    level: _distribution_summary(
+                        accepted_postseal_eafd_delta_e_support_by_level[level]
+                    )
+                    for level in ("L", "M", "H")
+                },
+                "eafd_delta_e_support_fraction_by_profile": {
+                    profile: _distribution_summary(values)
+                    for profile, values in sorted(
+                        accepted_postseal_eafd_delta_e_support_by_profile.items()
+                    )
+                },
+                "factor_delta_e_support_fraction": {
+                    factor: _distribution_summary(
+                        accepted_postseal_factor_delta_e_support_fractions[factor]
+                    )
+                    for factor in FACTORS
+                },
+            },
+            "accepted_retained_injected_surface_union_geometry": {
+                "maximum_component_feret_fraction_output_diagonal": (
+                    _distribution_summary(
+                        accepted_surface_union_feret_fractions
+                    )
+                ),
+                "surface_atlas_center_error_pixels": (
+                    _distribution_summary(
+                        accepted_surface_atlas_center_errors
+                    )
+                ),
+                "surface_atlas_roi_to_specimen_diameter_ratio": (
+                    _distribution_summary(
+                        accepted_surface_atlas_roi_to_specimen_ratios
+                    )
+                ),
+                "surface_atlas_recipient_surface_uncovered_pixel_count": (
+                    _distribution_summary(
+                        accepted_surface_atlas_uncovered_pixel_counts
+                    )
+                ),
+                "surface_atlas_recipient_surface_uncovered_fraction": (
+                    _distribution_summary(
+                        accepted_surface_atlas_uncovered_fractions
+                    )
+                ),
+            },
             "maximum_accepted_attempt": max(
                 accepted_attempt_histogram, default=0
             ),
@@ -1427,20 +2356,21 @@ def generate_dataset(
         },
         "placement_geometry": {
             "policy": {
-                key: copy.deepcopy(
-                    config["synthesis"]["retention_targets"][key]
-                )
-                for key in (
-                    "asset_count_by_profile",
-                    "surface_target_scale_fractions",
-                    "surface_target_scale_probabilities",
-                    "surface_target_minimum_total_roi_area_fraction_by_factor",
-                    "surface_target_minimum_center_distance_fraction",
-                    "surface_target_periphery_probability",
-                    "surface_target_periphery_band_fraction",
-                    "c_surface_spatial_coupling_probability",
-                    "c_surface_spatial_coupling_distance_fraction",
-                )
+                "surface_asset_locality_policy_id": config["synthesis"]
+                ["retention_targets"]["surface_asset_locality_policy_id"],
+                "surface_atlas_center_policy_id": (
+                    "recipient_specimen_bbox_center_parity_aware_v2"
+                ),
+                "surface_atlas_roi_policy_id": (
+                    "overscanned_smallest_covering_bucket_for_recipient_specimen_bbox_v1"
+                ),
+                "asset_count_by_profile": copy.deepcopy(
+                    config["synthesis"]["retention_targets"]
+                    ["asset_count_by_profile"]
+                ),
+                "placement_transform_policy_id": (
+                    placement_transform_policy["policy_id"]
+                ),
             },
             "accepted_placement_count_by_profile": {
                 profile: {
@@ -1464,11 +2394,36 @@ def generate_dataset(
                 )
             },
             "accepted_surface_slot_count": accepted_surface_slot_count,
-            "accepted_surface_periphery_slot_count": (
-                accepted_surface_periphery_slot_count
+            "accepted_surface_effective_linear_magnification": (
+                {
+                    "scope": "legacy_local_surface_assets_only",
+                    **_surface_magnification_summary(
+                        accepted_surface_effective_linear_magnifications,
+                        configured_cap=float(
+                            config["synthesis"]["retention_targets"][
+                                "surface_asset_maximum_effective_linear_magnification"
+                            ]
+                        ),
+                    ),
+                }
             ),
-            "c_surface_spatial_coupling_applied_count": (
-                c_surface_spatial_coupling_applied_count
+            "accepted_surface_atlas_center_error_pixels": (
+                _distribution_summary(accepted_surface_atlas_center_errors)
+            ),
+            "accepted_surface_atlas_roi_to_specimen_diameter_ratio": (
+                _distribution_summary(
+                    accepted_surface_atlas_roi_to_specimen_ratios
+                )
+            ),
+            "accepted_surface_atlas_recipient_surface_uncovered_pixel_count": (
+                _distribution_summary(
+                    accepted_surface_atlas_uncovered_pixel_counts
+                )
+            ),
+            "accepted_surface_atlas_recipient_surface_uncovered_fraction": (
+                _distribution_summary(
+                    accepted_surface_atlas_uncovered_fractions
+                )
             ),
         },
         "local_luminance_auxiliary": {

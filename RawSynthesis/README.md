@@ -1,440 +1,371 @@
 # EAFD Raw Synthesis
 
-`eafd-raw-synth` builds deterministic synthetic RGB data from the current EAFD
-four-factor masks. Version 0.8.1 retains the surface-majority target-factor
-policy and adds a version-6 local-surface donor contract with bounded tight-crop
-transfer while preserving
-the clean-recipient/donor separation, deterministic round-robin schedule,
-RGB/label consistency, bounded stochastic local-luminance auxiliary, and full
-provenance introduced in version 0.6. Legacy five-factor names,
-annotation-confidence labels, confirmation suffixes, and the
-`definite/possible` C gate are not supported.
+`eafd-raw-synth` creates deterministic synthetic RGB images and four-factor
+Early-Age Frost Damage (EAFD) masks. Version 0.10.0 uses one coherent,
+whole-specimen `surface_atlas` per eligible annotated donor source. The
+supported factors are only:
 
-## Authoritative input contract
+- `C`: connected microcracking
+- `F`: loss of surface-film continuity
+- `G`: granulation or powdering
+- `D`: delamination or irregular surface loss
+- `EAFD`: the exact union `C | F | G | D`
 
-Every **donor** raw directory must contain an authoritative mask manifest. Use
-`EAFD_all_mask_manifest.json` by default or pass another file with
-`--annotation-manifest`. The manifest, not filename discovery, is the label
-authority. When the default name is absent, one unique
-`EAFD_*_mask_manifest.json` file is auto-discovered (including the Ambiguous
-dataset manifest). It must contain exactly five logical rows per original:
+Legacy fifth-factor names, annotation-confidence suffixes, and the old local
+surface-patch geometry are not part of the v0.10 contract.
 
-| Code | Meaning |
-|---|---|
-| `C` | connected microcracks |
-| `F` | paste/film continuity loss |
-| `G` | granulation and powdering |
-| `D` | delamination and irregular surface loss |
-| `EAFD` | exact union of retained `C/F/G/D` masks |
+## Input contract
 
-Example retained files:
+An annotated donor directory such as `Frozen` is a flat directory containing
+source RGB files, binary factor masks, and the authoritative annotation
+manifest. A source image is named, for example, `-20_17_14.jpg`; its masks use
+the same stem and the factor and retained level, for example
+`-20_17_14_F_M.png`.
 
-```text
--5_9_20.jpg
--5_9_20_C_M.png
--5_9_20_F_H.png
--5_9_20_G_M.png
--5_9_20_D_L.png
--5_9_20_EAFD_H.png
-EAFD_all_mask_manifest.json
-```
+Masks use black foreground on a white background. Only `C`, `F`, `G`, `D`, and
+`EAFD` are accepted. For every source:
 
-Levels are score bands, not annotation confidence:
+- the specimen ROI is the denominator for F/G/D area scoring, never the full
+  rectangular image;
+- `D` must be a subset of `F` (`D ⊆ F`);
+- `EAFD` must equal the exact retained union `C | F | G | D`;
+- `H` means score `>= 0.75`;
+- `M` means `0.50 <= score < 0.75`;
+- `L` means `0.25 <= score < 0.50`;
+- a factor with score `< 0.25` is omitted and has no mask file;
+- if the aggregate EAFD score is `< 0.25`, the EAFD mask is also omitted.
 
-```text
-score >= 0.75             H
-0.50 <= score < 0.75     M
-0.25 <= score < 0.50     L
-score < 0.25              omitted_below_0.25 (no physical mask file)
-```
+Donor preparation validates the manifest, masks, specimen ROI, mask polarity,
+scores, levels, `D ⊆ F`, and the exact EAFD union. It fails closed rather than
+silently repairing an inconsistent annotation set.
 
-The indexer only materializes a zero mask when the authoritative manifest proves
-that the row is `omitted_below_0.25`. A missing retained file is an error.
+`Normal` is a separate source-only background directory. It must contain clean
+RGB images and is prepared with `prepare-backgrounds`; it is never treated as
+an annotated donor set.
 
-Indexing verifies raw/mask hashes and dimensions, strict RGB black/white masks,
-integer-count-derived score bands, uniform automatic provenance and dependency
-attestations, detector-attested C scores, `D` as a subset of `F`, and
-pixel-exact `EAFD == C | F | G | D`. Legacy mask files are rejected.
-Unmanifested original images and stale current-contract masks are also fatal;
-unrelated diagnostic images remain listed as warnings.
-The DINO specimen ROI path and SHA sealed in each row's dependency attestation
-are still required and verified, but that file is a QA-only model artifact and
-is never used as synthesis geometry. The authoritative specimen surface is a
-full-resolution production ROI artifact sealed in every row's dependency
-attestation with its relative path, file hash, canonical geometry hash, pixel
-count, source hash, dimensions, fixed policy ID
-(`production_nominal_radial_ellipse_v1`), policy fingerprint, and
-producer-runtime fingerprint. It is generated once in the annotation
-environment by radial boundary detection, ellipse fitting, and nearest-neighbour
-restoration. Consumers never rerun that floating-point geometry because its
-rasterization may differ across CPU architectures. The artifact and all of its
-attestations are rechecked whenever the sample is consumed. The production ROI
-must exactly reproduce the manifest's specimen-area denominator, and every
-stored factor/EAFD pixel must be inside it. A mismatch is fatal; the tool never
-expands, clips, or otherwise edits authoritative label geometry to make it fit.
+## Four-factor scoring
 
-A clean recipient directory such as `Normal` contains only RGB originals. It
-is prepared with `prepare-backgrounds`, which seals a specimen ROI and explicit
-zero-factor/clean provenance for each source without fabricating C/F/G/D/EAFD
-mask files. Donor preparation and clean-background preparation are independent;
-changing `--work-dir` never changes the role of an input dataset.
-This is an explicit dataset-role declaration, not a claim that the program has
-visually proved the absence of every possible defect. Synthetic records retain
-that distinction as `source_declared_clean` and `source_clean_provenance`.
-
-## Scoring contract
-
-For `F/G/D`, synthetic scores are recalculated from the final visible mask area
-divided by the sealed production nominal ROI area, using the production
-knots:
-
-```text
-F: 0.18, 0.42, 0.525, 0.65
-G: 0.18, 0.425, 0.53, 0.65
-D: 0.07, 0.235, 0.34, 0.45
-```
-
-Because retained `D` geometry must remain inside `F`, a retained D plane also
-promotes its containing F plane to the minimum L score when area scoring alone
-would otherwise omit F.
-
-`C` is detector-derived and cannot be reconstructed from area alone. The
-synthetic policy preserves the maximum contributing source C score only when a
-valid connected C geometry remains visible (`C_source_max_after_geometry_gate_v1`).
-C is strong positive evidence but is never a mandatory gate; H/M/L can be
-produced from `F/G/D` without C.
-
-Scores below 0.25 are zeroed before aggregation:
+F/G/D scores are piecewise-linear functions of retained factor area divided by
+specimen ROI area. C remains detector- and geometry-derived. Scores below 0.25
+are zeroed before aggregation. The aggregate model is:
 
 ```text
 logit(P) = -1.28
-           + 2.92 C + 1.85 F + 0.80 G + 1.44 D
-           + 0.80 (C * F) + 0.80 (C * G)
+           + 2.92 C
+           + 1.85 F
+           + 0.80 G
+           + 1.44 D
+           + 0.80 (C * F)
+           + 0.80 (C * G)
+
 P = sigmoid(logit(P))
 ```
 
-The resulting `P` uses the same H/M/L/omission thresholds. Output `EAFD` is
-always rebuilt as the exact union of the retained factor masks; it is not a
-separate high-confidence subset.
+The final EAFD level is assigned from `P` with the same H/M/L thresholds. If it
+is retained, its written pixels are still the exact union of the retained
+factor masks; the aggregate score changes the level, not the union geometry.
+When D is retained and F would otherwise be absent, F is promoted to L so the
+physical `D ⊆ F` postcondition remains true.
 
-## Installation
+## Version 0.10 donor representation
 
-```bash
-cd RawSynthesis
-python -m pip install -e '.[gpu,test]'
+`prepare-donors` creates an `eafd.factor_asset_bank.v10` bank.
+
+For each eligible surface-bearing Frozen source, preparation writes one
+whole-specimen `surface_atlas` NPZ in source specimen-bounding-box coordinates.
+That single physical payload contains four fixed canonical semantic planes in
+the order C/F/G/D; a factor absent from the source is represented by a zero
+plane. The F, G, and D primary-factor records are sampling aliases that point
+to the same NPZ and SHA-256 digest. They do not create independently cropped or
+warped copies. Consequently, the source's spatial relationships among F/G/D
+and any co-located C are preserved through one transform.
+
+Local factor patches remain only for C and are used only by `C_ONLY`. F/G/D are
+always transferred together through a single coherent atlas transform.
+
+The default injected-profile probabilities are:
+
+```text
+C_ONLY          0.05
+C_WITH_SURFACE  0.35
+SURFACE_ONLY    0.60
 ```
 
-Use the Torch build appropriate for the target CUDA environment. CPU mode is
-available for validation and small smoke tests.
+Their exact placement contracts are:
 
-## Commands
+- `C_ONLY`: one or two local C patches;
+- `C_WITH_SURFACE`: exactly one atlas containing retained C and at least one
+  surface factor;
+- `SURFACE_ONLY`: exactly one atlas with surface damage and no retained C.
 
-For an older four-factor annotation manifest that predates portable ROI seals,
-run this exactly once in the original annotation environment and use the output
-manifest afterward. The source manifest must contain the original pipeline
-runtime and ROI-generator source attestations. The generated geometry must also
-match the independently sealed DINO QA ROI pixel-for-pixel; four known legacy
-localization exceptions are instead bound to their raw-image hash and expected
-canonical geometry hash. The command refuses a runtime/source mismatch, a
-same-area-but-different geometry, an existing seal, an existing output manifest,
-or an existing artifact directory. This prevents a Linux/x86 rerun from
-silently replacing geometry first produced on macOS/ARM (and vice versa):
+For either surface profile, the primary surface factor is sampled with default
+F/G/D probabilities `0.25 / 0.40 / 0.35`. An atlas is placed as close as the
+integer pixel lattice permits to the recipient specimen bounding-box center.
+The realized center, rather than the unquantized request, must be within 0.75
+pixel of that target. Its square ROI is the smallest
+eligible bucket at least 1.20 times the recipient specimen bounding-box
+diameter. Deterministic 64-pixel buckets above the output size are valid
+because the rotated canvas is clipped only when pasted. The transformed donor
+specimen domain must cover every recipient specimen pixel; otherwise the
+attempt is rejected. This keeps a donor circle or rounded-square edge outside
+the recipient instead of stamping it into the training mask.
+
+For rectangular outputs, the overscan bucket ceiling is derived from the
+longer output side. A recipient whose resolved ROI/specimen ratio cannot meet
+the configured geometry bounds is rejected before composition rather than
+repeating an impossible candidate through the inject retry budget.
+
+Rotation uses a same-parity, diagonal-padded square canvas. Padding prevents
+corner clipping at non-zero angles, while matching the nominal canvas parity
+keeps pixel centers coincident and preserves the exact zero-degree coordinate
+mapping. RGB appearance, alpha, and all four semantic planes receive the same
+resize, placement, and rotation. After semantic resampling, `D ⊆ F` is
+re-applied as a hard postcondition.
+
+The generator verifies one surface-atlas placement for every surface profile,
+the actual parity-aware paste center, the smallest covering ROI bucket, and
+the allowed ROI-to-recipient-diameter range before publication. Provenance
+records both the requested and realized center. These are synthesis integrity
+checks; they are not additional EAFD factors or score inputs.
+
+## Appearance model
+
+Donor appearance is encoded relative to a specimen-only, normalized
+low-frequency illumination field and harmonized to the recipient. It does not
+expand sparse unannotated pixels, which avoids radial Voronoi seams when a
+surface annotation covers nearly the entire donor. RGB changes outside the
+final retained exact EAFD union are restored from the clean background before
+observation augmentation and sealed again afterward.
+
+Every prepared atlas and C patch hard-zeros luminance, chroma, and alpha
+outside its canonical semantic union. The loader attests that invariant, and
+the same hard zero is re-applied after rotation. Interpolation therefore cannot
+turn an unannotated donor neighborhood into a faint synthetic appearance
+signal.
+
+When retained EAFD reaches the sealed recipient specimen boundary, only its
+RGB residual receives an inner cosine feather. The default width is 1.5625% of
+the shorter output dimension (16 pixels for 1024 x 1024). Factor masks and the
+exact EAFD union are not eroded or redefined. After observation and feathering,
+the final lossless 8-bit RGB is compared with the identically observed clean
+background using CIE Lab Delta E 76. At least 80% of the injected EAFD union
+and 80% of every injected retained factor must have Delta E >= 2.0; otherwise
+the inject attempt is rejected and deterministically retried. This prevents a
+small rim-only factor from retaining a positive label after its appearance has
+become visually negligible.
+
+Local `C_ONLY` crack patches use a small, attested visibility floor after
+resampling (`alpha >= 0.20`, effective log-luminance ratio `<= -0.10`) so a
+retained thin crack cannot become a label-only interpolation trace. This floor
+applies only to local C geometry; it does not alter F/G/D surface atlases.
+
+The optional local-luminance auxiliary is a bounded, stochastic supporting
+signal. Depending on retained H/M/L severity, it may apply a small additional
+darkening inside retained EAFD pixels. It is deliberately absent from many
+samples and never changes masks or scores, so brightness cannot become an
+independent label shortcut.
+
+## Install
+
+Python 3.10 or newer is required. From the repository root:
 
 ```bash
-eafd-raw-synth seal-rois \
-  --raw-dir /data/Frozen \
-  --annotation-manifest /data/Frozen/EAFD_all_mask_manifest.json \
-  --output-manifest /data/Frozen/EAFD_all_mask_manifest.portable.json
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -e '.[gpu]'
 ```
 
-This writes small authoritative artifacts below
-`.eafd_batch/production_nominal_roi_v1/`. The output manifest is explicit, so
-the command never silently overwrites its input. Artifacts are staged in an
-exclusive temporary directory and published only after the complete batch
-passes. The artifact directory must be a new direct child of `.eafd_batch` and
-the output manifest must be a new `.json` file outside `.eafd_batch`. Keep the
-hidden `.eafd_batch` directory with the raw folder when moving the dataset to
-another machine.
+The default production device is CUDA. For a local Apple-silicon check, put the
+global override before the subcommand, for example
+`eafd-raw-synth --device mps generate ...`. CPU is supported with
+`--device cpu`, but is considerably slower.
 
-Validate and index:
+## Prepare Frozen donors for v0.10
 
-```bash
-eafd-raw-synth --device cpu index \
-  --raw-dir /data/Frozen \
-  --annotation-manifest /data/Frozen/EAFD_all_mask_manifest.portable.json \
-  --manifest /work/raw_manifest.json
-```
-
-Validate Frozen and build its four-plane donor bank once:
+A fresh donor preparation is mandatory. A v0.9 or earlier bank cannot be
+reused because the schema and physical payload changed to the whole-specimen
+atlas architecture. Development v10 banks made before the current
+`semantic_union_hard_zero_v1` appearance policy are also rejected and must be
+prepared again.
 
 ```bash
 eafd-raw-synth prepare-donors \
   --raw-dir /data/Raw_data/Frozen \
   --annotation-manifest /data/Raw_data/Frozen/EAFD_all_mask_manifest.json \
-  --work-dir /data/Raw_data/eafd_work_v081/Frozen
+  --work-dir /data/Raw_data/eafd_work_v100/Frozen
 ```
 
-Prepare source-only Normal RGB images once. This creates
-`background_manifest.json` plus sealed ROI artifacts under the work directory;
-it does not modify `Normal`:
+This does not modify `Frozen`. It writes the validated raw manifest and the v10
+asset bank under:
+
+```text
+/data/Raw_data/eafd_work_v100/Frozen/
+├── raw_manifest.json
+└── asset_bank/
+    ├── asset_manifest.json
+    └── assets/
+```
+
+If the source dataset was prepared on another machine, the annotation manifest
+may reference a sealed producer-side ROI artifact bundle. Move the manifest,
+its relative artifact directory, and the RGB/mask tree together. A mismatched
+or missing sealed ROI is rejected instead of being recomputed differently.
+
+## Prepare or reuse Normal backgrounds
+
+An existing `eafd.background_manifest.v1` Normal bundle remains reusable in
+v0.10. No new Normal preparation is required when its source RGB tree and
+sealed ROI artifacts still occupy the same relative layout. For example, an
+existing path may remain:
+
+```text
+/data/Raw_data/eafd_work_v080/Normal/background_manifest.json
+```
+
+If no valid background manifest exists, create one:
 
 ```bash
 eafd-raw-synth prepare-backgrounds \
   --raw-dir /data/Raw_data/Normal \
-  --work-dir /data/Raw_data/eafd_work_v081/Normal
+  --work-dir /data/Raw_data/eafd_work_v100/Normal
 ```
 
-The background manifest records roots relative to its own location. Moving the
-complete `Raw_data` layout (including `Normal` and its background work tree) to
-Linux therefore does not require another prepare pass. Moving only one of those
-trees breaks the declared layout and is rejected rather than silently reading
-a different source.
+This command also leaves the Normal source directory unchanged.
 
-Version 0.8.1 requires a newly built `eafd.factor_asset_bank.v6` donor bank.
-Version-5 banks cannot be reused because version 6 changes the stored transfer
-geometry, semantic-count attestations, and locality metadata. Rebuilding a
-donor bank does not relabel or modify its authoritative masks. In contrast, an
-existing `eafd.background_manifest.v1` Normal background bundle remains
-compatible and may be referenced in place of the fresh
-`eafd_work_v081/Normal` example above, provided its source RGB tree and sealed
-ROI artifacts have not moved relative to the manifest.
+## Generate a 1,000-image validation set
 
-Apply Frozen donor factors to Normal backgrounds:
+With the default configuration, synthesis uses `inject: 0.95` and
+`no_injection: 0.05`. Thus approximately 5% of the deterministic schedule is
+kept as clean negative data; setting injection to 1.0 is not required and is
+not recommended for the initial training distribution.
 
 ```bash
 eafd-raw-synth generate \
-  --background-manifest /data/Raw_data/eafd_work_v081/Normal/background_manifest.json \
-  --asset-bank /data/Raw_data/eafd_work_v081/Frozen/asset_bank \
-  --output /data/Raw_data/synthetic_output/normal_frozen_v081_001 \
-  --start-index 0 --count 1000
+  --background-manifest /data/Raw_data/eafd_work_v080/Normal/background_manifest.json \
+  --asset-bank /data/Raw_data/eafd_work_v100/Frozen/asset_bank \
+  --output /data/Raw_data/synthetic_output/normal_frozen_v100_1000 \
+  --start-index 0 \
+  --count 1000
 ```
 
-The `/data/...` command above is the default required-CUDA Linux path. For a
-local Apple-silicon run, insert `--device mps` before `generate`; use
-`--device cpu` only for a slower portable run.
+Use a new or empty output directory. The default round-robin background
+schedule has capacity:
 
-To use both Frozen and Ambiguous donors, repeat `--asset-bank`. Run the shown
-Ambiguous preparation command to build its required version-6 bank. Bank order
-is semantically irrelevant and duplicate banks are rejected:
+```text
+number_of_Normal_backgrounds * synthesis.samples_per_background
+```
+
+The default `samples_per_background` is 10. If the available Normal count makes
+capacity smaller than 1,000, raise it in a version-4 YAML override and pass the
+same file with `--config` before `generate`.
+
+The public default YAML exposes only controls that affect the v0.10 atlas or
+local-C pipeline. Legacy local F/G/D patch-selection, multi-slot scale,
+periphery/coupling, composite-patch, and tight-crop fields are intentionally
+omitted. The resolver retains their historical constants internally only so
+existing v0.10 bank, recipe, and RNG fingerprints remain stable; attempting to
+override one is a configuration error. Remove such fields when migrating a
+copied v0.9-era configuration.
+
+## Scale to 100,000 images
+
+First review the 1,000-image validation set and its `run_summary.json`. For the
+initial trusted 100,000-image training set, use Frozen donors only. Set:
+
+```text
+samples_per_background >= ceil(100000 / number_of_Normal_backgrounds)
+```
+
+For example, with exactly 115 Normal backgrounds, create
+`/data/Raw_data/configs/v100_100k.yaml`:
+
+```yaml
+version: 4
+synthesis:
+  samples_per_background: 870
+```
+
+Then run:
+
+```bash
+eafd-raw-synth \
+  --config /data/Raw_data/configs/v100_100k.yaml \
+  generate \
+  --background-manifest /data/Raw_data/eafd_work_v080/Normal/background_manifest.json \
+  --asset-bank /data/Raw_data/eafd_work_v100/Frozen/asset_bank \
+  --output /data/Raw_data/synthetic_output/normal_frozen_v100_100000 \
+  --start-index 0 \
+  --count 100000
+```
+
+The same immutable config, background manifest, bank, and seed must be used for
+all chunks if generation is split. Use disjoint `--start-index` ranges, ensure
+`start_index + count` never exceeds capacity, and give each chunk a separate
+empty output directory.
+
+## Optional Ambiguous donors
+
+`Ambiguous` may be prepared into its own v10 bank and supplied by repeating
+`--asset-bank`:
 
 ```bash
 eafd-raw-synth prepare-donors \
   --raw-dir /data/Raw_data/Ambiguous \
-  --annotation-manifest /data/Raw_data/Ambiguous/EAFD_ambiguous_mask_manifest.json \
-  --work-dir /data/Raw_data/eafd_work_v081/Ambiguous
+  --annotation-manifest /data/Raw_data/Ambiguous/EAFD_all_mask_manifest.json \
+  --work-dir /data/Raw_data/eafd_work_v100/Ambiguous
+```
 
+```bash
 eafd-raw-synth generate \
-  --background-manifest /data/Raw_data/eafd_work_v081/Normal/background_manifest.json \
-  --asset-bank /data/Raw_data/eafd_work_v081/Frozen/asset_bank \
-  --asset-bank /data/Raw_data/eafd_work_v081/Ambiguous/asset_bank \
-  --output /data/Raw_data/synthetic_output/normal_mixed_v081_001 \
-  --start-index 0 --count 1000
+  --background-manifest /data/Raw_data/eafd_work_v080/Normal/background_manifest.json \
+  --asset-bank /data/Raw_data/eafd_work_v100/Frozen/asset_bank \
+  --asset-bank /data/Raw_data/eafd_work_v100/Ambiguous/asset_bank \
+  --output /data/Raw_data/synthetic_output/normal_mixed_v100_1000 \
+  --start-index 0 \
+  --count 1000
 ```
 
-`prepare` remains a deprecated alias for `prepare-donors`. The legacy `run`
-command remains available only for annotated same-dataset background/donor
-runs; cross-dataset runs use the explicit preparation and `generate` commands
-above.
+Ambiguous is not a definitively confirmed EAFD donor population. Keep it as an
+optional ablation or later robustness source; do not mix it into the initial
+trusted Frozen-only 100,000-image set.
 
-`inject` recipes select one or more real C/F/G/D assets according to the fixed
-retention profiles below. C is not treated as a universal physical prerequisite,
-but most C-targeted recipes now require a retained F/G/D companion. The
-`no_injection` mode changes only observation conditions; it does not force a
-clean label when the background is already damaged. All final labels are
-derived after compositing.
+## Determinism and output
 
-For each `inject` recipe, version 0.8.1 first chooses one retention profile using
-the following defaults:
+The schedule is deterministic for a fixed config, seed, manifests, donor-bank
+fingerprints, start index, and count. Backgrounds are traversed round-robin, so
+no small fixed block monopolizes the run. Donor-bank order is canonicalized;
+duplicate banks and self-donor use are rejected.
 
-```text
-C_ONLY             0.05
-C_WITH_SURFACE     0.35
-SURFACE_ONLY       0.60
-```
+Each published sample contains:
 
-The 5% `C_ONLY` share is an intentional minority used to retain valid isolated-C
-examples; it is not evidence that C has been omitted or under-detected. For a
-profile with surface damage, the target factor is selected with `F/G/D` weights
-of `0.25/0.40/0.35`. These probabilities are renormalized only when a background
-has no eligible non-self asset for a configured profile or factor; the realized
-counts are written to `run_summary.json`. Surface-targeted sampling favors
-semantically denser assets. Version 0.8.1 replaces the former four-by-512 fixed
-geometry with a fixed-per-sample, multiscale ROI plan. `C_WITH_SURFACE` always
-uses four placements: one factor-only C asset plus three F/G/D surface assets.
-`SURFACE_ONLY` uses three or four surface placements, while `C_ONLY` uses one
-or two C placements. The plan enforces a factor-specific minimum total nominal
-placement-ROI area relative to the 1024-by-1024 output frame: 0.75 for F and G,
-and 0.40 for D. Distinct surface centers must be separated by at least 0.18 in
-normalized output-frame coordinates. Placement centers are sampled
-from the recipient's sealed specimen ROI, with 35% of surface centers drawn from
-its outer 25% radial band. In `C_WITH_SURFACE`, C is placed near one selected
-surface center with probability 0.60 and is otherwise independently sampled.
-The profile, target factor, placement count, and ROI-size plan are fixed for all
-deterministic retry attempts of that sample, so a failed G attempt cannot
-silently become an easier C or F sample. An attempt is accepted only when every
-required factor has both nonempty injected support and nonempty final retained
-support after scoring. Thus `C_WITH_SURFACE` requires both C and its selected
-surface factor.
+- one synthetic PNG image;
+- zero or one retained mask per C/F/G/D factor;
+- zero or one exact-union EAFD mask;
+- a JSON provenance record with recipe, source, placement, scores, levels,
+  integrity measurements, and hashes.
 
-Surface donor selection is deliberately local. A primary F/G/D component is
-ineligible for copy/paste when it covers more than 10% of its source specimen,
-when its expanded source crop spans more than 50% of either source-image
-dimension, or when its semantic support fills more than 25% of the expanded
-source crop. After normalization, primary support must occupy at least 0.20
-of the frame for F/G or 0.10 for D, and the maximum continuous primary-support
-run on a normalized frame edge may not exceed 0.20.
-Those specimen-scale or closed solid masks remain valid annotations, but
-copying them as one patch would transfer the donor cylinder's circular edge or
-a large closed sector into both RGB and the synthetic label. This locality gate
-is included in the deterministic recipe fingerprint.
+Synthetic RGB output is lossless PNG only. This is required so the post-seal
+guarantee remains exact after writing; lossy JPEG compression could alter
+pixels outside the retained EAFD mask. Per-sample provenance exposes the final
+gate at `label_consistency.postseal_appearance_support`, and the run summary
+reports accepted post-seal EAFD and per-factor Delta E support distributions.
 
-Eligible F/G/D assets use the version-6
-`semantic_union_tight_crop_max2x_v1` transfer policy. Donor RGB appearance,
-alpha, and all semantic planes receive the same square crop around their
-semantic union with a four-pixel safety border, then the same resize into the
-normalized frame. Enlargement is bounded to 2x. This removes unused
-specimen-scale context without inventing or independently warping factor
-geometry. C assets bypass this surface compaction step: their prepared tensor
-and crop are retained identically (`zoom = 1`, full crop). Surface placement
-slots also exclude C semantics, so a surface crop cannot enlarge an incidental
-C plane. These payload and attestation changes are why every donor bank must be
-rebuilt as version 6.
+Mask filenames retain only the H/M/L result, for example
+`<id>_G_M.png` or `<id>_EAFD_H.png`. A factor or aggregate below 0.25 has no
+mask file and is recorded as `omitted_below_0.25` in provenance.
 
-These profiles rebalance synthesized examples; they do not change the physical
-label contract. Factor scores still use the same H/M/L bands and the same 0.25
-retention cutoff, `D` remains a subset of `F`, and `EAFD` remains the exact union
-of all retained `C/F/G/D` masks.
-
-Recipient assignment is deterministic round-robin over `sample_id`-sorted
-backgrounds. `samples_per_background` is the number of complete rounds and
-therefore also sets capacity. With 115 Normal images and the default 10 rounds,
-capacity is 1,150; `--count 1000` uses all 115 backgrounds either eight or nine
-times instead of consuming one background in a block of 100. `start-index`
-selects from the same absolute schedule, so batch size and partial runs do not
-change recipient identity.
-
-The default 5% `no_injection` share is the only intended source of empty-label
-negatives on declared-clean Normal backgrounds. For an `inject` recipe, donor
-selection and placement are retried deterministically until the fixed target
-has nonempty injected support and remains nonempty after factor retention, and
-the aggregate EAFD score also survives its threshold. The mode, retention
-profile, and target are never silently downgraded. Exhausting the configured 32
-attempts aborts the run with `INJECT_RETRY_EXHAUSTED` instead of publishing a
-shortened or mislabeled dataset. Before observation augmentation, injected RGB
-changes outside the final retained `EAFD == C | F | G | D` union are restored
-from the untouched background. After global observation, the result is sealed
-once more against the identically observed clean background, so contrast and
-blur cannot leak a donor-dependent signal outside EAFD. Accepted attempt counts
-and pre-observation and post-observation seal counts are recorded in each sample
-and in `run_summary.json`.
-
-Donor preparation always emits a primary-factor variant and emits an additional
-composite variant only for locally intersecting companion components that pass
-the configured overlap rule. Disconnected regions elsewhere in the same crop
-cannot ride along. `C_ONLY` selects only C `factor_patch` assets;
-`C_WITH_SURFACE` first prefers a C composite anchor already containing the
-selected surface factor, then falls back to a C factor patch. Surface placement
-slots choose between available factor and composite pools using the configured
-composite probability (default 0.35), then select a weighted asset. Multi-factor
-assets therefore do not gain accidental multiplicity merely by being indexed
-under several factor names. D remains structurally contained in F. The
-structural F copy in a primary-D-only variant is still a `factor_patch`; only a
-qualifying expanded F or another local companion creates a `composite_patch`.
-`maximum_assets_per_factor_per_source` caps the resulting base-plus-composite
-records, not merely the number of candidate regions.
-
-## Local luminance auxiliary signal
-
-The donor's measured relative luminance/chroma remains the primary appearance
-source. A separate, bounded auxiliary policy can additionally darken a subset
-of synthetic EAFD regions in CIE L*. It is an appearance augmentation only: it
-never creates a factor, changes C/F/G/D scores, changes H/M/L, or participates
-in the EAFD union.
-
-The operation order is fixed:
-
-```text
-donor appearance -> final mask/score retention -> restore injected RGB outside
-retained EAFD -> local L* auxiliary -> global
-brightness/contrast/gamma/white-balance/noise/blur -> final observed-background
-seal outside retained EAFD
-```
-
-Only the exact final retained **injected** factor support is eligible. The local
-severity field combines final factor scores with the factor-specific soft
-alpha, so overlapping/high-score independent damage receives a stronger
-request. Because D is contractually contained in F, F/D evidence is merged by
-maximum before overlap is evaluated and is never counted twice. Donor
-darkening already present is measured against the recipient background, and
-additional darkening is limited so total pre-observation darkening never gains
-more than 4.5 L* from this policy. Global observation still follows the local
-cue, so illumination can attenuate or hide it; the final seal only restores
-outside-EAFD pixels to their identically observed background values.
-
-Defaults deliberately retain counterexamples: only 20% of L, 35% of M, and 50%
-of H outputs are selected for reinforcement. Selected caps are sampled from
-overlapping bounded ranges (`L: 0.25-1.50`, `M: 0.50-3.00`,
-`H: 1.00-4.50 L*`). Selection, magnitude, and local-gamma unit draws use a
-dedicated deterministic recipe seed and are recorded together with realized
-effect statistics. Filenames, temperature, exposure time, and dataset folder
-names are not inputs. The local-luminance policy by itself does not require a
-donor-bank rebuild because it is a post-composite operation. The full policy remains part of the
-output/provenance namespace, while a separate composition-sampling namespace
-excludes this appearance-only policy. Consequently, enabled/disabled A/B runs
-have distinct output identities but retain the same donor choices, geometry,
-observation parameters and realized Gaussian-noise draws, masks, and scores for
-each corresponding index.
-
-## Output and schema versions
-
-Only retained masks are written:
-
-```text
-images/syn_<dataset>_<index>.png
-masks/syn_<dataset>_<index>_C_M.png
-masks/syn_<dataset>_<index>_F_H.png
-masks/syn_<dataset>_<index>_EAFD_H.png
-synthetic_manifest.jsonl
-run_summary.json
-```
-
-Current contract schema IDs are:
+Current principal schema IDs are:
 
 ```text
 eafd.raw_manifest.v3
 eafd.background_manifest.v1
-eafd.factor_asset_bank.v6
-eafd.synthetic_record.v7
-eafd.synthesis_run_summary.v7
+eafd.factor_asset_bank.v10
+eafd.synthetic_record.v10
+eafd.synthesis_run_summary.v10
 ```
 
-Version 0.8.1 requires `eafd.factor_asset_bank.v6` donor banks; every older
-donor-bank schema, including version 5, is incompatible and must be rebuilt.
-`eafd.background_manifest.v1` remains reusable, so a compatible Normal
-background does not require re-preparation. Authoritative annotation manifests
-and masks do not need to be relabeled. Synthetic records preserve
-factor scores and levels, EAFD score and level, source-score snapshots,
-specimen pixel count, scoring policy IDs, local-luminance selection and realized
-L* statistics, selected retention profile and target factor, recipes, and file
-hashes for replay and audit. Each placement identifies its donor dataset, bank,
-source image, and source asset. The run summary stores the background manifest,
-ordered donor-bank set, full effective configuration, seed, profile/target
-aggregate statistics, local-luminance aggregate statistics, and stable
-synthesis namespace. Raw
-RGB, retained masks, sealed production ROI artifacts, DINO QA dependency
-artifacts, and NPZ factor assets are hash-checked again when consumed.
-Post-prepare mutation therefore fails instead of silently changing a run.
-Canonical manifest content is used for provenance, so passing the same
-background manifest by path or as a parsed object is identical. Execution-only
-settings such as device, batch size, cache size, and writer count do not alter
-synthetic IDs or recipe seeds.
-
-For the version 0.8.1 migration, reinstall the package and run
-`prepare-donors` for each donor dataset into a fresh work directory such as
-`eafd_work_v081/Frozen` or `eafd_work_v081/Ambiguous`. Reuse an existing
-version-1 Normal background manifest when its relative source/ROI bundle is
-intact, or run `prepare-backgrounds` once when it is not. Then run `generate`
-into a fresh output directory such as
-`synthetic_output/normal_mixed_v081_001`. Do not overwrite an older prepared
-donor bank or synthetic output; keeping each version immutable preserves replay
-and auditability.
+`run_summary.json` records requested and realized recipe/profile counts,
+background coverage, donor-bank identities, atlas-placement alignment,
+appearance support, exact-union sealing, retries, and output hashes. Inspect it
+before promoting a generated dataset to training.
