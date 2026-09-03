@@ -11,7 +11,11 @@ from unittest.mock import patch
 
 import numpy as np
 
-from eafd_raw_synthesis.assets import asset_bank_fingerprint, build_asset_bank
+from eafd_raw_synthesis.assets import (
+    SURFACE_ATLAS_NATIVE_C_GEOMETRY_POLICY_ID,
+    asset_bank_fingerprint,
+    build_asset_bank,
+)
 from eafd_raw_synthesis.config import load_config, validate_config
 from eafd_raw_synthesis.constants import SPECIMEN_ROI_POLICY
 from eafd_raw_synthesis.errors import InputContractError
@@ -102,6 +106,30 @@ class LabelConsistencyRetryTests(unittest.TestCase):
         }
 
     @staticmethod
+    def _native_c_geometry_support(*, accepted: bool) -> dict:
+        return {
+            "z_order": 0,
+            "asset_id": "asset",
+            "policy_id": SURFACE_ATLAS_NATIVE_C_GEOMETRY_POLICY_ID,
+            "applicable": True,
+            "source_nonempty": True,
+            "transformed_pixel_count_before_support_clip": 12,
+            "outside_support_pixel_count": 0 if accepted else 12,
+            "outside_support_fraction": 0.0 if accepted else 1.0,
+            "support_clipped_pixel_count": 0 if accepted else 12,
+            "resulting_pixel_count": 12 if accepted else 0,
+            "support_clip_applied": False,
+            "cleared_pixel_count": 0 if accepted else 12,
+            "cleared_for_retry": not accepted,
+            "accepted": accepted,
+            "failure_reasons": (
+                []
+                if accepted
+                else ["native_c_geometry_support_mismatch"]
+            ),
+        }
+
+    @staticmethod
     def _target(
         profile: str = "SURFACE_ONLY",
         *,
@@ -110,7 +138,7 @@ class LabelConsistencyRetryTests(unittest.TestCase):
         forbidden: tuple[str, ...] = ("C",),
     ) -> RetentionTarget:
         return RetentionTarget(
-            policy_id="deterministic_retained_factor_target_v2",
+            policy_id="deterministic_retained_factor_target_v4",
             profile=profile,
             surface_factor=surface_factor,
             required_factors=required,
@@ -485,38 +513,47 @@ class LabelConsistencyRetryTests(unittest.TestCase):
             required=("C", "F"),
             forbidden=(),
         )
-        coherent = _measure_retained_injected_surface_union_geometry(
+        hybrid_target = replace(c_with_surface_target, placement_count=2)
+        hybrid = _measure_retained_injected_surface_union_geometry(
             result,
             scoring,
             recipe=self._acceptance_recipe(
-                c_with_surface_target,
+                hybrid_target,
                 placements=(
-                    self._placement(
-                        roi_size=100,
-                        semantic_factors=("C", "F"),
+                    self._placement(roi_size=100, semantic_factors=("F",)),
+                    replace(
+                        self._placement(
+                            asset_kind="factor_patch",
+                            roi_size=32,
+                            semantic_factors=("C",),
+                            target_factor="C",
+                        ),
+                        asset_id="local-c",
+                        donor_sample_id="c-donor",
+                        z_order=1,
                     ),
                 ),
             ),
             config=config,
         )
-        self.assertTrue(coherent["accepted"])
+        self.assertTrue(hybrid["accepted"])
         self.assertEqual(
-            coherent["surface_atlas_semantic_factors"], ["C", "F"]
+            hybrid["surface_atlas_semantic_factors"], ["F"]
         )
 
-        missing_c = _measure_retained_injected_surface_union_geometry(
+        missing_local_c = _measure_retained_injected_surface_union_geometry(
             result,
             scoring,
             recipe=self._acceptance_recipe(
-                c_with_surface_target,
+                hybrid_target,
                 placements=(self._placement(roi_size=100),),
             ),
             config=config,
         )
-        self.assertFalse(missing_c["accepted"])
+        self.assertFalse(missing_local_c["accepted"])
         self.assertIn(
-            "surface_atlas_c_companion_missing",
-            missing_c["failure_reasons"],
+            "decomposed_c_surface_local_c_count_mismatch",
+            missing_local_c["failure_reasons"],
         )
 
         surface_only_with_c = _measure_retained_injected_surface_union_geometry(
@@ -535,7 +572,7 @@ class LabelConsistencyRetryTests(unittest.TestCase):
         )
         self.assertFalse(surface_only_with_c["accepted"])
         self.assertIn(
-            "surface_only_atlas_contains_c",
+            "surface_atlas_semantic_pattern_mismatch",
             surface_only_with_c["failure_reasons"],
         )
 
@@ -840,15 +877,143 @@ class LabelConsistencyRetryTests(unittest.TestCase):
             [(0, 0), (0, 1)],
         )
 
+    def test_native_c_geometry_mismatch_retries_and_records_attempts(
+        self,
+    ) -> None:
+        class NativeCSampler(self._Sampler):
+            def sample(self, index: int, **kwargs) -> SampleRecipe:
+                recipe = super().sample(index, **kwargs)
+                placement = replace(
+                    recipe.placements[0],
+                    semantic_factors=("C", "F"),
+                    semantic_factor_scores={"C": 0.8, "F": 0.8},
+                )
+                target = LabelConsistencyRetryTests._target(
+                    "C_WITH_SURFACE",
+                    required=("C", "F"),
+                    forbidden=("G", "D"),
+                )
+                return replace(
+                    recipe,
+                    placements=(placement,),
+                    retention_target=target,
+                )
+
+        sampler = NativeCSampler({0: "inject"})
+
+        def compose(recipes, **_kwargs):
+            outputs = self._outputs(
+                recipes,
+                passing_attempt_by_index={0: 0},
+            )
+            for position, recipe in enumerate(recipes):
+                outputs["injected_factor_visible"][position, 0, 0, 1] = True
+                scoring = outputs["scoring"][position]
+                scoring["retained_factor_masks"][0, 0, 1] = True
+                scoring["eafd_mask"] = scoring["retained_factor_masks"].any(
+                    axis=0
+                )
+                scoring["factor_scores"]["C"] = 0.5
+                scoring["factor_levels"]["C"] = "M"
+            outputs["native_c_geometry_support_by_placement"] = tuple(
+                (
+                    self._native_c_geometry_support(
+                        accepted=recipe.attempt > 0
+                    ),
+                )
+                for recipe in recipes
+            )
+            return outputs
+
+        with patch("eafd_raw_synthesis.pipeline._compose_batch", compose):
+            recipes, results = _resolve_label_consistent_batch(
+                [0],
+                sampler=sampler,
+                backgrounds=object(),
+                compositor=object(),
+                max_inject_attempts=3,
+            )
+
+        self.assertEqual(recipes[0].attempt, 1)
+        history = results[0]["label_consistency_attempt_history"]
+        self.assertEqual(len(history), 2)
+        self.assertFalse(history[0]["native_c_geometry_support_valid"])
+        self.assertIn(
+            "native_c_geometry_support_mismatch",
+            history[0]["native_c_geometry_support_failure_reasons"],
+        )
+        self.assertTrue(history[1]["native_c_geometry_support_valid"])
+        self.assertTrue(
+            history[1]["native_c_geometry_support"][0]["accepted"]
+        )
+
+    def test_native_c_geometry_retry_exhaustion_reports_last_mismatch(
+        self,
+    ) -> None:
+        class NativeCSampler(self._Sampler):
+            def sample(self, index: int, **kwargs) -> SampleRecipe:
+                recipe = super().sample(index, **kwargs)
+                placement = replace(
+                    recipe.placements[0],
+                    semantic_factors=("C", "F"),
+                    semantic_factor_scores={"C": 0.8, "F": 0.8},
+                )
+                return replace(
+                    recipe,
+                    placements=(placement,),
+                    retention_target=LabelConsistencyRetryTests._target(
+                        "C_WITH_SURFACE",
+                        required=("C", "F"),
+                        forbidden=("G", "D"),
+                    ),
+                )
+
+        sampler = NativeCSampler({0: "inject"})
+
+        def compose(recipes, **_kwargs):
+            outputs = self._outputs(
+                recipes,
+                passing_attempt_by_index={0: 0},
+            )
+            for position in range(len(recipes)):
+                outputs["injected_factor_visible"][position, 0, 0, 1] = True
+                scoring = outputs["scoring"][position]
+                scoring["retained_factor_masks"][0, 0, 1] = True
+                scoring["eafd_mask"] = scoring["retained_factor_masks"].any(
+                    axis=0
+                )
+                scoring["factor_scores"]["C"] = 0.5
+                scoring["factor_levels"]["C"] = "M"
+            outputs["native_c_geometry_support_by_placement"] = tuple(
+                (self._native_c_geometry_support(accepted=False),)
+                for _ in recipes
+            )
+            return outputs
+
+        with patch("eafd_raw_synthesis.pipeline._compose_batch", compose):
+            with self.assertRaises(InputContractError) as raised:
+                _resolve_label_consistent_batch(
+                    [0],
+                    sampler=sampler,
+                    backgrounds=object(),
+                    compositor=object(),
+                    max_inject_attempts=2,
+                )
+
+        diagnostic = str(raised.exception)
+        self.assertIn("INJECT_RETRY_EXHAUSTED", diagnostic)
+        self.assertIn("native_c_geometry_support_mismatch", diagnostic)
+        self.assertIn("'native_c_geometry_support_valid': False", diagnostic)
+
     def test_retry_cap_changes_output_identity_not_candidate_stream(self) -> None:
         first = load_config()
         self.assertEqual(
             _recipe_config_fingerprint(first),
-            "ef71b784ca922128c13ed195bde9b24731ac791bb7e7e553f9e5501c30ebaef6",
+            "5b6ec36b4ad7aa87689f0d8d92df1839f3fc903ffb646a3e143fa255ab07a2f8",
         )
         self.assertEqual(
             _composition_recipe_config_fingerprint(first),
-            "bfb0034ba5cc508aef86d59698ee6518fbfa59bdbc48987db17e357eb2939770",
+            "93d2ff6170d27a42b123becd6ac82dc98fa6d1e5db8b1d2b56027067c1deb6ad",
         )
         self.assertEqual(
             stable_digest(
@@ -906,6 +1071,20 @@ class LabelConsistencyRetryTests(unittest.TestCase):
         self.assertNotEqual(
             _composition_recipe_config_fingerprint(first),
             _composition_recipe_config_fingerprint(target_changed),
+        )
+
+        retry_strength_changed = load_config()
+        retry_strength_changed["synthesis"]["label_consistency"][
+            "retry_min_residual_strength"
+        ] = 1.20
+        validate_config(retry_strength_changed)
+        self.assertNotEqual(
+            _recipe_config_fingerprint(first),
+            _recipe_config_fingerprint(retry_strength_changed),
+        )
+        self.assertNotEqual(
+            _composition_recipe_config_fingerprint(first),
+            _composition_recipe_config_fingerprint(retry_strength_changed),
         )
 
 
@@ -1159,7 +1338,7 @@ class PipelineSmokeTests(unittest.TestCase):
             )
             self.assertEqual(raw_manifest["schema_version"], "eafd.raw_manifest.v3")
             self.assertEqual(
-                asset_manifest["schema_version"], "eafd.factor_asset_bank.v10"
+                asset_manifest["schema_version"], "eafd.factor_asset_bank.v11"
             )
             summary = generate_dataset(
                 raw_manifest,
@@ -1170,7 +1349,7 @@ class PipelineSmokeTests(unittest.TestCase):
                 count=1,
             )
             self.assertEqual(
-                summary["schema_version"], "eafd.synthesis_run_summary.v10"
+                summary["schema_version"], "eafd.synthesis_run_summary.v11"
             )
             self.assertEqual(summary["background_count"], 2)
             self.assertEqual(summary["total_sample_capacity"], 2)
@@ -1217,8 +1396,12 @@ class PipelineSmokeTests(unittest.TestCase):
                     "retention_targets"
                 ]["asset_count_by_profile"],
                 "placement_transform_policy_id": (
-                    "parity_aware_centered_same_parity_diagonal_pad_v2"
+                    "parity_aware_centered_same_parity_diagonal_pad_v3"
                 ),
+                "local_c_factor_patch_geometry_policy_id": (
+                    "local_c_factor_patch_geometry_v1"
+                ),
+                "c_with_surface_minimum_roi_size_pixels": 256,
             }
             self.assertEqual(
                 placement_geometry["policy"],
@@ -1286,10 +1469,31 @@ class PipelineSmokeTests(unittest.TestCase):
             record = json.loads(
                 (root / "out" / "synthetic_manifest.jsonl").read_text()
             )
-            self.assertEqual(record["schema_version"], "eafd.synthetic_record.v10")
+            self.assertEqual(record["schema_version"], "eafd.synthetic_record.v11")
+            expected_local_c_geometry = config["synthesis"][
+                "placement_transform"
+            ]["local_c_factor_patch_geometry"]
+            self.assertEqual(
+                record["placement_transform"]["policy"][
+                    "local_c_factor_patch_geometry"
+                ],
+                expected_local_c_geometry,
+            )
+            self.assertEqual(
+                summary["placement_transform"]["policy"][
+                    "local_c_factor_patch_geometry"
+                ],
+                expected_local_c_geometry,
+            )
+            self.assertEqual(
+                persisted_summary["placement_transform"]["policy"][
+                    "local_c_factor_patch_geometry"
+                ],
+                expected_local_c_geometry,
+            )
             self.assertEqual(
                 record["label_consistency"]["policy_id"],
-                "retry_inject_until_retention_appearance_and_atlas_alignment_v10",
+                "retry_inject_until_retention_appearance_and_atlas_alignment_v12",
             )
             self.assertEqual(
                 record["retention_target"]["profile"], "SURFACE_ONLY"

@@ -13,6 +13,11 @@ import numpy as np
 from scipy import ndimage
 
 from .assets import (
+    SURFACE_ATLAS_NATIVE_C_APPEARANCE_SUPPORT_TOLERANCE_PIXELS,
+    SURFACE_ATLAS_NATIVE_C_GEOMETRY_POLICY_ID,
+    SURFACE_ATLAS_NATIVE_C_MAXIMUM_SUPPORT_CLIP_FRACTION,
+    SURFACE_ATLAS_NATIVE_C_RESIZE_COVERAGE_THRESHOLD,
+    SURFACE_ATLAS_NATIVE_C_ROTATION_COVERAGE_THRESHOLD,
     _normalized_semantic_union_maximum_axis_aligned_boundary_run_fraction,
     _normalized_semantic_union_maximum_rotation_invariant_straight_boundary_fraction,
 )
@@ -136,6 +141,7 @@ _SHAPE_ATTESTATION_RELATIVE_TOLERANCE = 1e-6
 _SHAPE_ATTESTATION_ABSOLUTE_TOLERANCE = 1e-6
 _LOSSLESS_ROTATION_GUARD_PIXELS = 1
 _SEMANTIC_COVERAGE_THRESHOLD = 0.10
+_EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 
 
 def _lossless_rotation_canvas_size(
@@ -160,6 +166,31 @@ def _lossless_rotation_canvas_size(
     if padded % 2 != size % 2:
         padded += 1
     return padded
+
+
+def _nearest_resized_interval(
+    low: int,
+    high: int,
+    *,
+    source_size: int,
+    target_size: int,
+) -> tuple[int, int]:
+    """Map one half-open source interval through Torch nearest resize.
+
+    ``torch.nn.functional.interpolate(..., mode="nearest")`` selects source
+    index ``floor(output_index * source_size / target_size)``. Integer ceiling
+    division therefore places the native C content in the same destination
+    frame as the normalized atlas, without rasterizing C onto that 512 px
+    frame first.
+    """
+
+    if not 0 <= low < high <= source_size:
+        raise ValueError("source interval is outside the normalized canvas")
+    start = (low * target_size + source_size - 1) // source_size
+    stop = (high * target_size + source_size - 1) // source_size
+    start = min(max(int(start), 0), target_size)
+    stop = min(max(int(stop), start + 1), target_size)
+    return start, stop
 
 
 def _centered_canvas_axis_placement(
@@ -326,6 +357,45 @@ class AssetTensorStore:
                 raise InputContractError(
                     f"INVALID_ASSET_FACTOR_CONTRACT: {record.asset_id}"
                 )
+            native_c_digest = str(record.native_c_geometry_sha256 or "")
+            if len(native_c_digest) != 64 or any(
+                character not in "0123456789abcdef"
+                for character in native_c_digest
+            ):
+                raise InputContractError(
+                    f"INVALID_ASSET_NATIVE_C_SHA256: {record.asset_id}"
+                )
+            if record.asset_kind == "surface_atlas":
+                x0, y0, x1, y1 = record.source_bbox_xyxy
+                expected_native_shape = (y1 - y0, x1 - x0)
+                if (
+                    record.native_c_geometry_policy_id
+                    != SURFACE_ATLAS_NATIVE_C_GEOMETRY_POLICY_ID
+                    or tuple(record.native_c_geometry_shape_hw)
+                    != expected_native_shape
+                    or expected_native_shape[0] <= 0
+                    or expected_native_shape[1] <= 0
+                    or int(record.native_c_geometry_pixel_count)
+                    != int(record.semantic_pixel_counts.get("C", 0))
+                    or (
+                        int(record.native_c_geometry_pixel_count) > 0
+                    )
+                    != ("C" in record.semantic_factors)
+                ):
+                    raise InputContractError(
+                        "INVALID_ASSET_NATIVE_C_CONTRACT: "
+                        f"{record.asset_id}"
+                    )
+            elif (
+                record.native_c_geometry_policy_id != "not_applicable"
+                or tuple(record.native_c_geometry_shape_hw) != (0, 0)
+                or int(record.native_c_geometry_pixel_count) != 0
+                or native_c_digest != _EMPTY_SHA256
+            ):
+                raise InputContractError(
+                    "INVALID_NON_ATLAS_NATIVE_C_CONTRACT: "
+                    f"{record.asset_id}"
+                )
             self.paths[record.asset_id] = resolved
             # Surface-atlas F/G/D aliases intentionally point at the same NPZ.
             # The resolved path prevents spelling differences from producing
@@ -346,6 +416,9 @@ class AssetTensorStore:
                 np.ndarray,
             ],
         ] = OrderedDict()
+        self.native_c_geometry_cache: dict[
+            tuple[str, str], tuple[np.ndarray, tuple[int, int, int, int]]
+        ] = {}
         self.validated_asset_ids: set[str] = set()
 
     def _load(
@@ -399,14 +472,35 @@ class AssetTensorStore:
                 semantic_raw = np.asarray(payload["semantic_masks"])
                 semantic = np.asarray(semantic_raw, dtype=np.uint8)
                 if record.asset_kind == "surface_atlas":
-                    if "specimen_roi" not in payload.files:
+                    surface_required = {
+                        "specimen_roi",
+                        "content_box_xyxy",
+                        "native_c_geometry_mask",
+                    }
+                    surface_missing = surface_required.difference(payload.files)
+                    if surface_missing:
                         raise InputContractError(
-                            "ASSET_SURFACE_ATLAS_SPECIMEN_ROI_MISSING: "
-                            f"{record.path}"
+                            "ASSET_SURFACE_ATLAS_V11_PAYLOAD_MISSING: "
+                            f"{record.path}/"
+                            + ",".join(sorted(surface_missing))
                         )
                     specimen_domain_raw = np.asarray(payload["specimen_roi"])
+                    content_box_raw = np.asarray(payload["content_box_xyxy"])
+                    # C-empty atlases still carry an attested zero plane in
+                    # the immutable v11 payload, but materializing a native
+                    # specimen-sized zero array for every F/G/D-only donor
+                    # would add gigabytes to the CPU cache.  The NPZ file hash
+                    # and record metadata attest that plane; only C-bearing
+                    # atlases need its raster at generation time.
+                    native_c_raw = (
+                        np.asarray(payload["native_c_geometry_mask"])
+                        if "C" in record.semantic_factors
+                        else None
+                    )
                 else:
                     specimen_domain_raw = None
+                    content_box_raw = None
+                    native_c_raw = None
         else:
             # The physical NPZ was already read and hash-verified through a
             # sibling alias.  Reconstruct its persisted layouts so every alias
@@ -425,6 +519,35 @@ class AssetTensorStore:
             specimen_domain = np.asarray(
                 physical_value[4][0], dtype=np.uint8
             )
+            native_c_cached = self.native_c_geometry_cache.get(
+                self.physical_keys[asset_id]
+            )
+            if (
+                record.asset_kind == "surface_atlas"
+                and "C" in record.semantic_factors
+            ):
+                if native_c_cached is None:  # pragma: no cover - cache invariant
+                    raise InputContractError(
+                        "ASSET_NATIVE_C_CACHE_MISSING: "
+                        f"{record.asset_id}"
+                    )
+                native_c_raw = np.asarray(native_c_cached[0], dtype=np.uint8)
+                content_box_raw = np.asarray(
+                    native_c_cached[1], dtype=np.int32
+                )
+            else:
+                native_c_raw = None
+                if record.asset_kind == "surface_atlas":
+                    if native_c_cached is None:  # pragma: no cover - cache invariant
+                        raise InputContractError(
+                            "ASSET_SURFACE_ATLAS_FRAME_CACHE_MISSING: "
+                            f"{record.asset_id}"
+                        )
+                    content_box_raw = np.asarray(
+                        native_c_cached[1], dtype=np.int32
+                    )
+                else:
+                    content_box_raw = None
         size = int(record.normalized_size)
         expected_shapes = {
             "relative_log_luminance": ((size, size), luminance.shape),
@@ -482,6 +605,96 @@ class AssetTensorStore:
             raise InputContractError(
                 f"ASSET_SURFACE_ATLAS_SPECIMEN_DOMAIN_EMPTY: {record.path}"
             )
+        native_c_geometry: np.ndarray | None = None
+        native_c_content_box: tuple[int, int, int, int] | None = None
+        if record.asset_kind == "surface_atlas":
+            if content_box_raw is None:  # pragma: no cover
+                raise InputContractError(
+                    f"ASSET_SURFACE_ATLAS_CONTENT_BOX_MISSING: {record.path}"
+                )
+            if (
+                content_box_raw.shape != (4,)
+                or not np.issubdtype(content_box_raw.dtype, np.integer)
+            ):
+                raise InputContractError(
+                    "ASSET_SURFACE_ATLAS_CONTENT_BOX_INVALID: "
+                    f"{record.path}"
+                )
+            parsed_content_box = tuple(
+                int(value) for value in content_box_raw.tolist()
+            )
+            cx0, cy0, cx1, cy1 = parsed_content_box
+            if not (
+                0 <= cx0 < cx1 <= size
+                and 0 <= cy0 < cy1 <= size
+            ):
+                raise InputContractError(
+                    "ASSET_SURFACE_ATLAS_CONTENT_BOX_OUT_OF_BOUNDS: "
+                    f"{record.path}"
+                )
+            expected_native_shape = tuple(record.native_c_geometry_shape_hw)
+            native_height, native_width = expected_native_shape
+            inner = max(8, size - 8)
+            native_scale = min(
+                inner / float(max(native_width, 1)),
+                inner / float(max(native_height, 1)),
+            )
+            content_width = max(
+                1,
+                min(size, int(round(native_width * native_scale))),
+            )
+            content_height = max(
+                1,
+                min(size, int(round(native_height * native_scale))),
+            )
+            expected_content_box = (
+                (size - content_width) // 2,
+                (size - content_height) // 2,
+                (size - content_width) // 2 + content_width,
+                (size - content_height) // 2 + content_height,
+            )
+            if parsed_content_box != expected_content_box:
+                raise InputContractError(
+                    "ASSET_SURFACE_ATLAS_NATIVE_C_FRAME_MISMATCH: "
+                    f"{record.path}"
+                )
+            native_c_content_box = parsed_content_box
+            if "C" in record.semantic_factors:
+                if native_c_raw is None:  # pragma: no cover
+                    raise InputContractError(
+                        f"ASSET_SURFACE_ATLAS_NATIVE_C_MISSING: {record.path}"
+                    )
+                if native_c_raw.shape != expected_native_shape:
+                    raise InputContractError(
+                        "ASSET_SURFACE_ATLAS_NATIVE_C_SHAPE_MISMATCH: "
+                        f"{record.path}/{native_c_raw.shape} != "
+                        f"{expected_native_shape}"
+                    )
+                if not np.all((native_c_raw == 0) | (native_c_raw == 1)):
+                    raise InputContractError(
+                        "ASSET_SURFACE_ATLAS_NATIVE_C_NONBINARY: "
+                        f"{record.path}"
+                    )
+                native_c_geometry = np.ascontiguousarray(
+                    native_c_raw,
+                    dtype=np.uint8,
+                )
+                actual_native_count = int(np.count_nonzero(native_c_geometry))
+                if actual_native_count != int(
+                    record.native_c_geometry_pixel_count
+                ):
+                    raise InputContractError(
+                        "ASSET_SURFACE_ATLAS_NATIVE_C_COUNT_MISMATCH: "
+                        f"{record.path}"
+                    )
+                actual_native_sha256 = hashlib.sha256(
+                    native_c_geometry.tobytes()
+                ).hexdigest()
+                if actual_native_sha256 != record.native_c_geometry_sha256:
+                    raise InputContractError(
+                        "ASSET_SURFACE_ATLAS_NATIVE_C_HASH_MISMATCH: "
+                        f"{record.path}"
+                    )
         if not (
             np.isfinite(luminance).all()
             and np.isfinite(chroma).all()
@@ -700,6 +913,17 @@ class AssetTensorStore:
             raise InputContractError(
                 f"ASSET_TRANSFER_GEOMETRY_HASH_MISMATCH: {record.path}"
             )
+        if (
+            record.asset_kind == "surface_atlas"
+            and native_c_content_box is not None
+        ):
+            if native_c_geometry is None:
+                native_c_geometry = np.empty((0, 0), dtype=np.uint8)
+            native_c_geometry.setflags(write=False)
+            self.native_c_geometry_cache[self.physical_keys[asset_id]] = (
+                native_c_geometry,
+                native_c_content_box,
+            )
         return (
             np.ascontiguousarray(luminance[None]),
             np.ascontiguousarray(chroma.transpose(2, 0, 1)),
@@ -740,8 +964,45 @@ class AssetTensorStore:
         self.validated_asset_ids.add(asset_id)
         self.cache[physical_key] = value
         while len(self.cache) > self.cache_items:
-            self.cache.popitem(last=False)
+            evicted_key, _ = self.cache.popitem(last=False)
+            self.native_c_geometry_cache.pop(evicted_key, None)
         return value
+
+    def native_c_geometry_batch(
+        self,
+        asset_ids: list[str],
+    ) -> list[
+        tuple[np.ndarray, tuple[int, int, int, int]] | None
+    ]:
+        """Return immutable native C geometry for surface-atlas records.
+
+        Calling ``get`` first keeps hash verification, alias validation, and
+        cache eviction identical to the normalized tensor path.  Local C
+        factor patches intentionally return ``None`` and retain their existing
+        normalized transform.
+        """
+
+        output: list[
+            tuple[np.ndarray, tuple[int, int, int, int]] | None
+        ] = []
+        for asset_id in asset_ids:
+            self.get(asset_id)
+            record = self.assets[asset_id]
+            if (
+                record.asset_kind != "surface_atlas"
+                or "C" not in record.semantic_factors
+            ):
+                output.append(None)
+                continue
+            value = self.native_c_geometry_cache.get(
+                self.physical_keys[asset_id]
+            )
+            if value is None:  # pragma: no cover - guarded by _load
+                raise InputContractError(
+                    f"ASSET_NATIVE_C_CACHE_MISSING: {record.asset_id}"
+                )
+            output.append(value)
+        return output
 
     def batch(
         self, asset_ids: list[str], device: Any
@@ -788,6 +1049,9 @@ class CompositeBatch:
     visible_source_factor_scores: Any
     transformed_source_specimen_domains: Any | None = None
     transformed_source_specimen_domain_present: Any | None = None
+    native_c_geometry_support_by_placement: (
+        tuple[tuple[dict[str, Any], ...], ...] | None
+    ) = None
 
     def cpu_numpy(self) -> dict[str, Any]:
         outputs = {
@@ -814,6 +1078,10 @@ class CompositeBatch:
                 .cpu()
                 .numpy()
             )
+        if self.native_c_geometry_support_by_placement is not None:
+            outputs["native_c_geometry_support_by_placement"] = (
+                self.native_c_geometry_support_by_placement
+            )
         return outputs
 
 
@@ -834,12 +1102,98 @@ class BatchCompositor:
         self.device = resolve_device(config) if device is None else device
         self._background_c_score_cache: dict[str, float] = {}
 
+    def _native_c_nominal_batch(
+        self,
+        asset_ids: list[str],
+        *,
+        roi_size: int,
+        normalized_source_size: int,
+    ) -> tuple[Any | None, tuple[bool, ...], tuple[bool, ...]]:
+        """Rasterize native atlas C masks once into the nominal ROI frame.
+
+        Continuous appearance and F/G/D semantics intentionally stay on the
+        normalized atlas path. Only C label geometry enters here, so no donor
+        photograph or photographic background can be introduced.
+        """
+
+        getter = getattr(self.asset_store, "native_c_geometry_batch", None)
+        if not callable(getter):
+            # Lightweight test stores and non-production adapters predate the
+            # v11 native geometry API. They retain the normalized test path.
+            return None, tuple(False for _ in asset_ids), tuple(False for _ in asset_ids)
+        native_items = getter(asset_ids)
+        if len(native_items) != len(asset_ids):
+            raise InputContractError("ASSET_NATIVE_C_BATCH_LENGTH_MISMATCH")
+        authoritative = tuple(item is not None for item in native_items)
+        source_nonempty = tuple(
+            bool(item is not None and np.asarray(item[0]).any())
+            for item in native_items
+        )
+        if not any(authoritative):
+            return None, authoritative, source_nonempty
+
+        torch = self.torch
+        F = self.functional
+        nominal = torch.zeros(
+            (len(asset_ids), 1, roi_size, roi_size),
+            dtype=torch.uint8,
+        )
+        for index, item in enumerate(native_items):
+            if item is None:
+                continue
+            native_mask, content_box = item
+            cx0, cy0, cx1, cy1 = content_box
+            target_x0, target_x1 = _nearest_resized_interval(
+                cx0,
+                cx1,
+                source_size=normalized_source_size,
+                target_size=roi_size,
+            )
+            target_y0, target_y1 = _nearest_resized_interval(
+                cy0,
+                cy1,
+                source_size=normalized_source_size,
+                target_size=roi_size,
+            )
+            target_width = target_x1 - target_x0
+            target_height = target_y1 - target_y0
+            native = torch.tensor(
+                np.asarray(native_mask, dtype=np.uint8),
+                dtype=torch.float32,
+            )[None, None]
+            if (
+                target_height < int(native.shape[-2])
+                or target_width < int(native.shape[-1])
+            ):
+                resized = F.interpolate(
+                    native,
+                    size=(target_height, target_width),
+                    mode="area",
+                ) >= SURFACE_ATLAS_NATIVE_C_RESIZE_COVERAGE_THRESHOLD
+            else:
+                resized = F.interpolate(
+                    native,
+                    size=(target_height, target_width),
+                    mode="nearest",
+                ) > 0.5
+            nominal[
+                index,
+                0,
+                target_y0:target_y1,
+                target_x0:target_x1,
+            ] = resized[0, 0].to(dtype=torch.uint8)
+        return (
+            nominal.to(device=self.device, non_blocking=True),
+            authoritative,
+            source_nonempty,
+        )
+
     def _rotate_bucket(
         self,
         asset_ids: list[str],
         angles_degrees: list[float],
         roi_size: int,
-    ) -> tuple[Any, Any, Any, Any, Any, int]:
+    ) -> tuple[Any, Any, Any, Any, Any, int, tuple[dict[str, Any], ...]]:
         torch = self.torch
         F = self.functional
         transform_policy = getattr(self, "config", {}).get(
@@ -871,9 +1225,58 @@ class BatchCompositor:
                 asset_ids, self.device
             )
         )
+        asset_records = getattr(self.asset_store, "assets", {})
+        c_factor_patch_rows = tuple(
+            bool(
+                (record := asset_records.get(asset_id)) is not None
+                and record.asset_kind == "factor_patch"
+                and record.primary_factor == "C"
+            )
+            for asset_id in asset_ids
+        )
+        c_factor_patch_row_mask = torch.tensor(
+            c_factor_patch_rows,
+            dtype=torch.bool,
+            device=self.device,
+        )[:, None, None]
+        local_c_geometry_policy = transform_policy.get(
+            "local_c_factor_patch_geometry"
+        )
+        if any(c_factor_patch_rows):
+            if not isinstance(local_c_geometry_policy, dict):
+                raise InputContractError(
+                    "LOCAL_C_FACTOR_PATCH_GEOMETRY_POLICY_MISSING"
+                )
+            local_c_downscale_threshold = float(
+                local_c_geometry_policy["downscale_coverage_threshold"]
+            )
+            local_c_rotation_threshold = float(
+                local_c_geometry_policy["rotation_coverage_threshold"]
+            )
+        else:
+            # These values are not consumed when no row is a local C patch.
+            local_c_downscale_threshold = semantic_threshold
+            local_c_rotation_threshold = semantic_threshold
+        c_index = FACTORS.index("C")
         source_size = int(semantic.shape[-1])
         if int(semantic.shape[-2]) != source_size:
             raise ValueError("factor assets must use square semantic canvases")
+        native_c_nominal, native_c_authoritative, native_c_source_nonempty = (
+            self._native_c_nominal_batch(
+                asset_ids,
+                roi_size=roi_size,
+                normalized_source_size=source_size,
+            )
+        )
+        native_c_geometry_support: list[dict[str, Any]] = [
+            {
+                "policy_id": "not_applicable",
+                "applicable": False,
+                "accepted": True,
+                "failure_reasons": [],
+            }
+            for _ in asset_ids
+        ]
         luminance = F.interpolate(
             luminance,
             size=(roi_size, roi_size),
@@ -915,9 +1318,16 @@ class BatchCompositor:
             semantic_source = semantic.float()
             if semantic_source.device.type == "mps":
                 semantic_source = semantic_source.cpu()
-            semantic = F.interpolate(
+            semantic_coverage = F.interpolate(
                 semantic_source, size=(roi_size, roi_size), mode="area"
-            ).to(device=self.device) > semantic_threshold
+            ).to(device=self.device)
+            semantic = semantic_coverage > semantic_threshold
+            semantic[:, c_index] = torch.where(
+                c_factor_patch_row_mask,
+                semantic_coverage[:, c_index]
+                >= local_c_downscale_threshold,
+                semantic[:, c_index],
+            )
         else:
             semantic = F.interpolate(
                 semantic.float(), size=(roi_size, roi_size), mode="nearest"
@@ -978,13 +1388,127 @@ class BatchCompositor:
             padding_mode="zeros",
             align_corners=False,
         ).clamp(0.0, 1.0)
-        rotated_semantic = F.grid_sample(
+        rotated_semantic_coverage = F.grid_sample(
             semantic,
             grid,
             mode="bilinear",
             padding_mode="zeros",
             align_corners=False,
-        ) > semantic_threshold
+        )
+        rotated_semantic = rotated_semantic_coverage > semantic_threshold
+        rotated_semantic[:, c_index] = torch.where(
+            c_factor_patch_row_mask,
+            rotated_semantic_coverage[:, c_index]
+            >= local_c_rotation_threshold,
+            rotated_semantic[:, c_index],
+        )
+        if native_c_nominal is not None:
+            native_c_padded = F.pad(
+                native_c_nominal.float(),
+                padding,
+                mode="constant",
+                value=0.0,
+            )
+            rotated_native_c = F.grid_sample(
+                native_c_padded,
+                grid,
+                mode="bilinear",
+                padding_mode="zeros",
+                align_corners=False,
+            ) >= SURFACE_ATLAS_NATIVE_C_ROTATION_COVERAGE_THRESHOLD
+            normalized_c_envelope = rotated_semantic[
+                :, c_index : c_index + 1
+            ]
+            tolerance = int(
+                SURFACE_ATLAS_NATIVE_C_APPEARANCE_SUPPORT_TOLERANCE_PIXELS
+            )
+            if tolerance > 0:
+                safe_c_support = F.max_pool2d(
+                    normalized_c_envelope.float(),
+                    kernel_size=2 * tolerance + 1,
+                    stride=1,
+                    padding=tolerance,
+                ) > 0.0
+            else:
+                safe_c_support = normalized_c_envelope
+            authoritative = torch.tensor(
+                native_c_authoritative,
+                dtype=torch.bool,
+                device=self.device,
+            )[:, None, None, None]
+            outside_support = rotated_native_c & ~safe_c_support & authoritative
+            counts = torch.stack(
+                (
+                    rotated_native_c.flatten(1).float().sum(dim=1),
+                    outside_support.flatten(1).float().sum(dim=1),
+                ),
+                dim=1,
+            ).detach().cpu().tolist()
+            geometry_valid = list(native_c_authoritative)
+            for index, is_authoritative in enumerate(native_c_authoritative):
+                if not is_authoritative:
+                    continue
+                before, outside = (int(value) for value in counts[index])
+                clipped_fraction = outside / float(max(before, 1))
+                if (
+                    native_c_source_nonempty[index]
+                    and before == 0
+                ) or clipped_fraction > (
+                    SURFACE_ATLAS_NATIVE_C_MAXIMUM_SUPPORT_CLIP_FRACTION
+                ):
+                    # A candidate-level mismatch must not abort a long run.
+                    # Clearing only this C plane makes the required-factor
+                    # contract reject and resample the candidate, while never
+                    # falling back to the widened normalized C geometry.
+                    geometry_valid[index] = False
+            geometry_valid_tensor = torch.tensor(
+                geometry_valid,
+                dtype=torch.bool,
+                device=self.device,
+            )[:, None, None, None]
+            clipped_native_c = (
+                rotated_native_c & safe_c_support & geometry_valid_tensor
+            )
+            resulting_counts = (
+                clipped_native_c.flatten(1).float().sum(dim=1)
+                .detach()
+                .cpu()
+                .tolist()
+            )
+            for index, is_authoritative in enumerate(native_c_authoritative):
+                if not is_authoritative:
+                    continue
+                before, outside = (int(value) for value in counts[index])
+                outside_fraction = outside / float(max(before, 1))
+                accepted = bool(geometry_valid[index])
+                native_c_geometry_support[index] = {
+                    "policy_id": SURFACE_ATLAS_NATIVE_C_GEOMETRY_POLICY_ID,
+                    "applicable": True,
+                    "appearance_support_tolerance_pixels": tolerance,
+                    "maximum_appearance_support_clip_fraction": float(
+                        SURFACE_ATLAS_NATIVE_C_MAXIMUM_SUPPORT_CLIP_FRACTION
+                    ),
+                    "source_nonempty": bool(native_c_source_nonempty[index]),
+                    "transformed_pixel_count_before_support_clip": before,
+                    "outside_support_pixel_count": outside,
+                    "outside_support_fraction": float(outside_fraction),
+                    "support_clipped_pixel_count": outside,
+                    "resulting_pixel_count": int(resulting_counts[index]),
+                    "support_clip_applied": bool(outside > 0 and accepted),
+                    "cleared_pixel_count": before if not accepted else 0,
+                    "cleared_for_retry": not accepted,
+                    "accepted": accepted,
+                    "failure_reasons": (
+                        []
+                        if accepted
+                        else ["native_c_geometry_support_mismatch"]
+                    ),
+                }
+            rotated_semantic[:, c_index : c_index + 1] = torch.where(
+                authoritative,
+                clipped_native_c,
+                normalized_c_envelope,
+            )
         rotated_specimen_domain = F.grid_sample(
             specimen_domain,
             grid,
@@ -1004,6 +1528,7 @@ class BatchCompositor:
             rotated_semantic,
             rotated_specimen_domain,
             canvas_size,
+            tuple(native_c_geometry_support),
         )
 
     def _apply_c_factor_patch_visibility_floor(
@@ -2068,6 +2593,20 @@ class BatchCompositor:
                 dtype=torch.bool,
                 device=self.device,
             )
+            native_c_geometry_support_by_placement: list[list[dict[str, Any]]] = [
+                [
+                    {
+                        "z_order": int(placement.z_order),
+                        "asset_id": placement.asset_id,
+                        "policy_id": "not_applicable",
+                        "applicable": False,
+                        "accepted": True,
+                        "failure_reasons": [],
+                    }
+                    for placement in recipe.placements
+                ]
+                for recipe in recipes_tuple
+            ]
             threshold = float(
                 self.config["synthesis"]["occlusion_alpha_threshold"]
             )
@@ -2085,12 +2624,18 @@ class BatchCompositor:
                         semantic,
                         specimen_domain,
                         canvas_size,
+                        native_c_geometry_support,
                     ) = self._rotate_bucket(
                         [entry[1].asset_id for entry in entries],
                         [entry[1].rotation_degrees for entry in entries],
                         roi_size,
                     )
                     for local_index, (batch_index, placement) in enumerate(entries):
+                        native_c_geometry_support_by_placement[batch_index][slot] = {
+                            "z_order": int(placement.z_order),
+                            "asset_id": placement.asset_id,
+                            **native_c_geometry_support[local_index],
+                        }
                         is_surface_atlas = placement.asset_kind == "surface_atlas"
                         if is_surface_atlas:
                             transformed_source_specimen_domain_present[
@@ -2276,5 +2821,9 @@ class BatchCompositor:
                 ),
                 transformed_source_specimen_domain_present=(
                     transformed_source_specimen_domain_present
+                ),
+                native_c_geometry_support_by_placement=tuple(
+                    tuple(entries)
+                    for entries in native_c_geometry_support_by_placement
                 ),
             )

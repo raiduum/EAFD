@@ -18,7 +18,7 @@ from .utils import stable_digest
 
 
 # These fields were user-tunable local F/G/D patch-selection controls before
-# the v0.10 whole-specimen atlas contract.  They remain in the resolved config
+# the v0.11 whole-specimen atlas contract.  They remain in the resolved config
 # at their historical values solely to preserve existing recipe fingerprints
 # and deterministic RNG namespaces.  They are deliberately absent from the
 # public YAML and validation rejects any attempted override.
@@ -68,6 +68,15 @@ _LEGACY_LOCAL_SURFACE_COMPATIBILITY: dict[str, Any] = {
     "c_surface_spatial_coupling_probability": 0.60,
     "c_surface_spatial_coupling_distance_fraction": [0.02, 0.16],
     "prefer_same_source_companion": True,
+}
+
+
+_LOCAL_C_FACTOR_PATCH_GEOMETRY: dict[str, Any] = {
+    "policy_id": "local_c_factor_patch_geometry_v1",
+    "applicability": "factor_patch_primary_C_v1",
+    "downscale_coverage_threshold": 0.33,
+    "rotation_coverage_threshold": 0.45,
+    "c_with_surface_minimum_roi_size_pixels": 256,
 }
 
 
@@ -159,7 +168,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "surface_atlas_overscan_fraction": 1.20,
         "surface_atlas_bucket_step": 64,
         "placement_transform": {
-            "policy_id": "parity_aware_centered_same_parity_diagonal_pad_v2",
+            "policy_id": "parity_aware_centered_same_parity_diagonal_pad_v3",
             "canvas_guard_pixels": 1,
             "continuous_interpolation": "bilinear",
             "semantic_downscale_interpolation": "area",
@@ -171,13 +180,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "d_subset_f_postcondition": True,
             "surface_atlas_source_domain_erosion_pixels": 2,
             "surface_atlas_source_domain_coverage_threshold": 0.999999,
+            "local_c_factor_patch_geometry": copy.deepcopy(
+                _LOCAL_C_FACTOR_PATCH_GEOMETRY
+            ),
         },
         "occlusion_alpha_threshold": 0.90,
         "writer_workers": 4,
         "output_image_format": "png",
         "output_mask_polarity": "black_foreground",
         "retention_targets": {
-            "policy_id": "deterministic_retained_factor_target_v2",
+            "policy_id": "deterministic_retained_factor_target_v4",
             "profile_probabilities": {
                 "C_ONLY": 0.05,
                 "C_WITH_SURFACE": 0.35,
@@ -188,17 +200,30 @@ DEFAULT_CONFIG: dict[str, Any] = {
                 "G": 0.40,
                 "D": 0.35,
             },
+            "semantic_pattern_probabilities": {
+                "C_WITH_SURFACE": {
+                    "CF": 0.20,
+                    "CFG": 0.35,
+                    "CFGD": 0.45,
+                },
+                "SURFACE_ONLY": {
+                    "F": 0.02,
+                    "FG": 0.08,
+                    "FGD": 0.90,
+                },
+            },
             **copy.deepcopy(_LEGACY_LOCAL_SURFACE_COMPATIBILITY),
             "surface_asset_locality_policy_id": "whole_specimen_surface_atlas_v1",
             "asset_count_by_profile": {
                 "C_ONLY": [1, 2],
-                "C_WITH_SURFACE": [1, 1],
+                "C_WITH_SURFACE": [1, 2],
                 "SURFACE_ONLY": [1, 1],
             },
         },
         "label_consistency": {
-            "policy_id": "retry_inject_until_retention_appearance_and_atlas_alignment_v10",
-            "max_inject_attempts": 32,
+            "policy_id": "retry_inject_until_retention_appearance_and_atlas_alignment_v12",
+            "max_inject_attempts": 128,
+            "retry_min_residual_strength": 1.15,
             "clip_unretained_injected_appearance": True,
             "recipient_surface_appearance_feather": {
                 "policy_id": "recipient_surface_inner_cosine_feather_v1",
@@ -275,7 +300,8 @@ def _range(config: dict[str, Any], path: str) -> tuple[float, float]:
         value = value[part]
     if not isinstance(value, list) or len(value) != 2:
         raise ConfigurationError(f"{path} must contain exactly two values")
-    low, high = float(value[0]), float(value[1])
+    low = _finite_number(value[0], f"{path}[0]")
+    high = _finite_number(value[1], f"{path}[1]")
     if low > high:
         raise ConfigurationError(f"{path} lower bound exceeds upper bound")
     return low, high
@@ -325,6 +351,52 @@ def _probability_mapping(
     ):
         raise ConfigurationError(f"{path} probabilities must sum to 1")
     return probabilities
+
+
+def _semantic_pattern_probability_mapping(
+    value: Any,
+    path: str,
+) -> None:
+    profiles = ("C_WITH_SURFACE", "SURFACE_ONLY")
+    if not isinstance(value, dict) or set(value) != set(profiles):
+        raise ConfigurationError(
+            f"{path} must define exactly {','.join(profiles)}"
+        )
+    for profile in profiles:
+        mapping = value[profile]
+        profile_path = f"{path}.{profile}"
+        if not isinstance(mapping, dict) or not mapping:
+            raise ConfigurationError(f"{profile_path} must be a nonempty mapping")
+        for pattern in mapping:
+            pattern_path = f"{profile_path}.{pattern}"
+            if not isinstance(pattern, str) or not pattern:
+                raise ConfigurationError(
+                    f"{profile_path} pattern labels must be nonempty strings"
+                )
+            factors = tuple(pattern)
+            if (
+                len(set(factors)) != len(factors)
+                or any(factor not in FACTORS for factor in factors)
+                or factors
+                != tuple(factor for factor in FACTORS if factor in factors)
+            ):
+                raise ConfigurationError(
+                    f"{pattern_path} must use unique factors in CFGD order"
+                )
+            if "D" in factors and "F" not in factors:
+                raise ConfigurationError(
+                    f"{pattern_path} requires F when D is present"
+                )
+            surface_factors = set(factors) & {"F", "G", "D"}
+            if not surface_factors:
+                raise ConfigurationError(
+                    f"{pattern_path} must contain at least one surface factor"
+                )
+            if profile == "C_WITH_SURFACE" and "C" not in factors:
+                raise ConfigurationError(f"{pattern_path} must contain C")
+            if profile == "SURFACE_ONLY" and "C" in factors:
+                raise ConfigurationError(f"{pattern_path} cannot contain C")
+        _probability_mapping(mapping, tuple(mapping), profile_path)
 
 
 def validate_config(config: dict[str, Any]) -> None:
@@ -379,7 +451,7 @@ def validate_config(config: dict[str, Any]) -> None:
         expected_legacy_surface_region_controls
     ):
         raise ConfigurationError(
-            "v0.10 whole-specimen atlases do not support legacy F/G/D local "
+            "v0.11 whole-specimen atlases do not support legacy F/G/D local "
             "region overrides; remove those fields from the user config"
         )
     if assets.get("semantic_companion_policy") != (
@@ -390,7 +462,7 @@ def validate_config(config: dict[str, Any]) -> None:
         0.35
     ):
         raise ConfigurationError(
-            "v0.10 whole-specimen atlases require the legacy no-op "
+            "v0.11 whole-specimen atlases require the legacy no-op "
             "assets.overlap_semantic_fraction compatibility value 0.35"
         )
     transfer_geometry = assets.get("surface_transfer_geometry")
@@ -403,7 +475,7 @@ def validate_config(config: dict[str, Any]) -> None:
         expected_legacy_surface_transfer
     ):
         raise ConfigurationError(
-            "v0.10 whole-specimen atlases do not support legacy local-surface "
+            "v0.11 whole-specimen atlases do not support legacy local-surface "
             "transfer overrides; remove assets.surface_transfer_geometry "
             "from the user config"
         )
@@ -574,7 +646,7 @@ def validate_config(config: dict[str, Any]) -> None:
         )
     placement_transform = synthesis.get("placement_transform")
     expected_transform = {
-        "policy_id": "parity_aware_centered_same_parity_diagonal_pad_v2",
+        "policy_id": "parity_aware_centered_same_parity_diagonal_pad_v3",
         "canvas_guard_pixels": 1,
         "continuous_interpolation": "bilinear",
         "semantic_downscale_interpolation": "area",
@@ -586,6 +658,7 @@ def validate_config(config: dict[str, Any]) -> None:
         "d_subset_f_postcondition": True,
         "surface_atlas_source_domain_erosion_pixels": 2,
         "surface_atlas_source_domain_coverage_threshold": 0.999999,
+        "local_c_factor_patch_geometry": _LOCAL_C_FACTOR_PATCH_GEOMETRY,
     }
     if not isinstance(placement_transform, dict) or placement_transform != (
         expected_transform
@@ -601,7 +674,7 @@ def validate_config(config: dict[str, Any]) -> None:
         0.35
     ):
         raise ConfigurationError(
-            "v0.10 does not sample legacy composite surface patches; remove "
+            "v0.11 does not sample legacy composite surface patches; remove "
             "synthesis.composite_asset_probability from the user config"
         )
     retention_targets = synthesis.get("retention_targets")
@@ -609,6 +682,7 @@ def validate_config(config: dict[str, Any]) -> None:
         "policy_id",
         "profile_probabilities",
         "surface_factor_probabilities",
+        "semantic_pattern_probabilities",
         "surface_asset_locality_policy_id",
         "asset_count_by_profile",
     } | set(_LEGACY_LOCAL_SURFACE_COMPATIBILITY)
@@ -617,7 +691,7 @@ def validate_config(config: dict[str, Any]) -> None:
     ):
         raise ConfigurationError("synthesis.retention_targets keys are invalid")
     if retention_targets["policy_id"] != (
-        "deterministic_retained_factor_target_v2"
+        "deterministic_retained_factor_target_v4"
     ):
         raise ConfigurationError("unsupported retention target policy")
     profile_probabilities = _probability_mapping(
@@ -629,6 +703,10 @@ def validate_config(config: dict[str, Any]) -> None:
         retention_targets["surface_factor_probabilities"],
         ("F", "G", "D"),
         "synthesis.retention_targets.surface_factor_probabilities",
+    )
+    _semantic_pattern_probability_mapping(
+        retention_targets["semantic_pattern_probabilities"],
+        "synthesis.retention_targets.semantic_pattern_probabilities",
     )
     if retention_targets["surface_asset_locality_policy_id"] != (
         "whole_specimen_surface_atlas_v1"
@@ -642,7 +720,7 @@ def validate_config(config: dict[str, Any]) -> None:
         _LEGACY_LOCAL_SURFACE_COMPATIBILITY
     ):
         raise ConfigurationError(
-            "v0.10 whole-specimen atlases do not support legacy local-surface "
+            "v0.11 whole-specimen atlases do not support legacy local-surface "
             "retention overrides; remove those fields from the user config"
         )
     if int(assets["normalized_size"]) != 512:
@@ -686,18 +764,19 @@ def validate_config(config: dict[str, Any]) -> None:
             )
     if count_ranges != {
         "C_ONLY": [1, 2],
-        "C_WITH_SURFACE": [1, 1],
+        "C_WITH_SURFACE": [1, 2],
         "SURFACE_ONLY": [1, 1],
     }:
         raise ConfigurationError(
             "whole_specimen_surface_atlas_v1 requires C_ONLY=[1,2], "
-            "C_WITH_SURFACE=[1,1], and SURFACE_ONLY=[1,1]"
+            "C_WITH_SURFACE=[1,2], and SURFACE_ONLY=[1,1]"
         )
 
     consistency = synthesis.get("label_consistency")
     expected_consistency_keys = {
         "policy_id",
         "max_inject_attempts",
+        "retry_min_residual_strength",
         "clip_unretained_injected_appearance",
         "recipient_surface_appearance_feather",
         "preobservation_appearance_support",
@@ -708,7 +787,7 @@ def validate_config(config: dict[str, Any]) -> None:
     ):
         raise ConfigurationError("synthesis.label_consistency keys are invalid")
     if consistency["policy_id"] != (
-        "retry_inject_until_retention_appearance_and_atlas_alignment_v10"
+        "retry_inject_until_retention_appearance_and_atlas_alignment_v12"
     ):
         raise ConfigurationError("unsupported synthesis label consistency policy")
     maximum_attempts = _positive_integer(
@@ -718,6 +797,18 @@ def validate_config(config: dict[str, Any]) -> None:
     if maximum_attempts > 128:
         raise ConfigurationError(
             "synthesis.label_consistency.max_inject_attempts must be <= 128"
+        )
+    retry_min_strength = _finite_number(
+        consistency["retry_min_residual_strength"],
+        "synthesis.label_consistency.retry_min_residual_strength",
+    )
+    min_strength, max_strength = _range(
+        config, "synthesis.residual_strength"
+    )
+    if not min_strength <= retry_min_strength <= max_strength:
+        raise ConfigurationError(
+            "synthesis.label_consistency.retry_min_residual_strength must be "
+            "within synthesis.residual_strength"
         )
     if consistency["clip_unretained_injected_appearance"] is not True:
         raise ConfigurationError(

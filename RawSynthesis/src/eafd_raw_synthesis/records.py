@@ -139,7 +139,7 @@ class AssetRecord:
     source_specimen_area_fraction: float
     semantic_pixel_counts: dict[str, int]
     overlap_fractions: dict[str, float]
-    # Geometry audit fields introduced by v8 and retained by the v9/v10
+    # Geometry audit fields introduced by v8 and retained by the v9/v10/v11
     # contracts. They describe the normalized primary plane actually consumed
     # by synthesis, rather than an approximation from the source-resolution
     # bounding box.
@@ -155,7 +155,8 @@ class AssetRecord:
     transfer_geometry_policy_id: str
     transfer_geometry_sha256: str
     # v9 introduced a conservative compact-and-thin donor guard. Defaults keep
-    # focused unit-test records concise; persisted v10 banks attest these fields.
+    # focused unit-test records concise; persisted v10/v11 banks attest these
+    # fields.
     normalized_semantic_union_compactness: float = 0.0
     normalized_semantic_union_feret_over_mean_interior_thickness: float = 0.0
     normalized_semantic_union_robust_straight_boundary_fraction: float = 0.0
@@ -172,12 +173,26 @@ class AssetRecord:
     source_bank_id: str | None = None
     source_asset_id: str | None = None
     source_image_sha256: str | None = None
+    # v11 keeps a native-resolution C geometry plane beside every surface
+    # atlas.  The normalized C plane remains an appearance-support envelope;
+    # synthesis rasterizes this attested native plane directly into the final
+    # placement geometry so a 512 px bottleneck cannot thicken or merge cracks.
+    native_c_geometry_policy_id: str = "not_applicable"
+    native_c_geometry_shape_hw: tuple[int, int] = (0, 0)
+    native_c_geometry_pixel_count: int = 0
+    native_c_geometry_sha256: str = (
+        "e3b0c44298fc1c149afbf4c8996fb924"
+        "27ae41e4649b934ca495991b7852b855"
+    )
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["source_bbox_xyxy"] = list(self.source_bbox_xyxy)
         data["transfer_crop_xyxy"] = list(self.transfer_crop_xyxy)
         data["semantic_factors"] = list(self.semantic_factors)
+        data["native_c_geometry_shape_hw"] = list(
+            self.native_c_geometry_shape_hw
+        )
         for key in (
             "source_dataset_fingerprint",
             "source_bank_id",
@@ -190,8 +205,23 @@ class AssetRecord:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "AssetRecord":
+        required_v11_native_c_fields = {
+            "native_c_geometry_policy_id",
+            "native_c_geometry_shape_hw",
+            "native_c_geometry_pixel_count",
+            "native_c_geometry_sha256",
+        }
+        missing = sorted(required_v11_native_c_fields - set(data))
+        if missing:
+            raise KeyError(
+                "ASSET_V11_NATIVE_C_ATTESTATION_MISSING: "
+                + ",".join(missing)
+            )
         values = dict(data)
         values["source_bbox_xyxy"] = tuple(values["source_bbox_xyxy"])
         values["transfer_crop_xyxy"] = tuple(values["transfer_crop_xyxy"])
         values["semantic_factors"] = tuple(values["semantic_factors"])
+        values["native_c_geometry_shape_hw"] = tuple(
+            values["native_c_geometry_shape_hw"]
+        )
         return cls(**values)

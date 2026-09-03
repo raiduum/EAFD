@@ -28,9 +28,16 @@ from .surface_geometry import (
 from .utils import read_json, sha256_file, stable_digest, write_json_atomic
 
 
-ASSET_BANK_SCHEMA_VERSION = "eafd.factor_asset_bank.v10"
+ASSET_BANK_SCHEMA_VERSION = "eafd.factor_asset_bank.v11"
 _SEMANTIC_COMPANION_POLICY = "intersecting_component_iou_v1"
 _WHOLE_SPECIMEN_SURFACE_ATLAS_POLICY = "whole_specimen_surface_atlas_v1"
+SURFACE_ATLAS_NATIVE_C_GEOMETRY_POLICY_ID = (
+    "source_specimen_bbox_native_c_direct_raster_v1"
+)
+SURFACE_ATLAS_NATIVE_C_RESIZE_COVERAGE_THRESHOLD = 0.33
+SURFACE_ATLAS_NATIVE_C_ROTATION_COVERAGE_THRESHOLD = 0.50
+SURFACE_ATLAS_NATIVE_C_APPEARANCE_SUPPORT_TOLERANCE_PIXELS = 1
+SURFACE_ATLAS_NATIVE_C_MAXIMUM_SUPPORT_CLIP_FRACTION = 0.01
 _SURFACE_REFERENCE_GRID_MAX_SIZE = 128
 _SURFACE_REFERENCE_SIGMA_FRACTION = 1.0 / 16.0
 SURFACE_ATLAS_MANIFEST_POLICY: dict[str, Any] = {
@@ -43,6 +50,28 @@ SURFACE_ATLAS_MANIFEST_POLICY: dict[str, Any] = {
     "appearance_support": "semantic_union_hard_zero_v1",
     "surface_boundary_policy": "overscanned_source_domain_recipient_clip_v1",
     "alpha_policy": "semantic_inner_distance_feather_no_floor_v1",
+    "c_geometry": {
+        "policy_id": SURFACE_ATLAS_NATIVE_C_GEOMETRY_POLICY_ID,
+        "coordinate_frame": "source_specimen_bbox_native_v1",
+        "normalized_c_plane_role": "appearance_support_envelope_only_v1",
+        "resize_interpolation": "area",
+        "resize_coverage_threshold": (
+            SURFACE_ATLAS_NATIVE_C_RESIZE_COVERAGE_THRESHOLD
+        ),
+        "upscale_interpolation": "nearest",
+        "rotation_interpolation": "bilinear",
+        "rotation_coverage_threshold": (
+            SURFACE_ATLAS_NATIVE_C_ROTATION_COVERAGE_THRESHOLD
+        ),
+        "appearance_support_tolerance_pixels": (
+            SURFACE_ATLAS_NATIVE_C_APPEARANCE_SUPPORT_TOLERANCE_PIXELS
+        ),
+        "maximum_appearance_support_clip_fraction": (
+            SURFACE_ATLAS_NATIVE_C_MAXIMUM_SUPPORT_CLIP_FRACTION
+        ),
+        "recipient_clip": "sealed_recipient_specimen_roi_v1",
+        "rgb_source": "none_geometry_only_v1",
+    },
     "primary_aliases": ["F", "G", "D"],
 }
 _EIGHT_CONNECTED_STRUCTURE = np.ones((3, 3), dtype=np.uint8)
@@ -723,6 +752,15 @@ def _whole_specimen_atlas_arrays(
         np.zeros_like(support, dtype=np.float32),
         normalized_size=normalized_size,
     )
+    # Persist the exact specimen-bbox C annotation separately from the 512 px
+    # atlas.  The normalized C plane above is still needed to bound relative
+    # appearance, but it is not authoritative label geometry: conservative
+    # whole-specimen downsampling necessarily widens thin cracks.  Generation
+    # consumes this native binary plane only as geometry and never as RGB.
+    arrays["native_c_geometry_mask"] = np.ascontiguousarray(
+        semantic_masks[FACTORS.index("C")],
+        dtype=np.uint8,
+    )
     content_box = tuple(
         int(value) for value in arrays["content_box_xyxy"].tolist()
     )
@@ -936,6 +974,16 @@ def build_asset_bank(
                 normalized_union_primitives = binary_surface_primitive_metrics(
                     normalized_semantic_union
                 )
+                native_c_geometry = np.asarray(
+                    atlas_arrays["native_c_geometry_mask"],
+                    dtype=np.uint8,
+                )
+                native_c_geometry_sha256 = hashlib.sha256(
+                    np.ascontiguousarray(
+                        native_c_geometry,
+                        dtype=np.uint8,
+                    ).tobytes()
+                ).hexdigest()
                 atlas_geometry_sha256 = stable_digest(
                     {
                         "policy_id": _WHOLE_SPECIMEN_SURFACE_ATLAS_POLICY,
@@ -1139,6 +1187,18 @@ def build_asset_bank(
                                 "dataset_fingerprint"
                             ],
                             source_image_sha256=sample.image_sha256,
+                            native_c_geometry_policy_id=(
+                                SURFACE_ATLAS_NATIVE_C_GEOMETRY_POLICY_ID
+                            ),
+                            native_c_geometry_shape_hw=tuple(
+                                int(value) for value in native_c_geometry.shape
+                            ),
+                            native_c_geometry_pixel_count=int(
+                                np.count_nonzero(native_c_geometry)
+                            ),
+                            native_c_geometry_sha256=(
+                                native_c_geometry_sha256
+                            ),
                         )
                     )
 
