@@ -118,17 +118,24 @@ class RecipientSurfacePostsealVisibilityTests(unittest.TestCase):
             },
         )
 
-    def _case(self, c_mask: np.ndarray) -> tuple[CompositeBatch, dict]:
-        shape = c_mask.shape
+    def _case(
+        self,
+        factor_mask: np.ndarray,
+        *,
+        factor: str = "C",
+        damaged_value: float = 0.10,
+    ) -> tuple[CompositeBatch, dict]:
+        shape = factor_mask.shape
         surface = np.zeros(shape, dtype=bool)
         surface[4:-4, 4:-4] = True
         background = torch.full((1, 3, *shape), 0.50, dtype=torch.float32)
         current = background.clone()
-        current[0, :, torch.from_numpy(c_mask)] = 0.10
+        current[0, :, torch.from_numpy(factor_mask)] = damaged_value
         factors = torch.zeros(
             (1, len(FACTORS), *shape), dtype=torch.bool
         )
-        factors[0, 0] = torch.from_numpy(c_mask)
+        factor_index = FACTORS.index(factor)
+        factors[0, factor_index] = torch.from_numpy(factor_mask)
         total = torch.zeros((1, *shape), dtype=torch.bool)
         composite = CompositeBatch(
             recipes=(self._recipe(),),
@@ -147,12 +154,14 @@ class RecipientSurfacePostsealVisibilityTests(unittest.TestCase):
             visible_source_factor_scores=torch.ones((1, len(FACTORS))),
         )
         retained = np.zeros((len(FACTORS), *shape), dtype=bool)
-        retained[0] = c_mask
+        retained[factor_index] = factor_mask
+        factor_scores = {name: 0.0 for name in FACTORS}
+        factor_scores[factor] = 1.0
         scoring = {
             "eafd_level": "H",
-            "factor_scores": {"C": 1.0, "F": 0.0, "G": 0.0, "D": 0.0},
+            "factor_scores": factor_scores,
             "retained_factor_masks": retained,
-            "eafd_mask": c_mask,
+            "eafd_mask": factor_mask,
         }
         return composite, scoring
 
@@ -171,6 +180,15 @@ class RecipientSurfacePostsealVisibilityTests(unittest.TestCase):
         self.assertFalse(feather["accepted"])
         self.assertEqual(
             feather["postseal_8bit_delta_e"]["failing_factors"], ["C"]
+        )
+        c_support = feather["postseal_8bit_delta_e"]["factors"]["C"]
+        self.assertEqual(
+            c_support["visibility_support_domain"],
+            "full_retained_injected_factor",
+        )
+        self.assertEqual(
+            c_support["visibility_evaluated_pixel_count"],
+            c_support["retained_injected_pixel_count"],
         )
         outside = torch.from_numpy(~rim_c)
         observed_background = self.compositor._apply_observation(
@@ -199,6 +217,114 @@ class RecipientSurfacePostsealVisibilityTests(unittest.TestCase):
         )
         support = torch.from_numpy(interior_c)
         self.assertTrue(torch.equal(output[0, :, support], expected[0, :, support]))
+
+    def test_surface_factor_uses_only_unfeathered_postseal_core(self) -> None:
+        self.config["synthesis"]["label_consistency"][
+            "recipient_surface_appearance_feather"
+        ]["width_fraction_of_min_output_dimension"] = 0.015625
+        surface_factor = np.zeros((64, 64), dtype=bool)
+        surface_factor[4:-4, 4:-4] = True
+        composite, scoring = self._case(
+            surface_factor,
+            factor="F",
+            damaged_value=0.50,
+        )
+        feather = _recipient_surface_inner_feather(
+            surface_factor,
+            width_pixels=1.0,
+        )
+        core = surface_factor & (feather == 1.0)
+        supported_core = np.zeros_like(core)
+        core_indices = np.flatnonzero(core)
+        supported_core.flat[
+            core_indices[: int(np.ceil(0.85 * len(core_indices)))]
+        ] = True
+        current = composite.rgb_linear.clone()
+        current[0, :, torch.from_numpy(supported_core)] = 0.10
+        composite = replace(composite, rgb_linear=current)
+
+        _, metadata = self.compositor.finalize(composite, (scoring,))
+        postseal = metadata[0]["retained_eafd_appearance_clip"][
+            "recipient_surface_boundary_feather"
+        ]["postseal_8bit_delta_e"]
+        factor = postseal["factors"]["F"]
+
+        self.assertTrue(postseal["accepted"])
+        self.assertLess(factor["full_support_fraction"], 0.80)
+        self.assertGreaterEqual(factor["support_fraction"], 0.80)
+        self.assertGreaterEqual(factor["visibility_evaluated_fraction"], 0.80)
+        self.assertEqual(
+            factor["retained_injected_pixel_count"],
+            factor["visibility_evaluated_pixel_count"]
+            + factor["feathered_pixel_count"],
+        )
+        self.assertEqual(
+            factor["visibility_support_domain"],
+            "unfeathered_retained_injected_core",
+        )
+        self.assertEqual(
+            postseal["visibility_support_domain"],
+            "full_c_plus_unfeathered_surface_core",
+        )
+
+    def test_mostly_rim_surface_factor_has_no_valid_visibility_domain(self) -> None:
+        surface = np.zeros((64, 64), dtype=bool)
+        surface[4:-4, 4:-4] = True
+        rim = surface & ~ndimage.binary_erosion(surface)
+        rim[32, 32] = True
+        composite, scoring = self._case(rim, factor="F")
+
+        _, metadata = self.compositor.finalize(composite, (scoring,))
+        feather = metadata[0]["retained_eafd_appearance_clip"][
+            "recipient_surface_boundary_feather"
+        ]
+        postseal = feather["postseal_8bit_delta_e"]
+
+        self.assertFalse(feather["accepted"])
+        self.assertEqual(postseal["visibility_domain_failing_factors"], ["F"])
+        self.assertEqual(
+            postseal["factors"]["F"]["visibility_evaluated_pixel_count"],
+            1,
+        )
+        self.assertIn(
+            "postseal_factor_visibility_domain_below_floor",
+            feather["failure_reasons"],
+        )
+
+    def test_visible_surface_does_not_hide_invisible_rim_c(self) -> None:
+        self.config["synthesis"]["label_consistency"][
+            "recipient_surface_appearance_feather"
+        ]["width_fraction_of_min_output_dimension"] = 0.025
+        surface = np.zeros((256, 256), dtype=bool)
+        surface[4:-4, 4:-4] = True
+        rim_c = surface & ~ndimage.binary_erosion(surface)
+        composite, scoring = self._case(surface, factor="F")
+        factors = composite.injected_factor_visible.clone()
+        factors[0, FACTORS.index("C")] = torch.from_numpy(rim_c)
+        composite = replace(
+            composite,
+            injected_factor_visible=factors,
+            injected_factor_strength=factors.to(dtype=torch.float32),
+            combined_factor_masks=factors,
+        )
+        retained = np.asarray(scoring["retained_factor_masks"]).copy()
+        retained[FACTORS.index("C")] = rim_c
+        scoring = {
+            **scoring,
+            "factor_scores": {"C": 1.0, "F": 1.0, "G": 0.0, "D": 0.0},
+            "retained_factor_masks": retained,
+        }
+
+        _, metadata = self.compositor.finalize(composite, (scoring,))
+        feather = metadata[0]["retained_eafd_appearance_clip"][
+            "recipient_surface_boundary_feather"
+        ]
+        postseal = feather["postseal_8bit_delta_e"]
+
+        self.assertFalse(feather["accepted"])
+        self.assertTrue(postseal["factors"]["F"]["accepted"])
+        self.assertFalse(postseal["factors"]["C"]["accepted"])
+        self.assertEqual(postseal["delta_e_failing_factors"], ["C"])
 
 
 class RelativeColorHarmonizationTests(unittest.TestCase):

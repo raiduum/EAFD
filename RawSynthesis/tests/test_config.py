@@ -216,7 +216,7 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
         )
         self.assertEqual(
             config["synthesis"]["label_consistency"]["policy_id"],
-            "retry_inject_until_retention_appearance_and_atlas_alignment_v12",
+            "retry_inject_until_retention_appearance_and_atlas_alignment_v13",
         )
         self.assertEqual(
             config["synthesis"]["label_consistency"][
@@ -229,7 +229,7 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
                 "recipient_surface_appearance_feather"
             ],
             {
-                "policy_id": "recipient_surface_inner_cosine_feather_v1",
+                "policy_id": "recipient_surface_inner_cosine_feather_v2",
                 "width_fraction_of_min_output_dimension": 0.015625,
                 "delta_e_threshold": 2.0,
                 "minimum_eafd_delta_e_support_fraction": 0.80,

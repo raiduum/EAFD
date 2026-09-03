@@ -1,7 +1,7 @@
 # EAFD Raw Synthesis
 
 `eafd-raw-synth` creates deterministic synthetic RGB images and four-factor
-Early-Age Frost Damage (EAFD) masks. Version 0.11.0 uses one whole-specimen
+Early-Age Frost Damage (EAFD) masks. Version 0.11.1 uses one whole-specimen
 `surface_atlas` for every surface recipe. CF/CFG pair that atlas with a local
 C patch, while CFGD retains one coherent atlas. Surface-atlas C geometry stays
 at the source specimen-bounding-box resolution until generation. The supported
@@ -218,11 +218,19 @@ RGB residual receives an inner cosine feather. The default width is 1.5625% of
 the shorter output dimension (16 pixels for 1024 x 1024). Factor masks and the
 exact EAFD union are not eroded or redefined. After observation and feathering,
 the final lossless 8-bit RGB is compared with the identically observed clean
-background using CIE Lab Delta E 76. At least 80% of the injected EAFD union
-and 80% of every injected retained factor must have Delta E >= 2.0; otherwise
-the inject attempt is rejected and deterministically retried. This prevents a
-small rim-only factor from retaining a positive label after its appearance has
-become visually negligible.
+background using CIE Lab Delta E 76. The post-seal visibility denominator
+keeps every retained C pixel, while F/G/D are measured only in the
+unfeathered specimen core because their boundary-band RGB was deliberately
+attenuated by the renderer. The EAFD denominator is the union of full C and
+the unfeathered F/G/D core. Every nonempty denominator must retain at least
+80% support at Delta E >= 2.0, and each evaluated core must itself cover at
+least 80% of its full retained mask. Otherwise the inject attempt is rejected
+and deterministically retried. The pre-observation gate still measures the
+full retained masks. This avoids treating a narrow intentional
+surface-boundary taper as a failed atlas without allowing a mostly faded
+surface label, and it continues to reject a rim-only C signal that has become
+visually negligible. Full-mask and evaluated-core counts are both recorded in
+the synthetic provenance.
 
 Local `C_ONLY` crack patches use a small, attested visibility floor after
 resampling (`alpha >= 0.20`, effective log-luminance ratio `<= -0.10`) so a
