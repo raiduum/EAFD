@@ -35,6 +35,7 @@ from .recipe import (
     RecipeSampler,
     SampleRecipe,
     resolve_surface_atlas_roi_size,
+    surface_atlas_semantic_pattern,
 )
 from .records import AssetRecord, BackgroundSampleRecord, RawSampleRecord
 from .surface_geometry import binary_surface_shape_metrics
@@ -679,11 +680,18 @@ def _composition_recipe_config_fingerprint(config: dict[str, Any]) -> str:
         for key, value in config["synthesis"].items()
         if key not in execution_only
     }
-    # Retry/exhaustion and post-score appearance clipping must not perturb the
-    # deterministic candidate stream for a synthetic index.  In particular,
-    # increasing the retry cap preserves candidates for all existing attempts.
+    # Retry exhaustion and post-score appearance clipping must not perturb the
+    # deterministic candidate stream for a synthetic index.  The retry
+    # residual-strength floor is retained because it changes placement
+    # appearance for attempts after zero; increasing only the retry cap still
+    # preserves candidates for all existing attempts.
     synthesis = copy.deepcopy(synthesis)
-    synthesis.pop("label_consistency", None)
+    label_consistency = synthesis.pop("label_consistency")
+    synthesis["composition_retry_controls"] = {
+        "retry_min_residual_strength": label_consistency[
+            "retry_min_residual_strength"
+        ]
+    }
     # This is a capacity limit only under round-robin scheduling; it does not
     # alter the background or candidate recipe for any overlapping index.
     synthesis.pop("samples_per_background", None)
@@ -694,7 +702,7 @@ def _composition_recipe_config_fingerprint(config: dict[str, Any]) -> str:
     }
     return stable_digest(
         {
-            "contract": "eafd.composition_recipe_config.v5",
+            "contract": "eafd.composition_recipe_config.v6",
             "config_version": config["version"],
             "seed": config["seed"],
             "harmonization": harmonization,
@@ -840,7 +848,7 @@ def _measure_retained_injected_surface_union_geometry(
     recipe: SampleRecipe,
     config: dict[str, Any],
 ) -> dict[str, Any]:
-    """Validate one coherent whole-specimen atlas after final scoring.
+    """Validate one whole-specimen surface atlas after final scoring.
 
     Specimen-scale F/G/D support is expected for the atlas representation and
     must not be rejected by the legacy local-patch compactness/Feret gate.
@@ -953,16 +961,38 @@ def _measure_retained_injected_surface_union_geometry(
             target_factor = str(recipe.retention_target.surface_factor)
             if target_factor not in placement.semantic_factors:
                 failure_reasons.append("surface_atlas_target_factor_missing")
-            if (
+            expected_atlas_factors = surface_atlas_semantic_pattern(
+                recipe.retention_target.profile,
+                recipe.retention_target.required_factors,
+            )
+            if tuple(placement.semantic_factors) != expected_atlas_factors:
+                failure_reasons.append(
+                    "surface_atlas_semantic_pattern_mismatch"
+                )
+            local_c_placements = [
+                candidate
+                for candidate in recipe.placements
+                if candidate.target_factor == "C"
+                and candidate.asset_kind == "factor_patch"
+            ]
+            decomposed = (
                 recipe.retention_target.profile == "C_WITH_SURFACE"
-                and "C" not in placement.semantic_factors
-            ):
-                failure_reasons.append("surface_atlas_c_companion_missing")
-            if (
-                recipe.retention_target.profile == "SURFACE_ONLY"
-                and "C" in placement.semantic_factors
-            ):
-                failure_reasons.append("surface_only_atlas_contains_c")
+                and expected_atlas_factors
+                != recipe.retention_target.required_factors
+            )
+            if decomposed:
+                if len(local_c_placements) != 1:
+                    failure_reasons.append(
+                        "decomposed_c_surface_local_c_count_mismatch"
+                    )
+                elif local_c_placements[0].z_order <= placement.z_order:
+                    failure_reasons.append(
+                        "decomposed_c_surface_z_order_mismatch"
+                    )
+            elif local_c_placements:
+                failure_reasons.append(
+                    "coherent_surface_atlas_has_unexpected_local_c"
+                )
         transformed_domains = result.get(
             "transformed_source_specimen_domains"
         )
@@ -1297,6 +1327,82 @@ def _inject_result_acceptance(
         if isinstance(surface_geometry, dict)
         else ["surface_union_geometry_metadata_missing"]
     )
+    expected_native_c_slots = {
+        slot
+        for slot, placement in enumerate(recipe.placements)
+        if placement.asset_kind == "surface_atlas"
+        and "C" in placement.semantic_factors
+    }
+    native_c_geometry_support = result.get(
+        "native_c_geometry_support_by_placement"
+    )
+    native_c_geometry_support_failure_reasons: list[str] = []
+    native_c_geometry_support_valid = True
+    if expected_native_c_slots:
+        if not isinstance(native_c_geometry_support, (list, tuple)) or len(
+            native_c_geometry_support
+        ) != len(recipe.placements):
+            native_c_geometry_support_valid = False
+            native_c_geometry_support_failure_reasons.append(
+                "native_c_geometry_support_metadata_missing"
+            )
+        else:
+            expected_policy_id = str(
+                SURFACE_ATLAS_MANIFEST_POLICY["c_geometry"]["policy_id"]
+            )
+            for slot, placement in enumerate(recipe.placements):
+                diagnostic = native_c_geometry_support[slot]
+                if not isinstance(diagnostic, dict):
+                    native_c_geometry_support_valid = False
+                    native_c_geometry_support_failure_reasons.append(
+                        "native_c_geometry_support_metadata_missing"
+                    )
+                    continue
+                placement_identity_matches = bool(
+                    diagnostic.get("z_order") == int(placement.z_order)
+                    and diagnostic.get("asset_id") == placement.asset_id
+                )
+                if not placement_identity_matches:
+                    native_c_geometry_support_valid = False
+                    native_c_geometry_support_failure_reasons.append(
+                        "native_c_geometry_support_mismatch"
+                    )
+                if slot in expected_native_c_slots:
+                    resulting_pixel_count = diagnostic.get(
+                        "resulting_pixel_count"
+                    )
+                    candidate_valid = bool(
+                        diagnostic.get("policy_id") == expected_policy_id
+                        and diagnostic.get("applicable") is True
+                        and diagnostic.get("source_nonempty") is True
+                        and diagnostic.get("accepted") is True
+                        and diagnostic.get("cleared_for_retry") is False
+                        and isinstance(
+                            resulting_pixel_count, (int, np.integer)
+                        )
+                        and not isinstance(resulting_pixel_count, bool)
+                        and int(resulting_pixel_count) > 0
+                        and not diagnostic.get("failure_reasons")
+                    )
+                    if not candidate_valid:
+                        native_c_geometry_support_valid = False
+                        native_c_geometry_support_failure_reasons.extend(
+                            str(reason)
+                            for reason in diagnostic.get(
+                                "failure_reasons", ()
+                            )
+                        )
+                        native_c_geometry_support_failure_reasons.append(
+                            "native_c_geometry_support_mismatch"
+                        )
+                elif diagnostic.get("applicable") is not False:
+                    native_c_geometry_support_valid = False
+                    native_c_geometry_support_failure_reasons.append(
+                        "native_c_geometry_support_mismatch"
+                    )
+    native_c_geometry_support_failure_reasons = list(
+        dict.fromkeys(native_c_geometry_support_failure_reasons)
+    )
     base_label_valid = bool(
         recipe.placements
         and injected.any()
@@ -1311,6 +1417,7 @@ def _inject_result_acceptance(
         and appearance_support_valid
         and postseal_appearance_valid
         and surface_geometry_valid
+        and native_c_geometry_support_valid
     )
     return accepted, {
         "retention_target_satisfied": accepted,
@@ -1336,6 +1443,13 @@ def _inject_result_acceptance(
             surface_geometry_failure_reasons
         ),
         "retained_injected_surface_union_geometry": surface_geometry,
+        "native_c_geometry_support_valid": (
+            native_c_geometry_support_valid
+        ),
+        "native_c_geometry_support_failure_reasons": (
+            native_c_geometry_support_failure_reasons
+        ),
+        "native_c_geometry_support": native_c_geometry_support,
     }
 
 
@@ -1639,6 +1753,7 @@ def generate_dataset(
     accepted_attempt_histogram_by_profile: Counter[tuple[str, int]] = Counter()
     retention_target_profile_counts: Counter[str] = Counter()
     retention_target_surface_factor_counts: Counter[str] = Counter()
+    retention_target_pattern_counts: Counter[str] = Counter()
     accepted_placement_count_by_profile: Counter[tuple[str, int]] = Counter()
     accepted_surface_roi_size_counts: Counter[int] = Counter()
     accepted_surface_effective_linear_magnifications: list[float] = []
@@ -1652,6 +1767,10 @@ def generate_dataset(
     rejected_attempt_count = 0
     appearance_support_rejection_counts: Counter[str] = Counter()
     surface_geometry_rejection_counts: Counter[str] = Counter()
+    native_c_geometry_support_rejection_counts: Counter[str] = Counter()
+    native_c_geometry_support_candidate_count = 0
+    native_c_geometry_support_clear_retry_count = 0
+    native_c_geometry_support_outside_fractions: list[float] = []
     accepted_eafd_delta_e_support_fractions: list[float] = []
     accepted_eafd_delta_e_support_by_level: dict[str, list[float]] = {
         level: [] for level in ("L", "M", "H")
@@ -1768,7 +1887,29 @@ def generate_dataset(
             )
             sample_appearance_rejection_counts: Counter[str] = Counter()
             sample_surface_geometry_rejection_counts: Counter[str] = Counter()
+            sample_native_c_geometry_support_rejection_counts: Counter[
+                str
+            ] = Counter()
             for attempt_status in attempt_history:
+                for diagnostic in attempt_status.get(
+                    "native_c_geometry_support", ()
+                ) or ():
+                    if not isinstance(diagnostic, dict) or (
+                        diagnostic.get("applicable") is not True
+                    ):
+                        continue
+                    native_c_geometry_support_candidate_count += 1
+                    if diagnostic.get("cleared_for_retry") is True:
+                        native_c_geometry_support_clear_retry_count += 1
+                    outside_fraction = diagnostic.get(
+                        "outside_support_fraction"
+                    )
+                    if isinstance(outside_fraction, (int, float)) and not (
+                        isinstance(outside_fraction, bool)
+                    ) and math.isfinite(float(outside_fraction)):
+                        native_c_geometry_support_outside_fractions.append(
+                            float(outside_fraction)
+                        )
                 if attempt_status.get("retention_target_satisfied") is True:
                     continue
                 for reason in attempt_status.get(
@@ -1781,6 +1922,15 @@ def generate_dataset(
                 ):
                     sample_surface_geometry_rejection_counts[str(reason)] += 1
                     surface_geometry_rejection_counts[str(reason)] += 1
+                for reason in attempt_status.get(
+                    "native_c_geometry_support_failure_reasons", ()
+                ):
+                    sample_native_c_geometry_support_rejection_counts[
+                        str(reason)
+                    ] += 1
+                    native_c_geometry_support_rejection_counts[
+                        str(reason)
+                    ] += 1
             appearance_support = result[
                 "preobservation_appearance_support"
             ]
@@ -1911,6 +2061,12 @@ def generate_dataset(
             retention_target_profile_counts[
                 recipe.retention_target.profile
             ] += 1
+            target_pattern = "+".join(
+                recipe.retention_target.required_factors
+            )
+            retention_target_pattern_counts[
+                target_pattern if target_pattern else "NONE"
+            ] += 1
             accepted_placement_count_by_profile[
                 (recipe.retention_target.profile, len(recipe.placements))
             ] += 1
@@ -1992,7 +2148,7 @@ def generate_dataset(
                         (placement.donor_bank_id, factor)
                     ] += 1
             record = {
-                "schema_version": "eafd.synthetic_record.v10",
+                "schema_version": "eafd.synthetic_record.v11",
                 "synthetic_id": recipe.synthetic_id,
                 "synthetic_index": synthetic_index,
                 "background_sample_id": recipe.background_sample_id,
@@ -2058,6 +2214,11 @@ def generate_dataset(
                             sample_surface_geometry_rejection_counts.items()
                         )
                     ),
+                    "native_c_geometry_support_rejection_reason_counts": dict(
+                        sorted(
+                            sample_native_c_geometry_support_rejection_counts.items()
+                        )
+                    ),
                     "retained_injected_pixel_count": (
                         retained_injected_pixels
                     ),
@@ -2083,6 +2244,11 @@ def generate_dataset(
                     ),
                     "retained_injected_surface_union_geometry": (
                         surface_union_geometry
+                    ),
+                    "native_c_geometry_support": copy.deepcopy(
+                        result.get(
+                            "native_c_geometry_support_by_placement", ()
+                        )
                     ),
                 },
                 "factor_scores": scoring["factor_scores"],
@@ -2152,7 +2318,7 @@ def generate_dataset(
                 raise
 
     summary = {
-        "schema_version": "eafd.synthesis_run_summary.v10",
+        "schema_version": "eafd.synthesis_run_summary.v11",
         "background_manifest_schema_version": background["schema_version"],
         "background_manifest_sha256": background_manifest_sha256,
         "background_dataset_fingerprint": background_dataset_fingerprint,
@@ -2226,6 +2392,9 @@ def generate_dataset(
                 factor: retention_target_surface_factor_counts[factor]
                 for factor in ("F", "G", "D")
             },
+            "retention_target_pattern_counts": dict(
+                sorted(retention_target_pattern_counts.items())
+            ),
             "retained_injected_pattern_counts": dict(
                 sorted(retained_injected_pattern_counts.items())
             ),
@@ -2258,6 +2427,25 @@ def generate_dataset(
             "surface_geometry_rejection_reason_counts": dict(
                 sorted(surface_geometry_rejection_counts.items())
             ),
+            "native_c_geometry_support": {
+                "policy": copy.deepcopy(
+                    SURFACE_ATLAS_MANIFEST_POLICY["c_geometry"]
+                ),
+                "candidate_count": (
+                    native_c_geometry_support_candidate_count
+                ),
+                "cleared_for_retry_count": (
+                    native_c_geometry_support_clear_retry_count
+                ),
+                "rejection_reason_counts": dict(
+                    sorted(
+                        native_c_geometry_support_rejection_counts.items()
+                    )
+                ),
+                "outside_support_fraction": _distribution_summary(
+                    native_c_geometry_support_outside_fractions
+                ),
+            },
             "accepted_preobservation_appearance_support": {
                 "eafd_delta_e_support_fraction": _distribution_summary(
                     accepted_eafd_delta_e_support_fractions
@@ -2370,6 +2558,16 @@ def generate_dataset(
                 ),
                 "placement_transform_policy_id": (
                     placement_transform_policy["policy_id"]
+                ),
+                "local_c_factor_patch_geometry_policy_id": (
+                    placement_transform_policy[
+                        "local_c_factor_patch_geometry"
+                    ]["policy_id"]
+                ),
+                "c_with_surface_minimum_roi_size_pixels": (
+                    placement_transform_policy[
+                        "local_c_factor_patch_geometry"
+                    ]["c_with_surface_minimum_roi_size_pixels"]
                 ),
             },
             "accepted_placement_count_by_profile": {

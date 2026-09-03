@@ -390,7 +390,7 @@ class HarmonizationConfigurationTests(unittest.TestCase):
             ),
         }
         asset = {
-            "schema_version": "eafd.factor_asset_bank.v10",
+            "schema_version": "eafd.factor_asset_bank.v11",
             "raw_dataset_fingerprint": raw_fingerprint,
             "source_annotation_manifest_sha256": annotation_sha256,
             "asset_config_fingerprint": stable_digest(

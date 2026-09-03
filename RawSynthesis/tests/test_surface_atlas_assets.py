@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import tempfile
 import unittest
 from pathlib import Path
 
 import numpy as np
+from PIL import Image
 from scipy import ndimage
 
 from eafd_raw_synthesis.assets import (
@@ -160,7 +162,7 @@ class WholeSpecimenSurfaceAtlasAssetTests(unittest.TestCase):
 
             self.assertEqual(
                 bank["schema_version"],
-                "eafd.factor_asset_bank.v10",
+                "eafd.factor_asset_bank.v11",
             )
             atlas_records = [
                 record
@@ -211,6 +213,9 @@ class WholeSpecimenSurfaceAtlasAssetTests(unittest.TestCase):
             with np.load(atlas_path) as arrays:
                 semantic = np.asarray(arrays["semantic_masks"], dtype=bool)
                 specimen = np.asarray(arrays["specimen_roi"], dtype=bool)
+                native_c = np.asarray(
+                    arrays["native_c_geometry_mask"], dtype=np.uint8
+                )
                 alpha = np.asarray(arrays["soft_alpha"], dtype=np.float32)
                 self.assertEqual(semantic.shape, (4, 64, 64))
                 self.assertEqual(specimen.shape, (64, 64))
@@ -231,6 +236,32 @@ class WholeSpecimenSurfaceAtlasAssetTests(unittest.TestCase):
                 c_only = semantic[0] & ~surface_union
                 self.assertTrue(c_only.any())
                 self.assertTrue(np.all(alpha[c_only] > 0.0))
+                record = atlas_records[0]
+                self.assertEqual(
+                    record["native_c_geometry_policy_id"],
+                    "source_specimen_bbox_native_c_direct_raster_v1",
+                )
+                self.assertEqual(
+                    list(native_c.shape),
+                    record["native_c_geometry_shape_hw"],
+                )
+                self.assertEqual(
+                    int(np.count_nonzero(native_c)),
+                    record["native_c_geometry_pixel_count"],
+                )
+                self.assertEqual(
+                    hashlib.sha256(native_c.tobytes()).hexdigest(),
+                    record["native_c_geometry_sha256"],
+                )
+                self.assertTrue(np.all((native_c == 0) | (native_c == 1)))
+                source_c = np.asarray(
+                    Image.open(root / "-20_1_1_C_M.png").convert("L")
+                ) < 128
+                x0, y0, x1, y1 = record["source_bbox_xyxy"]
+                np.testing.assert_array_equal(
+                    native_c.astype(bool),
+                    source_c[y0:y1, x0:x1],
+                )
 
             tensor_records = [
                 AssetRecord.from_dict(record) for record in atlas_records
@@ -365,6 +396,113 @@ class WholeSpecimenSurfaceAtlasAssetTests(unittest.TestCase):
                 "ASSET_APPEARANCE_OUTSIDE_SEMANTIC_UNION",
             ):
                 store.get(tampered_record["asset_id"])
+
+    def test_loader_rejects_tampered_native_c_geometry(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bank, _ = self._build_bank(root)
+            atlas_record = next(
+                record
+                for record in bank["assets"]
+                if record["asset_kind"] == "surface_atlas"
+            )
+            atlas_path = root / "bank" / atlas_record["path"]
+            with np.load(atlas_path, allow_pickle=False) as payload:
+                arrays = {
+                    name: np.asarray(payload[name]).copy()
+                    for name in payload.files
+                }
+            native_c = np.asarray(
+                arrays["native_c_geometry_mask"], dtype=np.uint8
+            )
+            y, x = np.argwhere(native_c > 0)[0]
+            native_c[y, x] = 0
+            arrays["native_c_geometry_mask"] = native_c
+            np.savez_compressed(atlas_path, **arrays)
+
+            tampered_record = dict(atlas_record)
+            tampered_record["sha256"] = sha256_file(atlas_path)
+            store = AssetTensorStore(
+                root / "bank",
+                (AssetRecord.from_dict(tampered_record),),
+                cache_items=1,
+            )
+            with self.assertRaisesRegex(
+                InputContractError,
+                "ASSET_SURFACE_ATLAS_NATIVE_C_COUNT_MISMATCH",
+            ):
+                store.get(tampered_record["asset_id"])
+
+    def test_loader_rejects_missing_native_c_payload(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bank, _ = self._build_bank(root)
+            atlas_record = next(
+                record
+                for record in bank["assets"]
+                if record["asset_kind"] == "surface_atlas"
+            )
+            atlas_path = root / "bank" / atlas_record["path"]
+            with np.load(atlas_path, allow_pickle=False) as payload:
+                arrays = {
+                    name: np.asarray(payload[name]).copy()
+                    for name in payload.files
+                    if name != "native_c_geometry_mask"
+                }
+            np.savez_compressed(atlas_path, **arrays)
+
+            tampered_record = dict(atlas_record)
+            tampered_record["sha256"] = sha256_file(atlas_path)
+            store = AssetTensorStore(
+                root / "bank",
+                (AssetRecord.from_dict(tampered_record),),
+                cache_items=1,
+            )
+            with self.assertRaisesRegex(
+                InputContractError,
+                "ASSET_SURFACE_ATLAS_V11_PAYLOAD_MISSING",
+            ):
+                store.get(tampered_record["asset_id"])
+
+    def test_c_empty_atlas_uses_zero_allocation_native_fast_path(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            f_mask = np.zeros((96, 96), dtype=bool)
+            f_mask[12:84, 12:84] = True
+            write_complete_sample(
+                root,
+                "-20_1_2",
+                factor_masks={"F": f_mask},
+            )
+            config = load_config()
+            config["assets"]["normalized_size"] = 64
+            raw_manifest = index_raw_folder(root, config=config)
+            bank = build_asset_bank(
+                raw_manifest,
+                output_root=root / "bank",
+                config=config,
+            )
+            records = tuple(
+                AssetRecord.from_dict(record)
+                for record in bank["assets"]
+                if record["asset_kind"] == "surface_atlas"
+            )
+            self.assertTrue(records)
+            self.assertTrue(
+                all("C" not in record.semantic_factors for record in records)
+            )
+            store = AssetTensorStore(root / "bank", records, cache_items=2)
+
+            for record in records:
+                store.get(record.asset_id)
+                self.assertEqual(
+                    store.native_c_geometry_batch([record.asset_id]),
+                    [None],
+                )
+            physical_key = store.physical_keys[records[0].asset_id]
+            cached_geometry, _ = store.native_c_geometry_cache[physical_key]
+            self.assertEqual(cached_geometry.shape, (0, 0))
+            self.assertEqual(cached_geometry.nbytes, 0)
 
 
 if __name__ == "__main__":

@@ -27,6 +27,42 @@ _SURFACE_FACTORS: tuple[str, ...] = ("F", "G", "D")
 _SURFACE_ATLAS_POLICY = "whole_specimen_surface_atlas_v1"
 
 
+def _semantic_pattern(label: str) -> tuple[str, ...]:
+    """Decode a validated compact semantic pattern such as ``CFGD``."""
+
+    return tuple(label)
+
+
+def surface_atlas_semantic_pattern(
+    profile: str,
+    required_factors: tuple[str, ...],
+) -> tuple[str, ...]:
+    """Resolve the exact atlas plane set for one retained target.
+
+    The all-factor CFGD target keeps one physically coherent donor atlas.  The
+    rarer CF/CFG targets instead pair an exact F/FG atlas with a local C patch;
+    this preserves the requested label set without repeatedly drawing from the
+    very small coherent CF/CFG pools.
+    """
+
+    if profile == "C_WITH_SURFACE" and required_factors != FACTORS:
+        return tuple(
+            factor for factor in required_factors if factor != "C"
+        )
+    return required_factors
+
+
+def _uses_decomposed_c_surface_pair(
+    profile: str,
+    required_factors: tuple[str, ...],
+) -> bool:
+    return (
+        profile == "C_WITH_SURFACE"
+        and surface_atlas_semantic_pattern(profile, required_factors)
+        != required_factors
+    )
+
+
 def surface_atlas_roi_buckets(synthesis: dict[str, Any]) -> tuple[int, ...]:
     """Return atlas buckets, including bounded above-output overscan sizes.
 
@@ -270,6 +306,18 @@ class RecipeSampler:
             )
             for factor in _SURFACE_FACTORS
         }
+        surface_atlases_by_primary_pattern: dict[
+            tuple[str, tuple[str, ...]], list[AssetRecord]
+        ] = {}
+        for factor in _SURFACE_FACTORS:
+            for asset in self.surface_atlases_by_primary_factor[factor]:
+                surface_atlases_by_primary_pattern.setdefault(
+                    (factor, tuple(asset.semantic_factors)), []
+                ).append(asset)
+        self.surface_atlases_by_primary_pattern = {
+            key: tuple(value)
+            for key, value in surface_atlases_by_primary_pattern.items()
+        }
         source_primary: dict[tuple[str, str, str], list[AssetRecord]] = {}
         for asset in self.assets:
             source_primary.setdefault(
@@ -367,13 +415,56 @@ class RecipeSampler:
             raise InputContractError("no eligible factor asset satisfies this recipe")
         weights = np.asarray(
             [
-                max(asset.sampling_weight, 1e-6)
+                (
+                    self._surface_atlas_sampling_weight(asset)
+                    if asset.asset_kind == "surface_atlas"
+                    else max(asset.sampling_weight, 1e-6)
+                )
                 for asset in pool
             ],
             dtype=np.float64,
         )
         weights /= weights.sum()
         return pool[int(rng.choice(len(pool), p=weights))]
+
+    def _choose_source_balanced_c_patch(
+        self,
+        rng: np.random.Generator,
+        candidates: Iterable[AssetRecord],
+        *,
+        used_donor_ids: set[tuple[str, str]],
+    ) -> AssetRecord:
+        """Choose a C source before its component so crack-rich donors do not dominate."""
+
+        grouped: dict[tuple[str, str], list[AssetRecord]] = {}
+        for asset in candidates:
+            grouped.setdefault(self._source_identity(asset), []).append(asset)
+        if not grouped:
+            raise InputContractError("no eligible C factor patch satisfies this recipe")
+        preferred_sources = tuple(
+            sorted(source for source in grouped if source not in used_donor_ids)
+        )
+        source_pool = preferred_sources or tuple(sorted(grouped))
+        source_identity = source_pool[int(rng.integers(0, len(source_pool)))]
+        patches = tuple(sorted(grouped[source_identity], key=lambda item: item.asset_id))
+        weights = np.asarray(
+            [max(float(asset.sampling_weight), 1e-6) for asset in patches],
+            dtype=np.float64,
+        )
+        weights /= weights.sum()
+        return patches[int(rng.choice(len(patches), p=weights))]
+
+    @staticmethod
+    def _surface_atlas_sampling_weight(asset: AssetRecord) -> float:
+        """Return bounded, primary-alias-invariant atlas clarity weight."""
+
+        semantic_scores = [
+            min(max(float(asset.semantic_factor_scores[factor]), 0.0), 1.0)
+            for factor in asset.semantic_factors
+            if factor in asset.semantic_factor_scores
+        ]
+        weakest_semantic_score = min(semantic_scores, default=0.0)
+        return 0.5 + (0.5 * weakest_semantic_score)
 
     @staticmethod
     def _semantic_density(asset: AssetRecord, factor: str | None) -> float:
@@ -575,22 +666,20 @@ class RecipeSampler:
         *,
         background_sample_id: str,
         background_image_sha256: str,
-        require_c_semantic: bool,
+        semantic_factors: tuple[str, ...],
         used_asset_ids: set[str] | None = None,
     ) -> tuple[AssetRecord, ...]:
-        """Return coherent specimen atlases for one requested surface factor.
+        """Return atlases matching one exact retained semantic pattern.
 
-        The selected primary alias preserves the configured F/G/D target
-        ratio, while one whole-specimen record can retain F/G/D together.
-        C_WITH_SURFACE requires C on that same atlas, whereas SURFACE_ONLY
-        explicitly excludes C.  No local-patch geometry or density gate
-        applies.
+        The semantic pattern is fixed before donor selection and therefore
+        remains stable across composition retries.  The primary alias is then
+        chosen only among factors present in that pattern.  No local-patch
+        geometry or density gate applies.
         """
 
-        candidates = tuple(
-            asset
-            for asset in self.surface_atlases_by_primary_factor[factor]
-            if ("C" in asset.semantic_factors) == require_c_semantic
+        candidates = self.surface_atlases_by_primary_pattern.get(
+            (factor, semantic_factors),
+            (),
         )
         return self._eligible_assets(
             candidates,
@@ -955,6 +1044,18 @@ class RecipeSampler:
             self.retention_config["surface_asset_locality_policy_id"]
             == _SURFACE_ATLAS_POLICY
         ):
+            physical_by_pattern: dict[str, set[tuple[str, ...]]] = {}
+            for asset in self.surface_atlases:
+                pattern = "".join(asset.semantic_factors)
+                physical_by_pattern.setdefault(pattern, set()).add(
+                    (
+                        str(asset.source_dataset_fingerprint or ""),
+                        str(asset.source_sample_id),
+                        str(asset.source_image_sha256 or ""),
+                        str(asset.path),
+                        str(asset.sha256),
+                    )
+                )
             return {
                 "policy_id": _SURFACE_ATLAS_POLICY,
                 "asset_kind": "surface_atlas",
@@ -965,6 +1066,12 @@ class RecipeSampler:
                     "overscanned_smallest_covering_bucket_for_recipient_specimen_bbox_v1"
                 ),
                 "local_surface_geometry_gates_applied": False,
+                "physical_atlas_count_by_semantic_pattern": {
+                    pattern: len(identities)
+                    for pattern, identities in sorted(
+                        physical_by_pattern.items()
+                    )
+                },
                 "by_factor": {
                     factor: {
                         "semantic_atlas_count": len(
@@ -1323,29 +1430,53 @@ class RecipeSampler:
             surface_probabilities = self.retention_config[
                 "surface_factor_probabilities"
             ]
-            surface_by_profile: dict[str, set[str]] = {
+            pattern_probabilities = self.retention_config[
+                "semantic_pattern_probabilities"
+            ]
+            available_patterns_by_profile: dict[str, set[str]] = {
                 "C_WITH_SURFACE": set(),
                 "SURFACE_ONLY": set(),
             }
-            for factor in _SURFACE_FACTORS:
-                if float(surface_probabilities[factor]) <= 0.0:
-                    continue
-                if self._eligible_surface_atlases(
-                    factor,
-                    background_sample_id=background_sample_id,
-                    background_image_sha256=background_image_sha256,
-                    require_c_semantic=True,
-                ):
-                    surface_by_profile["C_WITH_SURFACE"].add(factor)
-                if self._eligible_surface_atlases(
-                    factor,
-                    background_sample_id=background_sample_id,
-                    background_image_sha256=background_image_sha256,
-                    require_c_semantic=False,
-                ):
-                    surface_by_profile["SURFACE_ONLY"].add(factor)
+            surface_factors_by_profile_pattern: dict[
+                tuple[str, str], set[str]
+            ] = {}
             for profile in ("C_WITH_SURFACE", "SURFACE_ONLY"):
-                if surface_by_profile[profile]:
+                for pattern_label, probability in pattern_probabilities[
+                    profile
+                ].items():
+                    if float(probability) <= 0.0:
+                        continue
+                    semantic_factors = _semantic_pattern(pattern_label)
+                    atlas_factors = surface_atlas_semantic_pattern(
+                        profile, semantic_factors
+                    )
+                    if (
+                        _uses_decomposed_c_surface_pair(
+                            profile, semantic_factors
+                        )
+                        and not c_factor_assets
+                    ):
+                        continue
+                    available_surface_factors = {
+                        factor
+                        for factor in _SURFACE_FACTORS
+                        if factor in atlas_factors
+                        and float(surface_probabilities[factor]) > 0.0
+                        and self._eligible_surface_atlases(
+                            factor,
+                            background_sample_id=background_sample_id,
+                            background_image_sha256=background_image_sha256,
+                            semantic_factors=atlas_factors,
+                        )
+                    }
+                    if available_surface_factors:
+                        available_patterns_by_profile[profile].add(
+                            pattern_label
+                        )
+                        surface_factors_by_profile_pattern[
+                            (profile, pattern_label)
+                        ] = available_surface_factors
+                if available_patterns_by_profile[profile]:
                     available_profiles.add(profile)
             if not available_profiles and bool(self.synthesis["avoid_self_donor"]):
                 raise InputContractError(
@@ -1359,12 +1490,26 @@ class RecipeSampler:
                 label="retention profile",
             )
             surface_factor: str | None = None
+            selected_pattern: tuple[str, ...] | None = None
             if profile != "C_ONLY":
+                pattern_label = self._choose_available_label(
+                    rng,
+                    # The configuration fingerprint canonicalizes mapping
+                    # keys. Sampling must do the same so YAML insertion order
+                    # cannot change a synthetic sample under the same ID.
+                    order=tuple(sorted(pattern_probabilities[profile])),
+                    probabilities=pattern_probabilities[profile],
+                    available=available_patterns_by_profile[profile],
+                    label=f"{profile} semantic pattern",
+                )
+                selected_pattern = _semantic_pattern(pattern_label)
                 surface_factor = self._choose_available_label(
                     rng,
                     order=_SURFACE_FACTORS,
                     probabilities=surface_probabilities,
-                    available=surface_by_profile[profile],
+                    available=surface_factors_by_profile_pattern[
+                        (profile, pattern_label)
+                    ],
                     label=f"{profile} surface factor",
                 )
             if profile == "C_ONLY":
@@ -1376,17 +1521,22 @@ class RecipeSampler:
                     maximum_available=len(c_factor_assets),
                 )
                 selected_surface_roi_sizes: tuple[int, ...] = ()
-            elif profile == "C_WITH_SURFACE":
-                required_factors = ("C", str(surface_factor))
-                forbidden_factors = ()
-                placement_count = 1
-                selected_surface_roi_sizes = (
-                    self._surface_atlas_roi_size(background_sample_id),
-                )
             else:
-                required_factors = (str(surface_factor),)
-                forbidden_factors = ("C",)
-                placement_count = 1
+                if selected_pattern is None:
+                    raise InputContractError(
+                        f"{profile} retention target is missing its pattern"
+                    )
+                required_factors = selected_pattern
+                forbidden_factors = tuple(
+                    factor for factor in FACTORS if factor not in selected_pattern
+                )
+                placement_count = (
+                    2
+                    if _uses_decomposed_c_surface_pair(
+                        profile, selected_pattern
+                    )
+                    else 1
+                )
                 selected_surface_roi_sizes = (
                     self._surface_atlas_roi_size(background_sample_id),
                 )
@@ -1622,13 +1772,15 @@ class RecipeSampler:
                     "unsupported surface-atlas retention profile: "
                     f"{retention_target.profile}"
                 )
+            atlas_factors = surface_atlas_semantic_pattern(
+                retention_target.profile,
+                retention_target.required_factors,
+            )
             candidates = self._eligible_surface_atlases(
                 surface_factor,
                 background_sample_id=background_sample_id,
                 background_image_sha256=background_image_sha256,
-                require_c_semantic=(
-                    retention_target.profile == "C_WITH_SURFACE"
-                ),
+                semantic_factors=atlas_factors,
             )
             if not candidates:
                 raise InputContractError(
@@ -1647,6 +1799,25 @@ class RecipeSampler:
                 ),
                 surface_factor,
             )
+            if _uses_decomposed_c_surface_pair(
+                retention_target.profile,
+                retention_target.required_factors,
+            ):
+                c_candidates = self._eligible_primary_assets(
+                    "C",
+                    kind="factor_patch",
+                    background_sample_id=background_sample_id,
+                    background_image_sha256=background_image_sha256,
+                    used_asset_ids=used_assets,
+                )
+                c_patch = self._choose_source_balanced_c_patch(
+                    rng,
+                    c_candidates,
+                    used_donor_ids=used_donors,
+                )
+                # Surface appearance is composed first.  The thin C patch is
+                # deliberately z-top so the atlas cannot erase its visibility.
+                append_asset(c_patch, "C")
             return selected
 
         if retention_target.profile == "C_WITH_SURFACE":
@@ -2040,9 +2211,27 @@ class RecipeSampler:
         min_scale, max_scale = map(float, self.synthesis["placement_scale_fraction"])
         min_rotation, max_rotation = map(float, self.synthesis["rotation_degrees"])
         min_strength, max_strength = map(float, self.synthesis["residual_strength"])
+        retry_min_strength = float(
+            self.synthesis["label_consistency"][
+                "retry_min_residual_strength"
+            ]
+        )
+        sampled_min_strength = (
+            min_strength
+            if attempt == 0
+            else max(min_strength, retry_min_strength)
+        )
         output_min = min(
             int(self.synthesis["output_height"]),
             int(self.synthesis["output_width"]),
+        )
+        local_c_geometry_policy = self.synthesis["placement_transform"][
+            "local_c_factor_patch_geometry"
+        ]
+        c_with_surface_minimum_roi_size = int(
+            local_c_geometry_policy[
+                "c_with_surface_minimum_roi_size_pixels"
+            ]
         )
         surface_centers: list[tuple[float, float]] = []
         placement_centers: list[tuple[float, float]] = []
@@ -2093,9 +2282,22 @@ class RecipeSampler:
                 scale_fraction = float(
                     composition_rng.uniform(min_scale, max_scale)
                 )
-                placement_roi_sizes.append(
-                    self._bucket_size(scale_fraction * output_min)
+                local_roi_size = self._bucket_size(
+                    scale_fraction * output_min
                 )
+                if (
+                    retention_target.profile == "C_WITH_SURFACE"
+                    and target_factor == "C"
+                ):
+                    # Hybrid CF/CFG uses a local thin-crack label.  Its
+                    # configured minimum execution bucket avoids the measured
+                    # raster thickening of small downscales without expanding
+                    # appearance beyond the annotated C support.
+                    local_roi_size = max(
+                        min(c_with_surface_minimum_roi_size, output_min),
+                        local_roi_size,
+                    )
+                placement_roi_sizes.append(local_roi_size)
         c_surface_spatial_coupling_applied = bool(
             retention_target.profile == "C_WITH_SURFACE"
             and surface_centers
@@ -2134,7 +2336,9 @@ class RecipeSampler:
                         composition_rng.uniform(min_rotation, max_rotation)
                     ),
                     residual_strength=float(
-                        composition_rng.uniform(min_strength, max_strength)
+                        composition_rng.uniform(
+                            sampled_min_strength, max_strength
+                        )
                     ),
                     z_order=z_order,
                     asset_kind=asset.asset_kind,

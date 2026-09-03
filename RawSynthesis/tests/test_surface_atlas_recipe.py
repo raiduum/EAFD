@@ -7,6 +7,7 @@ import unittest
 import numpy as np
 
 from eafd_raw_synthesis.config import DEFAULT_CONFIG, validate_config
+from eafd_raw_synthesis.evidence import aggregate_score, score_level
 from eafd_raw_synthesis.errors import ConfigurationError, InputContractError
 from eafd_raw_synthesis.pipeline import _expected_surface_atlas_roi_bucket
 from eafd_raw_synthesis.recipe import (
@@ -15,6 +16,7 @@ from eafd_raw_synthesis.recipe import (
     surface_atlas_roi_buckets,
 )
 from eafd_raw_synthesis.records import AssetRecord, RawSampleRecord
+from eafd_raw_synthesis.utils import stable_digest
 
 
 def _sample() -> RawSampleRecord:
@@ -132,10 +134,25 @@ class SurfaceAtlasConfigTests(unittest.TestCase):
             retention["surface_asset_locality_policy_id"],
             "whole_specimen_surface_atlas_v1",
         )
+        self.assertEqual(
+            retention["semantic_pattern_probabilities"],
+            {
+                "C_WITH_SURFACE": {
+                    "CF": 0.20,
+                    "CFG": 0.35,
+                    "CFGD": 0.45,
+                },
+                "SURFACE_ONLY": {
+                    "F": 0.02,
+                    "FG": 0.08,
+                    "FGD": 0.90,
+                },
+            },
+        )
         self.assertEqual(retention["semantic_density_weight_power"], 0.0)
         self.assertEqual(retention["asset_count_by_profile"]["C_ONLY"], [1, 2])
         self.assertEqual(
-            retention["asset_count_by_profile"]["C_WITH_SURFACE"], [1, 1]
+            retention["asset_count_by_profile"]["C_WITH_SURFACE"], [1, 2]
         )
         self.assertEqual(
             retention["asset_count_by_profile"]["SURFACE_ONLY"], [1, 1]
@@ -193,6 +210,18 @@ class SurfaceAtlasRecipeTests(unittest.TestCase):
                 semantic_factors=("F", "G", "D"),
                 asset_kind="surface_atlas",
             ),
+            _asset(
+                "atlas-f-only",
+                primary_factor="F",
+                semantic_factors=("F",),
+                asset_kind="surface_atlas",
+            ),
+            _asset(
+                "atlas-fg",
+                primary_factor="F",
+                semantic_factors=("F", "G"),
+                asset_kind="surface_atlas",
+            ),
         )
 
     def _sampler(self, profile: str, factor: str = "F") -> RecipeSampler:
@@ -206,7 +235,19 @@ class SurfaceAtlasRecipeTests(unittest.TestCase):
         )
 
     def test_c_with_surface_uses_one_coherent_c_atlas(self) -> None:
-        recipe = self._sampler("C_WITH_SURFACE").sample(
+        config = _config("C_WITH_SURFACE")
+        config["synthesis"]["retention_targets"][
+            "semantic_pattern_probabilities"
+        ]["C_WITH_SURFACE"] = {"CF": 0.0, "CFG": 0.0, "CFGD": 1.0}
+        validate_config(config)
+        recipe = RecipeSampler(
+            (_sample(),),
+            self.assets,
+            dataset_fingerprint="synthetic-dataset-fingerprint",
+            background_dataset_fingerprint="background-dataset",
+            config=config,
+            specimen_roi_provider=lambda _sample_id: _roi(),
+        ).sample(
             0, synthesis_mode_override="inject"
         )
         self.assertEqual(recipe.retention_target.profile, "C_WITH_SURFACE")
@@ -222,6 +263,57 @@ class SurfaceAtlasRecipeTests(unittest.TestCase):
         self.assertAlmostEqual(placement.center_y_fraction, expected_center)
         self.assertEqual(recipe.surface_periphery_slot_count, 0)
         self.assertFalse(recipe.c_surface_spatial_coupling_applied)
+
+    def test_cf_uses_surface_atlas_then_source_balanced_local_c(self) -> None:
+        config = _config("C_WITH_SURFACE")
+        config["synthesis"]["retention_targets"][
+            "semantic_pattern_probabilities"
+        ]["C_WITH_SURFACE"] = {"CF": 1.0, "CFG": 0.0, "CFGD": 0.0}
+        validate_config(config)
+        recipe = RecipeSampler(
+            (_sample(),),
+            self.assets,
+            dataset_fingerprint="hybrid-cf-dataset",
+            background_dataset_fingerprint="background-dataset",
+            config=config,
+            specimen_roi_provider=lambda _sample_id: _roi(),
+        ).sample(0, synthesis_mode_override="inject")
+
+        self.assertEqual(recipe.retention_target.required_factors, ("C", "F"))
+        self.assertEqual(recipe.retention_target.placement_count, 2)
+        self.assertEqual(len(recipe.placements), 2)
+        surface, crack = recipe.placements
+        self.assertEqual(surface.asset_id, "atlas-f-only")
+        self.assertEqual(surface.semantic_factors, ("F",))
+        self.assertEqual(surface.asset_kind, "surface_atlas")
+        self.assertEqual(surface.z_order, 0)
+        self.assertEqual(crack.semantic_factors, ("C",))
+        self.assertEqual(crack.asset_kind, "factor_patch")
+        self.assertEqual(crack.target_factor, "C")
+        self.assertEqual(crack.z_order, 1)
+        self.assertGreaterEqual(crack.roi_size, 256)
+        self.assertNotEqual(surface.donor_sample_id, crack.donor_sample_id)
+
+    def test_cfg_uses_exact_fg_atlas_and_local_c(self) -> None:
+        config = _config("C_WITH_SURFACE")
+        config["synthesis"]["retention_targets"][
+            "semantic_pattern_probabilities"
+        ]["C_WITH_SURFACE"] = {"CF": 0.0, "CFG": 1.0, "CFGD": 0.0}
+        validate_config(config)
+        recipe = RecipeSampler(
+            (_sample(),),
+            self.assets,
+            dataset_fingerprint="hybrid-cfg-dataset",
+            background_dataset_fingerprint="background-dataset",
+            config=config,
+            specimen_roi_provider=lambda _sample_id: _roi(),
+        ).sample(0, synthesis_mode_override="inject")
+
+        self.assertEqual(recipe.retention_target.required_factors, ("C", "F", "G"))
+        self.assertEqual(
+            tuple(placement.semantic_factors for placement in recipe.placements),
+            (("F", "G"), ("C",)),
+        )
 
     def test_surface_only_uses_one_atlas_without_c(self) -> None:
         recipe = self._sampler("SURFACE_ONLY", "G").sample(
@@ -400,10 +492,14 @@ class SurfaceAtlasRecipeTests(unittest.TestCase):
         summary = self._sampler("C_WITH_SURFACE").surface_asset_geometry_summary
         self.assertEqual(summary["policy_id"], "whole_specimen_surface_atlas_v1")
         self.assertFalse(summary["local_surface_geometry_gates_applied"])
-        self.assertEqual(summary["by_factor"]["F"]["semantic_atlas_count"], 1)
+        self.assertEqual(summary["by_factor"]["F"]["semantic_atlas_count"], 3)
         self.assertEqual(summary["by_factor"]["F"]["with_c_semantic_count"], 1)
         self.assertEqual(
-            summary["by_factor"]["F"]["without_c_semantic_count"], 0
+            summary["physical_atlas_count_by_semantic_pattern"],
+            {"CFGD": 1, "F": 1, "FG": 1, "FGD": 1},
+        )
+        self.assertEqual(
+            summary["by_factor"]["F"]["without_c_semantic_count"], 2
         )
 
     def test_surface_target_primary_ratio_remains_configured(self) -> None:
@@ -439,6 +535,312 @@ class SurfaceAtlasRecipeTests(unittest.TestCase):
         }
         for factor, expected in {"F": 0.25, "G": 0.40, "D": 0.35}.items():
             self.assertAlmostEqual(observed[factor], expected, delta=0.04)
+
+    def test_exact_semantic_pattern_probabilities_are_sampled(self) -> None:
+        cases = (
+            (
+                "C_WITH_SURFACE",
+                {
+                    ("C", "F"): 0.20,
+                    ("C", "F", "G"): 0.35,
+                    ("C", "F", "G", "D"): 0.45,
+                },
+            ),
+            (
+                "SURFACE_ONLY",
+                {
+                    ("F",): 0.02,
+                    ("F", "G"): 0.08,
+                    ("F", "G", "D"): 0.90,
+                },
+            ),
+        )
+        for profile, expected in cases:
+            config = _config(profile, "F")
+            config["synthesis"]["samples_per_background"] = 4000
+            validate_config(config)
+            atlases = tuple(
+                _asset(
+                    f"atlas-{profile.lower()}-{''.join(pattern).lower()}",
+                    primary_factor="F",
+                    semantic_factors=(
+                        tuple(factor for factor in pattern if factor != "C")
+                        if profile == "C_WITH_SURFACE"
+                        and pattern != ("C", "F", "G", "D")
+                        else pattern
+                    ),
+                    asset_kind="surface_atlas",
+                )
+                for pattern in expected
+            )
+            assets = (
+                (
+                    _asset(
+                        "pattern-local-c",
+                        primary_factor="C",
+                        semantic_factors=("C",),
+                        asset_kind="factor_patch",
+                    ),
+                    *atlases,
+                )
+                if profile == "C_WITH_SURFACE"
+                else atlases
+            )
+            sampler = RecipeSampler(
+                (_sample(),),
+                assets,
+                dataset_fingerprint=f"pattern-{profile}-dataset",
+                background_dataset_fingerprint="background-dataset",
+                config=config,
+            )
+            counts = {pattern: 0 for pattern in expected}
+            for index in range(sampler.total_samples):
+                recipe = sampler.sample(
+                    index, synthesis_mode_override="inject"
+                )
+                pattern = recipe.retention_target.required_factors
+                counts[pattern] += 1
+                self.assertEqual(
+                    recipe.retention_target.required_factors,
+                    pattern,
+                )
+                self.assertEqual(
+                    recipe.retention_target.forbidden_factors,
+                    tuple(
+                        factor
+                        for factor in ("C", "F", "G", "D")
+                        if factor not in pattern
+                    ),
+                )
+            observed = {
+                pattern: count / float(sampler.total_samples)
+                for pattern, count in counts.items()
+            }
+            for pattern, probability in expected.items():
+                with self.subTest(profile=profile, pattern=pattern):
+                    self.assertAlmostEqual(
+                        observed[pattern], probability, delta=0.025
+                    )
+
+    def test_semantic_pattern_sampling_is_mapping_order_invariant(self) -> None:
+        first = _config("C_WITH_SURFACE", "F")
+        first["synthesis"]["samples_per_background"] = 100
+        second = copy.deepcopy(first)
+        first_patterns = first["synthesis"]["retention_targets"][
+            "semantic_pattern_probabilities"
+        ]["C_WITH_SURFACE"]
+        second["synthesis"]["retention_targets"][
+            "semantic_pattern_probabilities"
+        ]["C_WITH_SURFACE"] = dict(reversed(tuple(first_patterns.items())))
+        self.assertEqual(stable_digest(first), stable_digest(second))
+        validate_config(first)
+        validate_config(second)
+        atlases = tuple(
+            _asset(
+                f"ordered-{''.join(pattern).lower()}",
+                primary_factor="F",
+                semantic_factors=(
+                    tuple(factor for factor in pattern if factor != "C")
+                    if pattern != ("C", "F", "G", "D")
+                    else pattern
+                ),
+                asset_kind="surface_atlas",
+            )
+            for pattern in (
+                ("C", "F"),
+                ("C", "F", "G"),
+                ("C", "F", "G", "D"),
+            )
+        )
+
+        def recipes(config: dict) -> tuple[tuple[tuple[str, ...], str], ...]:
+            sampler = RecipeSampler(
+                (_sample(),),
+                (
+                    _asset(
+                        "ordered-local-c",
+                        primary_factor="C",
+                        semantic_factors=("C",),
+                        asset_kind="factor_patch",
+                    ),
+                    *atlases,
+                ),
+                dataset_fingerprint="mapping-order-dataset",
+                background_dataset_fingerprint="background-dataset",
+                config=config,
+            )
+            return tuple(
+                (
+                    recipe.retention_target.required_factors,
+                    ",".join(
+                        placement.asset_id for placement in recipe.placements
+                    ),
+                )
+                for recipe in (
+                    sampler.sample(
+                        index,
+                        synthesis_mode_override="inject",
+                    )
+                    for index in range(100)
+                )
+            )
+
+        self.assertEqual(recipes(first), recipes(second))
+
+    def test_default_profile_mix_remains_intentionally_h_heavy(self) -> None:
+        config = copy.deepcopy(DEFAULT_CONFIG)
+        config["synthesis"]["samples_per_background"] = 8000
+        config["synthesis"]["retention_targets"][
+            "surface_factor_probabilities"
+        ] = {"F": 1.0, "G": 0.0, "D": 0.0}
+        validate_config(config)
+        atlases = tuple(
+            _asset(
+                f"level-atlas-{''.join(pattern).lower()}",
+                primary_factor="F",
+                semantic_factors=pattern,
+                asset_kind="surface_atlas",
+            )
+            for pattern in (
+                ("C", "F", "G", "D"),
+                ("F",),
+                ("F", "G"),
+                ("F", "G", "D"),
+            )
+        )
+        sampler = RecipeSampler(
+            (_sample(),),
+            (self.assets[0], self.assets[1], *atlases),
+            dataset_fingerprint="intentional-h-heavy-dataset",
+            background_dataset_fingerprint="background-dataset",
+            config=config,
+            specimen_roi_provider=lambda _sample_id: _roi(),
+        )
+        profile_counts = {
+            profile: 0
+            for profile in ("C_ONLY", "C_WITH_SURFACE", "SURFACE_ONLY")
+        }
+        level_counts = {"L": 0, "M": 0, "H": 0}
+        for index in range(sampler.total_samples):
+            recipe = sampler.sample(index, synthesis_mode_override="inject")
+            profile_counts[recipe.retention_target.profile] += 1
+            factor_scores = {factor: 0.0 for factor in ("C", "F", "G", "D")}
+            for placement in recipe.placements:
+                for factor, value in placement.semantic_factor_scores.items():
+                    factor_scores[factor] = max(
+                        factor_scores[factor], float(value)
+                    )
+            level = score_level(aggregate_score(factor_scores))
+            self.assertIsNotNone(level)
+            level_counts[str(level)] += 1
+
+        observed_profiles = {
+            profile: count / sampler.total_samples
+            for profile, count in profile_counts.items()
+        }
+        for profile, expected in {
+            "C_ONLY": 0.05,
+            "C_WITH_SURFACE": 0.35,
+            "SURFACE_ONLY": 0.60,
+        }.items():
+            self.assertAlmostEqual(
+                observed_profiles[profile], expected, delta=0.025
+            )
+        observed_h = level_counts["H"] / sampler.total_samples
+        self.assertAlmostEqual(observed_h, 0.89, delta=0.025)
+        self.assertEqual(level_counts["L"], 0)
+        self.assertGreater(level_counts["H"], 7 * level_counts["M"])
+
+    def test_unavailable_semantic_patterns_renormalize_to_available(self) -> None:
+        atlas = _asset(
+            "only-fg-atlas",
+            primary_factor="F",
+            semantic_factors=("F", "G"),
+            asset_kind="surface_atlas",
+        )
+        sampler = RecipeSampler(
+            (_sample(),),
+            (atlas,),
+            dataset_fingerprint="only-fg-pattern-dataset",
+            background_dataset_fingerprint="background-dataset",
+            config=_config("SURFACE_ONLY", "F"),
+        )
+        for attempt in range(8):
+            recipe = sampler.sample(
+                0,
+                attempt=attempt,
+                synthesis_mode_override="inject",
+            )
+            self.assertEqual(
+                recipe.retention_target.required_factors, ("F", "G")
+            )
+            self.assertEqual(
+                recipe.retention_target.forbidden_factors, ("C", "D")
+            )
+            self.assertEqual(
+                recipe.placements[0].semantic_factors, ("F", "G")
+            )
+
+    def test_semantic_pattern_is_fixed_across_composition_retries(self) -> None:
+        atlases = tuple(
+            _asset(
+                f"retry-{''.join(pattern).lower()}-{copy_index}",
+                primary_factor="F",
+                semantic_factors=pattern,
+                asset_kind="surface_atlas",
+            )
+            for pattern in (("F",), ("F", "G"), ("F", "G", "D"))
+            for copy_index in range(2)
+        )
+        sampler = RecipeSampler(
+            (_sample(),),
+            atlases,
+            dataset_fingerprint="retry-pattern-dataset",
+            background_dataset_fingerprint="background-dataset",
+            config=_config("SURFACE_ONLY", "F"),
+        )
+        recipes = tuple(
+            sampler.sample(0, attempt=attempt, synthesis_mode_override="inject")
+            for attempt in range(12)
+        )
+        expected_pattern = recipes[0].retention_target.required_factors
+        self.assertTrue(
+            all(
+                recipe.retention_target.required_factors == expected_pattern
+                for recipe in recipes
+            )
+        )
+        self.assertTrue(
+            all(
+                recipe.placements[0].semantic_factors == expected_pattern
+                for recipe in recipes
+            )
+        )
+
+    def test_surface_atlas_weight_is_bounded_and_primary_alias_invariant(
+        self,
+    ) -> None:
+        atlas = _asset(
+            "weighted-atlas",
+            primary_factor="F",
+            semantic_factors=("F", "G", "D"),
+            asset_kind="surface_atlas",
+        )
+        aliases = tuple(
+            replace(
+                atlas,
+                asset_id=f"weighted-atlas-{factor.lower()}",
+                primary_factor=factor,
+                sampling_weight=weight,
+            )
+            for factor, weight in (("F", 0.01), ("G", 1.0), ("D", 100.0))
+        )
+        weights = tuple(
+            RecipeSampler._surface_atlas_sampling_weight(alias)
+            for alias in aliases
+        )
+        self.assertEqual(weights, (0.9, 0.9, 0.9))
+        self.assertTrue(all(0.5 <= weight <= 1.0 for weight in weights))
 
     def test_target_uses_only_matching_primary_alias_of_shared_atlas(self) -> None:
         aliases = tuple(

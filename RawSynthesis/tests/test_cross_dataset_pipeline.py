@@ -48,6 +48,9 @@ def _config() -> dict:
             "residual_strength": [1.0, 1.0],
         }
     )
+    config["synthesis"]["label_consistency"][
+        "retry_min_residual_strength"
+    ] = 1.0
     config["synthesis"]["retention_targets"]["profile_probabilities"] = {
         "C_ONLY": 0.0,
         "C_WITH_SURFACE": 0.0,
@@ -69,7 +72,7 @@ def _config() -> dict:
     postseal["minimum_eafd_delta_e_support_fraction"] = 0.0
     postseal["minimum_factor_delta_e_support_fraction"] = 0.0
     # These compact fixtures use the same one-atlas placement contract as
-    # production; v0.10 has no tunable legacy local-surface geometry gates.
+    # production; v0.11 has no tunable legacy local-surface geometry gates.
     config["observation"].update(
         {
             "brightness": [1.0, 1.0],
@@ -107,8 +110,78 @@ def _donor(
     return root / "work" / "asset_bank"
 
 
+def _c_with_f_donor(root: Path, *, config: dict) -> Path:
+    raw = root / "raw"
+    raw.mkdir(parents=True)
+    c_mask = np.zeros((64, 64), dtype=bool)
+    c_mask[31:33, 12:53] = True
+    c_mask[20:33, 31:33] = True
+    f_mask = np.zeros((64, 64), dtype=bool)
+    f_mask[9:55, 9:55] = True
+    g_mask = np.zeros((64, 64), dtype=bool)
+    g_mask[14:50, 14:50] = True
+    d_mask = np.zeros((64, 64), dtype=bool)
+    d_mask[24:40, 24:40] = True
+    write_complete_sample(
+        raw,
+        "-5_0_1",
+        width=64,
+        height=64,
+        factor_masks={"C": c_mask, "F": f_mask, "G": g_mask, "D": d_mask},
+        c_score=0.8,
+    )
+    prepare_raw_data(raw, root / "work", config=config)
+    return root / "work" / "asset_bank"
+
+
 @unittest.skipUnless(torch is not None, "PyTorch is not installed")
 class CrossDatasetPipelineTests(unittest.TestCase):
+    def test_native_c_support_is_attested_in_record_and_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = _config()
+            config["synthesis"]["retention_targets"][
+                "profile_probabilities"
+            ] = {
+                "C_ONLY": 0.0,
+                "C_WITH_SURFACE": 1.0,
+                "SURFACE_ONLY": 0.0,
+            }
+            validate_config(config)
+            donor_bank = _c_with_f_donor(root / "Frozen", config=config)
+            normal = root / "Normal"
+            normal.mkdir()
+            write_rgb(normal / "20_0_1.png", width=72, height=64)
+            background_work = root / "background_work"
+            prepare_background_manifest(normal, background_work)
+
+            summary = generate_dataset(
+                background_work / "background_manifest.json",
+                donor_bank,
+                root / "out",
+                config=config,
+                count=1,
+            )
+            record = json.loads(
+                (root / "out" / "synthetic_manifest.jsonl").read_text()
+            )
+
+            support = record["label_consistency"][
+                "native_c_geometry_support"
+            ]
+            self.assertEqual(len(support), 1)
+            self.assertTrue(support[0]["applicable"])
+            self.assertTrue(support[0]["accepted"])
+            self.assertFalse(support[0]["cleared_for_retry"])
+            support_summary = summary["label_consistency"][
+                "native_c_geometry_support"
+            ]
+            self.assertEqual(support_summary["candidate_count"], 1)
+            self.assertEqual(support_summary["cleared_for_retry_count"], 0)
+            self.assertEqual(
+                support_summary["outside_support_fraction"]["count"], 1
+            )
+
     def test_relocated_background_bundle_generates_without_reprepare(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -171,13 +244,13 @@ class CrossDatasetPipelineTests(unittest.TestCase):
                 (root / "out" / "synthetic_manifest.jsonl").read_text()
             )
 
-            self.assertEqual(summary["schema_version"], "eafd.synthesis_run_summary.v10")
+            self.assertEqual(summary["schema_version"], "eafd.synthesis_run_summary.v11")
             self.assertEqual(
                 summary["background_manifest_schema_version"],
                 "eafd.background_manifest.v1",
             )
             self.assertEqual(len(summary["donor_banks"]), 1)
-            self.assertEqual(record["schema_version"], "eafd.synthetic_record.v10")
+            self.assertEqual(record["schema_version"], "eafd.synthetic_record.v11")
             self.assertEqual(record["background_sample_id"], "20_0_1")
             self.assertTrue(record["source_declared_clean"])
             self.assertEqual(

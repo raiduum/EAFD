@@ -20,8 +20,8 @@ def _placement(*, center: float = 0.5, kind: str = "surface_atlas"):
     return PlacementRecipe(
         asset_id="atlas-f",
         donor_sample_id="frozen-1",
-        semantic_factors=("F", "G"),
-        semantic_factor_scores={"F": 0.8, "G": 0.6},
+        semantic_factors=("F",),
+        semantic_factor_scores={"F": 0.8},
         center_x_fraction=center,
         center_y_fraction=center,
         roi_size=128,
@@ -44,7 +44,7 @@ def _recipe(placement: PlacementRecipe) -> SampleRecipe:
         placements=(placement,),
         observation={},
         retention_target=RetentionTarget(
-            policy_id="deterministic_retained_factor_target_v2",
+            policy_id="deterministic_retained_factor_target_v4",
             profile="SURFACE_ONLY",
             surface_factor="F",
             required_factors=("F",),

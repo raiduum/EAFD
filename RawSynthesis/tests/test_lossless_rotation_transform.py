@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import unittest
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -78,6 +79,22 @@ class _ArrayAssetStore:
         )
 
 
+class _NativeCAssetStore(_ArrayAssetStore):
+    def __init__(
+        self,
+        semantic: np.ndarray,
+        *,
+        native_c: np.ndarray,
+        content_box: tuple[int, int, int, int],
+    ) -> None:
+        super().__init__(semantic)
+        self.native_c = np.asarray(native_c, dtype=np.uint8)
+        self.content_box = content_box
+
+    def native_c_geometry_batch(self, asset_ids: list[str]):
+        return [(self.native_c, self.content_box) for _ in asset_ids]
+
+
 class _MappedAssetStore:
     def __init__(
         self,
@@ -130,6 +147,23 @@ def _component_count(mask: np.ndarray) -> int:
     return count
 
 
+def _paint_segment(
+    mask: np.ndarray,
+    start: tuple[int, int],
+    stop: tuple[int, int],
+    *,
+    radius: int,
+) -> None:
+    steps = max(abs(stop[0] - start[0]), abs(stop[1] - start[1])) + 1
+    ys = np.rint(np.linspace(start[0], stop[0], steps)).astype(int)
+    xs = np.rint(np.linspace(start[1], stop[1], steps)).astype(int)
+    for y, x in zip(ys, xs, strict=True):
+        mask[
+            max(0, y - radius) : min(mask.shape[0], y + radius + 1),
+            max(0, x - radius) : min(mask.shape[1], x + radius + 1),
+        ] = 1
+
+
 @unittest.skipIf(torch is None, "PyTorch is not installed")
 class LosslessRotationTransformTests(unittest.TestCase):
     @staticmethod
@@ -148,6 +182,7 @@ class LosslessRotationTransformTests(unittest.TestCase):
             alpha=alpha,
             luminance=luminance,
         )
+        compositor.config = load_config()
         compositor.device = (
             torch.device("cpu") if device is None else torch.device(device)
         )
@@ -233,7 +268,7 @@ class LosslessRotationTransformTests(unittest.TestCase):
             alpha=semantic.any(axis=0, keepdims=True).astype(np.float32),
             luminance=luminance,
         )
-        transformed_luminance, _, _, transformed_semantic, _, padded = (
+        transformed_luminance, _, _, transformed_semantic, _, padded, _ = (
             compositor._rotate_bucket(["asset"], [0.0], size)
         )
         pad = (padded - size) // 2
@@ -272,7 +307,7 @@ class LosslessRotationTransformTests(unittest.TestCase):
         semantic[c_index, -3:, :3] = 1
         semantic[c_index, -3:, -3:] = 1
         compositor = self._compositor(semantic)
-        _, _, _, transformed_semantic, _, padded = compositor._rotate_bucket(
+        _, _, _, transformed_semantic, _, padded, _ = compositor._rotate_bucket(
             ["asset"], [45.0], size
         )
         transformed = transformed_semantic[0, c_index].cpu().numpy()
@@ -291,12 +326,197 @@ class LosslessRotationTransformTests(unittest.TestCase):
             semantic[c_index, offset - 1 : offset + 1, offset] = 1
         semantic[c_index, 15:17, 15:27] = 1
         compositor = self._compositor(semantic)
-        _, _, _, transformed_semantic, _, _ = compositor._rotate_bucket(
+        _, _, _, transformed_semantic, _, _, _ = compositor._rotate_bucket(
             ["asset"], [31.0], size
         )
         transformed = transformed_semantic[0, c_index].cpu().numpy()
         self.assertTrue(transformed.any())
         self.assertEqual(_component_count(transformed), 1)
+
+    def test_c_factor_patch_rotation_avoids_common_threshold_widening(
+        self,
+    ) -> None:
+        size = 64
+        c_index = FACTORS.index("C")
+        semantic = self._semantic(size)
+        semantic[c_index, 32, 10:54] = 1
+
+        common = self._compositor(semantic)
+        factor_patch = self._compositor(semantic)
+        factor_patch.asset_store.assets = {
+            "asset": SimpleNamespace(
+                asset_kind="factor_patch",
+                primary_factor="C",
+            )
+        }
+        common_c = common._rotate_bucket(["asset"], [23.0], size)[3][
+            0, c_index
+        ].cpu().numpy()
+        factor_patch_c = factor_patch._rotate_bucket(
+            ["asset"], [23.0], size
+        )[3][0, c_index].cpu().numpy()
+
+        self.assertTrue(factor_patch_c.any())
+        self.assertTrue(np.all(factor_patch_c <= common_c))
+        self.assertLess(int(factor_patch_c.sum()), int(common_c.sum()))
+
+    def test_native_c_replaces_only_c_and_avoids_normalized_thickening(
+        self,
+    ) -> None:
+        source_size = 64
+        native_size = 256
+        roi_size = 160
+        c_index = FACTORS.index("C")
+        native_c = np.zeros((native_size, native_size), dtype=np.uint8)
+        _paint_segment(native_c, (210, 128), (112, 128), radius=2)
+        _paint_segment(native_c, (112, 128), (48, 70), radius=2)
+        _paint_segment(native_c, (112, 128), (48, 186), radius=2)
+        conservative_c = (
+            torch_functional.interpolate(
+                torch.from_numpy(native_c[None, None]).float(),
+                size=(source_size, source_size),
+                mode="area",
+            )[0, 0]
+            > 0.0
+        ).numpy()
+        semantic = self._semantic(source_size)
+        semantic[c_index] = conservative_c
+        # Keep C inside an existing surface appearance support so changing the
+        # label geometry cannot alter any continuous appearance plane.
+        semantic[FACTORS.index("F")] = 1
+
+        normalized = self._compositor(semantic)
+        native = self._compositor(semantic)
+        native.asset_store = _NativeCAssetStore(
+            semantic,
+            native_c=native_c,
+            content_box=(0, 0, source_size, source_size),
+        )
+        old_result = normalized._rotate_bucket(["asset"], [23.0], roi_size)
+        new_result = native._rotate_bucket(["asset"], [23.0], roi_size)
+        old_semantic = old_result[3][0].cpu().numpy()
+        new_semantic = new_result[3][0].cpu().numpy()
+        old_c = old_semantic[c_index]
+        new_c = new_semantic[c_index]
+
+        self.assertTrue(new_c.any())
+        self.assertEqual(_component_count(new_c), 1)
+        self.assertLess(int(new_c.sum()), 0.80 * int(old_c.sum()))
+        padded_old_c = np.pad(old_c.astype(bool), 1, mode="constant")
+        one_pixel_support = np.zeros_like(old_c, dtype=bool)
+        for offset_y in range(3):
+            for offset_x in range(3):
+                one_pixel_support |= padded_old_c[
+                    offset_y : offset_y + old_c.shape[0],
+                    offset_x : offset_x + old_c.shape[1],
+                ]
+        self.assertTrue(np.all(new_c <= one_pixel_support))
+        np.testing.assert_array_equal(new_semantic[1:], old_semantic[1:])
+        for index in (0, 1, 2):
+            np.testing.assert_allclose(
+                new_result[index].cpu().numpy(),
+                old_result[index].cpu().numpy(),
+                rtol=0.0,
+                atol=0.0,
+            )
+
+    def test_native_c_non_square_letterbox_preserves_sparse_surface_planes(
+        self,
+    ) -> None:
+        source_size = 64
+        native_height = 96
+        native_width = 192
+        roi_size = 160
+        content_box = (4, 18, 60, 46)
+        c_index = FACTORS.index("C")
+        native_c = np.zeros((native_height, native_width), dtype=np.uint8)
+        _paint_segment(native_c, (48, 18), (48, 170), radius=1)
+        _paint_segment(native_c, (48, 108), (18, 142), radius=1)
+        conservative_c = (
+            torch_functional.interpolate(
+                torch.from_numpy(native_c[None, None]).float(),
+                size=(content_box[3] - content_box[1], content_box[2] - content_box[0]),
+                mode="area",
+            )[0, 0]
+            > 0.0
+        ).numpy()
+        semantic = self._semantic(source_size)
+        semantic[
+            c_index,
+            content_box[1] : content_box[3],
+            content_box[0] : content_box[2],
+        ] = conservative_c
+        semantic[FACTORS.index("F"), 35:42, 8:28] = 1
+        semantic[FACTORS.index("G"), 20:26, 18:27] = 1
+        semantic[FACTORS.index("D"), 35:39, 42:48] = 1
+        semantic[FACTORS.index("F")] |= semantic[FACTORS.index("D")]
+
+        normalized = self._compositor(semantic)
+        native = self._compositor(semantic)
+        native.asset_store = _NativeCAssetStore(
+            semantic,
+            native_c=native_c,
+            content_box=content_box,
+        )
+        old_result = normalized._rotate_bucket(["atlas"], [19.0], roi_size)
+        new_result = native._rotate_bucket(["atlas"], [19.0], roi_size)
+        old_semantic = old_result[3][0].cpu().numpy()
+        new_semantic = new_result[3][0].cpu().numpy()
+        new_c = new_semantic[c_index]
+        surface_union = new_semantic[1:].any(axis=0)
+
+        self.assertTrue(new_c.any())
+        self.assertEqual(_component_count(new_c), 1)
+        self.assertLess(int(new_c.sum()), int(old_semantic[c_index].sum()))
+        self.assertTrue(bool((new_c & ~surface_union).any()))
+        np.testing.assert_array_equal(new_semantic[1:], old_semantic[1:])
+        semantic_union = new_semantic.any(axis=0)
+        for plane in (new_result[0], new_result[1], new_result[2]):
+            values = plane[0].cpu().numpy()
+            self.assertTrue(np.all(values[:, ~semantic_union] == 0.0))
+
+        diagnostic = new_result[6][0]
+        self.assertTrue(diagnostic["applicable"])
+        self.assertTrue(diagnostic["accepted"])
+        self.assertFalse(diagnostic["cleared_for_retry"])
+        self.assertEqual(
+            diagnostic["resulting_pixel_count"], int(new_c.sum())
+        )
+        self.assertLessEqual(
+            diagnostic["outside_support_fraction"],
+            diagnostic["maximum_appearance_support_clip_fraction"],
+        )
+
+    def test_native_c_support_mismatch_clears_candidate_without_aborting(self) -> None:
+        size = 64
+        c_index = FACTORS.index("C")
+        semantic = self._semantic(size)
+        semantic[c_index, 8:14, 8:28] = 1
+        semantic[FACTORS.index("F")] = 1
+        native_c = np.zeros((size, size), dtype=np.uint8)
+        native_c[48:54, 36:56] = 1
+        compositor = self._compositor(semantic)
+        compositor.asset_store = _NativeCAssetStore(
+            semantic,
+            native_c=native_c,
+            content_box=(0, 0, size, size),
+        )
+
+        _, _, _, transformed_semantic, _, _, support = compositor._rotate_bucket(
+            ["mismatched-atlas"], [0.0], size
+        )
+
+        self.assertFalse(bool(transformed_semantic[0, c_index].any()))
+        self.assertTrue(
+            bool(transformed_semantic[0, FACTORS.index("F")].any())
+        )
+        self.assertTrue(support[0]["applicable"])
+        self.assertFalse(support[0]["accepted"])
+        self.assertTrue(support[0]["cleared_for_retry"])
+        self.assertIn(
+            "native_c_geometry_support_mismatch",
+            support[0]["failure_reasons"],
+        )
 
     def test_downscale_uses_area_support_threshold(self) -> None:
         source_size = 8
@@ -305,7 +525,7 @@ class LosslessRotationTransformTests(unittest.TestCase):
         semantic = self._semantic(source_size)
         semantic[c_index, 0, 0] = 1
         compositor = self._compositor(semantic)
-        _, _, _, transformed_semantic, _, padded = compositor._rotate_bucket(
+        _, _, _, transformed_semantic, _, padded, _ = compositor._rotate_bucket(
             ["asset"], [0.0], nominal_size
         )
         pad = (padded - nominal_size) // 2
@@ -316,6 +536,38 @@ class LosslessRotationTransformTests(unittest.TestCase):
             pad : pad + nominal_size,
         ]
         self.assertTrue(bool(nominal[0, 0]))
+
+    def test_c_factor_patch_downscale_filters_quarter_pixel_coverage(
+        self,
+    ) -> None:
+        source_size = 8
+        nominal_size = 4
+        c_index = FACTORS.index("C")
+        semantic = self._semantic(source_size)
+        semantic[c_index, 0, 0] = 1
+        semantic[c_index, 2:4, 2] = 1
+        compositor = self._compositor(semantic)
+        compositor.asset_store.assets = {
+            "asset": SimpleNamespace(
+                asset_kind="factor_patch",
+                primary_factor="C",
+            )
+        }
+
+        _, _, _, transformed_semantic, _, padded, _ = compositor._rotate_bucket(
+            ["asset"], [0.0], nominal_size
+        )
+        pad = (padded - nominal_size) // 2
+        nominal = transformed_semantic[
+            0,
+            c_index,
+            pad : pad + nominal_size,
+            pad : pad + nominal_size,
+        ]
+
+        self.assertFalse(bool(nominal[0, 0]))
+        self.assertTrue(bool(nominal[1, 1]))
+        self.assertTrue(bool(nominal.any()))
 
     @unittest.skipUnless(
         torch is not None
@@ -330,7 +582,7 @@ class LosslessRotationTransformTests(unittest.TestCase):
         semantic = self._semantic(source_size)
         semantic[c_index, 40:80, 100:180] = 1
         compositor = self._compositor(semantic, device="mps")
-        _, _, _, transformed_semantic, _, _ = compositor._rotate_bucket(
+        _, _, _, transformed_semantic, _, _, _ = compositor._rotate_bucket(
             ["asset"], [0.0], nominal_size
         )
         transformed = transformed_semantic[0, c_index].cpu().numpy()
@@ -344,7 +596,7 @@ class LosslessRotationTransformTests(unittest.TestCase):
         semantic[d_index, 2:7, 11:16] = 1
         alpha = np.ones((1, size, size), dtype=np.float32)
         compositor = self._compositor(semantic, alpha=alpha)
-        _, _, transformed_alpha, transformed_semantic, _, _ = (
+        _, _, transformed_alpha, transformed_semantic, _, _, _ = (
             compositor._rotate_bucket(["asset"], [23.0], size)
         )
         factors = transformed_semantic[0].cpu().numpy()
@@ -377,7 +629,7 @@ class LosslessRotationTransformTests(unittest.TestCase):
                 }
             }
         }
-        _, _, _, _, transformed_domain, padded = compositor._rotate_bucket(
+        _, _, _, _, transformed_domain, padded, _ = compositor._rotate_bucket(
             ["atlas"], [0.0], size
         )
         pad = (padded - size) // 2

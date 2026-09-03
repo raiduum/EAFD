@@ -68,7 +68,7 @@ synthesis:
   surface_atlas_overscan_fraction: 1.20
   surface_atlas_bucket_step: 64
   placement_transform:
-    policy_id: parity_aware_centered_same_parity_diagonal_pad_v2
+    policy_id: parity_aware_centered_same_parity_diagonal_pad_v3
     canvas_guard_pixels: 1
     continuous_interpolation: bilinear
     semantic_downscale_interpolation: area
@@ -80,12 +80,18 @@ synthesis:
     d_subset_f_postcondition: true
     surface_atlas_source_domain_erosion_pixels: 2
     surface_atlas_source_domain_coverage_threshold: 0.999999
+    local_c_factor_patch_geometry:
+      policy_id: local_c_factor_patch_geometry_v1
+      applicability: factor_patch_primary_C_v1
+      downscale_coverage_threshold: 0.33
+      rotation_coverage_threshold: 0.45
+      c_with_surface_minimum_roi_size_pixels: 256
   occlusion_alpha_threshold: 0.90
   writer_workers: 4
   output_image_format: png
   output_mask_polarity: black_foreground
   retention_targets:
-    policy_id: deterministic_retained_factor_target_v2
+    policy_id: deterministic_retained_factor_target_v4
     profile_probabilities:
       C_ONLY: 0.05
       C_WITH_SURFACE: 0.35
@@ -94,14 +100,24 @@ synthesis:
       F: 0.25
       G: 0.40
       D: 0.35
+    semantic_pattern_probabilities:
+      C_WITH_SURFACE:
+        CF: 0.20
+        CFG: 0.35
+        CFGD: 0.45
+      SURFACE_ONLY:
+        F: 0.02
+        FG: 0.08
+        FGD: 0.90
     surface_asset_locality_policy_id: whole_specimen_surface_atlas_v1
     asset_count_by_profile:
       C_ONLY: [1, 2]
-      C_WITH_SURFACE: [1, 1]
+      C_WITH_SURFACE: [1, 2]
       SURFACE_ONLY: [1, 1]
   label_consistency:
-    policy_id: retry_inject_until_retention_appearance_and_atlas_alignment_v10
-    max_inject_attempts: 32
+    policy_id: retry_inject_until_retention_appearance_and_atlas_alignment_v12
+    max_inject_attempts: 128
+    retry_min_residual_strength: 1.15
     clip_unretained_injected_appearance: true
     recipient_surface_appearance_feather:
       policy_id: recipient_surface_inner_cosine_feather_v1

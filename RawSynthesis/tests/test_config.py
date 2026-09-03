@@ -108,9 +108,35 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
         self.assertEqual(config["assets"]["normalized_size"], 512)
         self.assertEqual(config["synthesis"]["max_injected_assets"], 2)
         self.assertEqual(
+            config["synthesis"]["placement_transform"],
+            {
+                "policy_id": (
+                    "parity_aware_centered_same_parity_diagonal_pad_v3"
+                ),
+                "canvas_guard_pixels": 1,
+                "continuous_interpolation": "bilinear",
+                "semantic_downscale_interpolation": "area",
+                "semantic_upscale_interpolation": "nearest",
+                "semantic_rotation_interpolation": "bilinear",
+                "semantic_coverage_threshold": 0.10,
+                "padding_mode": "zeros",
+                "align_corners": False,
+                "d_subset_f_postcondition": True,
+                "surface_atlas_source_domain_erosion_pixels": 2,
+                "surface_atlas_source_domain_coverage_threshold": 0.999999,
+                "local_c_factor_patch_geometry": {
+                    "policy_id": "local_c_factor_patch_geometry_v1",
+                    "applicability": "factor_patch_primary_C_v1",
+                    "downscale_coverage_threshold": 0.33,
+                    "rotation_coverage_threshold": 0.45,
+                    "c_with_surface_minimum_roi_size_pixels": 256,
+                },
+            },
+        )
+        self.assertEqual(
             targets,
             {
-                "policy_id": "deterministic_retained_factor_target_v2",
+                "policy_id": "deterministic_retained_factor_target_v4",
                 "profile_probabilities": {
                     "C_ONLY": 0.05,
                     "C_WITH_SURFACE": 0.35,
@@ -120,6 +146,18 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
                     "F": 0.25,
                     "G": 0.40,
                     "D": 0.35,
+                },
+                "semantic_pattern_probabilities": {
+                    "C_WITH_SURFACE": {
+                        "CF": 0.20,
+                        "CFG": 0.35,
+                        "CFGD": 0.45,
+                    },
+                    "SURFACE_ONLY": {
+                        "F": 0.02,
+                        "FG": 0.08,
+                        "FGD": 0.90,
+                    },
                 },
                 "semantic_density_weight_power": 0.0,
                 "surface_asset_locality_policy_id": (
@@ -164,7 +202,7 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
                 "surface_target_minimum_center_distance_fraction": 0.18,
                 "asset_count_by_profile": {
                     "C_ONLY": [1, 2],
-                    "C_WITH_SURFACE": [1, 1],
+                    "C_WITH_SURFACE": [1, 2],
                     "SURFACE_ONLY": [1, 1],
                 },
                 "surface_target_scale_fractions": [0.25, 0.375, 0.50],
@@ -178,7 +216,13 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
         )
         self.assertEqual(
             config["synthesis"]["label_consistency"]["policy_id"],
-            "retry_inject_until_retention_appearance_and_atlas_alignment_v10",
+            "retry_inject_until_retention_appearance_and_atlas_alignment_v12",
+        )
+        self.assertEqual(
+            config["synthesis"]["label_consistency"][
+                "retry_min_residual_strength"
+            ],
+            1.15,
         )
         self.assertEqual(
             config["synthesis"]["label_consistency"][
@@ -222,6 +266,40 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
             },
         )
         validate_config(config)
+
+    def test_local_c_factor_patch_geometry_contract_is_exact(self) -> None:
+        mutations = {
+            "policy_id": "unsupported",
+            "applicability": "all_C_v1",
+            "downscale_coverage_threshold": 0.32,
+            "rotation_coverage_threshold": 0.44,
+            "c_with_surface_minimum_roi_size_pixels": 192,
+        }
+        for key, value in mutations.items():
+            config = self._retention_config()
+            config["synthesis"]["placement_transform"][
+                "local_c_factor_patch_geometry"
+            ][key] = value
+            with self.subTest(key=key), self.assertRaisesRegex(
+                ConfigurationError,
+                "synthesis.placement_transform must exactly match",
+            ):
+                validate_config(config)
+
+        for mutation in ("missing", "extra"):
+            config = self._retention_config()
+            local_c = config["synthesis"]["placement_transform"][
+                "local_c_factor_patch_geometry"
+            ]
+            if mutation == "missing":
+                local_c.pop("applicability")
+            else:
+                local_c["unexpected"] = True
+            with self.subTest(mutation=mutation), self.assertRaisesRegex(
+                ConfigurationError,
+                "synthesis.placement_transform must exactly match",
+            ):
+                validate_config(config)
 
     def test_retention_target_requires_exact_keys_and_policy(self) -> None:
         for mutation in ("missing", "extra"):
@@ -507,6 +585,65 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
             ):
                 validate_config(config)
 
+    def test_semantic_pattern_probabilities_are_strict_and_extensible(
+        self,
+    ) -> None:
+        valid = self._retention_config()
+        valid["synthesis"]["retention_targets"][
+            "semantic_pattern_probabilities"
+        ] = {
+            "C_WITH_SURFACE": {"CF": 0.50, "CFD": 0.50},
+            "SURFACE_ONLY": {"F": 0.50, "FD": 0.50},
+        }
+        validate_config(valid)
+
+        invalid_mappings = (
+            {"C_WITH_SURFACE": {"CF": 1.0}},
+            {
+                "C_WITH_SURFACE": {"CF": 1.0},
+                "SURFACE_ONLY": {},
+            },
+            {
+                "C_WITH_SURFACE": {"CF": 0.9, "CFG": 0.2},
+                "SURFACE_ONLY": {"FGD": 1.0},
+            },
+            {
+                "C_WITH_SURFACE": {"FC": 1.0},
+                "SURFACE_ONLY": {"FGD": 1.0},
+            },
+            {
+                "C_WITH_SURFACE": {"CF": 1.0},
+                "SURFACE_ONLY": {"D": 1.0},
+            },
+            {
+                "C_WITH_SURFACE": {"FG": 1.0},
+                "SURFACE_ONLY": {"FGD": 1.0},
+            },
+            {
+                "C_WITH_SURFACE": {"CF": 1.0},
+                "SURFACE_ONLY": {"CFG": 1.0},
+            },
+        )
+        for mapping in invalid_mappings:
+            config = self._retention_config()
+            config["synthesis"]["retention_targets"][
+                "semantic_pattern_probabilities"
+            ] = mapping
+            with self.subTest(mapping=mapping), self.assertRaises(
+                ConfigurationError
+            ):
+                validate_config(config)
+
+        for value in (-0.1, True, float("nan"), "0.2"):
+            config = self._retention_config()
+            config["synthesis"]["retention_targets"][
+                "semantic_pattern_probabilities"
+            ]["C_WITH_SURFACE"]["CF"] = value
+            with self.subTest(value=value), self.assertRaises(
+                ConfigurationError
+            ):
+                validate_config(config)
+
     def test_atlas_semantic_density_weight_is_fixed_zero(self) -> None:
         config = self._retention_config()
         config["synthesis"]["retention_targets"][
@@ -609,12 +746,22 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ConfigurationError):
                 validate_config(config)
 
-    def test_surface_profiles_use_exactly_one_atlas_placement(self) -> None:
+    def test_surface_profiles_use_one_atlas_and_at_most_one_local_c(self) -> None:
+        expected = {
+            "C_WITH_SURFACE": [1, 2],
+            "SURFACE_ONLY": [1, 1],
+        }
+        invalid = {
+            "C_WITH_SURFACE": [1, 1],
+            "SURFACE_ONLY": [1, 2],
+        }
         for profile in ("C_WITH_SURFACE", "SURFACE_ONLY"):
             config = self._retention_config()
             targets = config["synthesis"]["retention_targets"]
-            self.assertEqual(targets["asset_count_by_profile"][profile], [1, 1])
-            targets["asset_count_by_profile"][profile] = [1, 2]
+            self.assertEqual(
+                targets["asset_count_by_profile"][profile], expected[profile]
+            )
+            targets["asset_count_by_profile"][profile] = invalid[profile]
             with (
                 self.subTest(profile=profile),
                 self.assertRaisesRegex(
@@ -654,6 +801,44 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
             ):
                 validate_config(config)
 
+    def test_retry_min_residual_strength_is_finite_and_within_range(self) -> None:
+        config = self._retention_config()
+        self.assertEqual(
+            config["synthesis"]["label_consistency"][
+                "retry_min_residual_strength"
+            ],
+            1.15,
+        )
+        validate_config(config)
+
+        for value in (0.74, 1.26, True, float("nan"), float("inf"), "1.15"):
+            config = self._retention_config()
+            config["synthesis"]["label_consistency"][
+                "retry_min_residual_strength"
+            ] = value
+            with (
+                self.subTest(value=value),
+                self.assertRaises(ConfigurationError),
+            ):
+                validate_config(config)
+
+        for value in (
+            None,
+            [0.75],
+            [0.75, 1.25, 1.5],
+            [True, 1.25],
+            [0.75, "1.25"],
+            [0.75, float("nan")],
+            [0.75, float("inf")],
+        ):
+            config = self._retention_config()
+            config["synthesis"]["residual_strength"] = value
+            with (
+                self.subTest(residual_strength=value),
+                self.assertRaises(ConfigurationError),
+            ):
+                validate_config(config)
+
     def test_prefer_same_source_companion_must_be_boolean(self) -> None:
         for value in (0, 1, 0.0, 1.0, "true", None):
             config = self._retention_config()
@@ -669,7 +854,7 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
         config = self._retention_config()
         config["synthesis"]["retention_targets"]["asset_count_by_profile"][
             "C_WITH_SURFACE"
-        ] = [1, 2]
+        ] = [1, 1]
         with self.assertRaisesRegex(
             ConfigurationError,
             "whole_specimen_surface_atlas_v1 requires",

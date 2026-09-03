@@ -336,7 +336,7 @@ class AssetExtractionTests(unittest.TestCase):
             manifest = index_raw_folder(root, config=config)
             bank = build_asset_bank(manifest, output_root=root / "bank", config=config)
 
-            self.assertEqual(bank["schema_version"], "eafd.factor_asset_bank.v10")
+            self.assertEqual(bank["schema_version"], "eafd.factor_asset_bank.v11")
             self.assertGreater(bank["summary"]["asset_count"], 0)
             self.assertEqual(
                 {asset["primary_factor"] for asset in bank["assets"]}, {"F"}
@@ -926,7 +926,7 @@ class RecipeTests(unittest.TestCase):
         self.assertTrue(
             all(
                 recipe.retention_target.required_factors
-                == ("C", recipe.retention_target.surface_factor)
+                == recipe.placements[0].semantic_factors
                 for recipe in recipes
                 if recipe.retention_target.profile == "C_WITH_SURFACE"
             )
@@ -981,6 +981,24 @@ class RecipeTests(unittest.TestCase):
             derive_seed(config["seed"], sampling_id, "composition", 1),
         )
         self.assertNotEqual(first.placements, retry.placements)
+        self.assertTrue(
+            all(
+                0.75 <= placement.residual_strength <= 1.25
+                for placement in first.placements
+            )
+        )
+        self.assertTrue(
+            any(
+                placement.residual_strength < 1.15
+                for placement in first.placements
+            )
+        )
+        self.assertTrue(
+            all(
+                1.15 <= placement.residual_strength <= 1.25
+                for placement in retry.placements
+            )
+        )
         self.assertEqual(first.observation_seed, retry.observation_seed)
         self.assertEqual(
             first.observation_seed,
@@ -1179,7 +1197,11 @@ class RecipeTests(unittest.TestCase):
         ).sample(0, synthesis_mode_override="inject")
 
         self.assertEqual(recipe.retention_target.profile, "C_WITH_SURFACE")
-        self.assertEqual(recipe.retention_target.required_factors, ("C", "G"))
+        self.assertEqual(
+            recipe.retention_target.required_factors,
+            ("C", "F", "G", "D"),
+        )
+        self.assertEqual(recipe.retention_target.forbidden_factors, ())
         self.assertEqual(len(recipe.placements), 1)
         placement = recipe.placements[0]
         self.assertEqual(placement.asset_id, "atlas-with-c")
