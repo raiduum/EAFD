@@ -221,12 +221,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
             },
         },
         "label_consistency": {
-            "policy_id": "retry_inject_until_retention_appearance_and_atlas_alignment_v12",
+            "policy_id": "retry_inject_until_retention_appearance_and_atlas_alignment_v13",
             "max_inject_attempts": 128,
             "retry_min_residual_strength": 1.15,
             "clip_unretained_injected_appearance": True,
             "recipient_surface_appearance_feather": {
-                "policy_id": "recipient_surface_inner_cosine_feather_v1",
+                "policy_id": "recipient_surface_inner_cosine_feather_v2",
                 "width_fraction_of_min_output_dimension": 0.015625,
                 "delta_e_threshold": 2.0,
                 "minimum_eafd_delta_e_support_fraction": 0.80,
@@ -787,7 +787,7 @@ def validate_config(config: dict[str, Any]) -> None:
     ):
         raise ConfigurationError("synthesis.label_consistency keys are invalid")
     if consistency["policy_id"] != (
-        "retry_inject_until_retention_appearance_and_atlas_alignment_v12"
+        "retry_inject_until_retention_appearance_and_atlas_alignment_v13"
     ):
         raise ConfigurationError("unsupported synthesis label consistency policy")
     maximum_attempts = _positive_integer(
@@ -826,7 +826,7 @@ def validate_config(config: dict[str, Any]) -> None:
             "recipient_surface_appearance_feather keys are invalid"
         )
     if recipient_feather["policy_id"] != (
-        "recipient_surface_inner_cosine_feather_v1"
+        "recipient_surface_inner_cosine_feather_v2"
     ):
         raise ConfigurationError(
             "unsupported recipient surface appearance feather policy"

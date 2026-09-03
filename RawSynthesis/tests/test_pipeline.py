@@ -73,7 +73,7 @@ class LabelConsistencyRetryTests(unittest.TestCase):
         return {
             "retained_eafd_appearance_clip": {
                 "recipient_surface_boundary_feather": {
-                    "policy_id": "recipient_surface_inner_cosine_feather_v1",
+                    "policy_id": "recipient_surface_inner_cosine_feather_v2",
                     "failure_reasons": list(reasons),
                     "accepted": accepted,
                 }
@@ -1009,7 +1009,7 @@ class LabelConsistencyRetryTests(unittest.TestCase):
         first = load_config()
         self.assertEqual(
             _recipe_config_fingerprint(first),
-            "5b6ec36b4ad7aa87689f0d8d92df1839f3fc903ffb646a3e143fa255ab07a2f8",
+            "5ff9d44c41432791ff0b1e9af64f8d6a9aae3c451f3b7b0068adfd9959e7d30e",
         )
         self.assertEqual(
             _composition_recipe_config_fingerprint(first),
@@ -1493,7 +1493,7 @@ class PipelineSmokeTests(unittest.TestCase):
             )
             self.assertEqual(
                 record["label_consistency"]["policy_id"],
-                "retry_inject_until_retention_appearance_and_atlas_alignment_v12",
+                "retry_inject_until_retention_appearance_and_atlas_alignment_v13",
             )
             self.assertEqual(
                 record["retention_target"]["profile"], "SURFACE_ONLY"

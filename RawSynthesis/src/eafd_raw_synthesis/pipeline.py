@@ -1785,6 +1785,8 @@ def generate_dataset(
         factor: [] for factor in FACTORS
     }
     accepted_postseal_eafd_delta_e_support_fractions: list[float] = []
+    accepted_postseal_eafd_full_delta_e_support_fractions: list[float] = []
+    accepted_postseal_eafd_visibility_domain_fractions: list[float] = []
     accepted_postseal_eafd_delta_e_support_by_level: dict[
         str, list[float]
     ] = {level: [] for level in ("L", "M", "H")}
@@ -1792,6 +1794,12 @@ def generate_dataset(
         str, list[float]
     ] = defaultdict(list)
     accepted_postseal_factor_delta_e_support_fractions: dict[
+        str, list[float]
+    ] = {factor: [] for factor in FACTORS}
+    accepted_postseal_factor_full_delta_e_support_fractions: dict[
+        str, list[float]
+    ] = {factor: [] for factor in FACTORS}
+    accepted_postseal_factor_visibility_domain_fractions: dict[
         str, list[float]
     ] = {factor: [] for factor in FACTORS}
     accepted_surface_union_feret_fractions: list[float] = []
@@ -2004,14 +2012,31 @@ def generate_dataset(
                 accepted_postseal_eafd_delta_e_support_by_profile[
                     recipe.retention_target.profile
                 ].append(float(postseal_support_fraction))
+                accepted_postseal_eafd_full_delta_e_support_fractions.append(
+                    float(postseal_delta_e["full_support_fraction"])
+                )
+                accepted_postseal_eafd_visibility_domain_fractions.append(
+                    float(postseal_delta_e["visibility_evaluated_fraction"])
+                )
                 for factor in FACTORS:
-                    factor_postseal_support = postseal_delta_e["factors"][factor][
-                        "support_fraction"
-                    ]
+                    factor_postseal = postseal_delta_e["factors"][factor]
+                    factor_postseal_support = factor_postseal["support_fraction"]
                     if factor_postseal_support is not None:
                         accepted_postseal_factor_delta_e_support_fractions[
                             factor
                         ].append(float(factor_postseal_support))
+                        accepted_postseal_factor_full_delta_e_support_fractions[
+                            factor
+                        ].append(float(factor_postseal["full_support_fraction"]))
+                        accepted_postseal_factor_visibility_domain_fractions[
+                            factor
+                        ].append(
+                            float(
+                                factor_postseal[
+                                    "visibility_evaluated_fraction"
+                                ]
+                            )
+                        )
                 if surface_union_geometry.get("accepted") is not True:
                     raise RuntimeError(
                         "accepted surface-union geometry is unsatisfied: "
@@ -2477,8 +2502,19 @@ def generate_dataset(
             },
             "accepted_postseal_appearance_support": {
                 "reference": "final_written_8bit_rgb_vs_observed_clean_background",
+                "visibility_support_domain": (
+                    "full_c_plus_unfeathered_surface_core"
+                ),
                 "eafd_delta_e_support_fraction": _distribution_summary(
                     accepted_postseal_eafd_delta_e_support_fractions
+                ),
+                "eafd_full_mask_delta_e_support_fraction": (
+                    _distribution_summary(
+                        accepted_postseal_eafd_full_delta_e_support_fractions
+                    )
+                ),
+                "eafd_visibility_evaluated_fraction": _distribution_summary(
+                    accepted_postseal_eafd_visibility_domain_fractions
                 ),
                 "eafd_delta_e_support_fraction_by_level": {
                     level: _distribution_summary(
@@ -2495,6 +2531,22 @@ def generate_dataset(
                 "factor_delta_e_support_fraction": {
                     factor: _distribution_summary(
                         accepted_postseal_factor_delta_e_support_fractions[factor]
+                    )
+                    for factor in FACTORS
+                },
+                "factor_full_mask_delta_e_support_fraction": {
+                    factor: _distribution_summary(
+                        accepted_postseal_factor_full_delta_e_support_fractions[
+                            factor
+                        ]
+                    )
+                    for factor in FACTORS
+                },
+                "factor_visibility_evaluated_fraction": {
+                    factor: _distribution_summary(
+                        accepted_postseal_factor_visibility_domain_fractions[
+                            factor
+                        ]
                     )
                     for factor in FACTORS
                 },

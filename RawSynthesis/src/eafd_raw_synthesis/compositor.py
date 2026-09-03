@@ -2333,7 +2333,8 @@ class BatchCompositor:
                     observed[index] != observed_background[index],
                     dim=0,
                 ) & ~retained
-                feathered = retained & (recipient_feather < 1.0)
+                visibility_core = recipient_feather == 1.0
+                feathered = retained & ~visibility_core
                 # Measure the exact 8-bit-visible result that will be written,
                 # not the stronger pre-observation tensor used by the retry
                 # gate above.  Small rim-touching C patches therefore cannot
@@ -2367,66 +2368,170 @@ class BatchCompositor:
                     & composite.injected_factor_visible[index]
                 )
                 retained_injected_union = retained_injected.any(dim=0)
+                # Pixels inside the recipient boundary feather are
+                # intentionally attenuated, in some cases almost to zero, to
+                # avoid drawing a synthetic seam at the specimen edge.  They
+                # must remain in the semantic masks, but must not be counted
+                # against the post-seal visibility floor for whole-specimen
+                # F/G/D.  C remains fully accountable below because a crack
+                # that exists only in the faded rim must still be rejected.
+                retained_injected_union_core = (
+                    retained_injected[0]
+                    | (retained_injected[1:].any(dim=0) & visibility_core)
+                )
                 union_pixels = int(
                     retained_injected_union.count_nonzero().item()
                 )
-                union_supported = int(
+                union_full_supported = int(
                     (
                         retained_injected_union
                         & (postseal_delta_e >= postseal_delta_e_threshold)
                     ).count_nonzero().item()
                 )
-                union_accepted = (
+                union_evaluated = int(
+                    retained_injected_union_core.count_nonzero().item()
+                )
+                union_visibility_fraction = (
+                    union_evaluated / union_pixels if union_pixels else None
+                )
+                union_visibility_domain_accepted = (
                     True
                     if union_pixels == 0
                     else _count_meets_fraction_floor(
-                        union_supported,
+                        union_evaluated,
                         union_pixels,
                         postseal_minimum_eafd_support,
                     )
                 )
+                union_supported = int(
+                    (
+                        retained_injected_union_core
+                        & (postseal_delta_e >= postseal_delta_e_threshold)
+                    ).count_nonzero().item()
+                )
+                union_delta_e_accepted = (
+                    True
+                    if union_pixels == 0
+                    else union_evaluated > 0
+                    and _count_meets_fraction_floor(
+                        union_supported,
+                        union_evaluated,
+                        postseal_minimum_eafd_support,
+                    )
+                )
+                union_accepted = bool(
+                    union_visibility_domain_accepted
+                    and union_delta_e_accepted
+                )
                 factor_support: dict[str, dict[str, Any]] = {}
                 failing_factors: list[str] = []
+                visibility_domain_failing_factors: list[str] = []
+                delta_e_failing_factors: list[str] = []
                 for factor_index, factor in enumerate(FACTORS):
                     factor_mask = retained_injected[factor_index]
+                    # C is a thin local signal and remains fully accountable:
+                    # a crack that the boundary feather makes invisible must
+                    # be retried.  Whole-specimen F/G/D, on the other hand,
+                    # are audited only where the renderer deliberately leaves
+                    # their appearance at full strength.
+                    factor_core = (
+                        factor_mask
+                        if factor == "C"
+                        else factor_mask & visibility_core
+                    )
                     factor_pixels = int(factor_mask.count_nonzero().item())
-                    supported = int(
+                    full_supported = int(
                         (
                             factor_mask
                             & (postseal_delta_e >= postseal_delta_e_threshold)
                         ).count_nonzero().item()
                     )
-                    factor_accepted = (
+                    evaluated = int(factor_core.count_nonzero().item())
+                    visibility_fraction = (
+                        evaluated / factor_pixels if factor_pixels else None
+                    )
+                    visibility_domain_accepted = (
                         True
                         if factor_pixels == 0
                         else _count_meets_fraction_floor(
-                            supported,
+                            evaluated,
                             factor_pixels,
                             postseal_minimum_factor_support,
                         )
                     )
+                    supported = int(
+                        (
+                            factor_core
+                            & (postseal_delta_e >= postseal_delta_e_threshold)
+                        ).count_nonzero().item()
+                    )
+                    delta_e_accepted = (
+                        True
+                        if factor_pixels == 0
+                        else evaluated > 0
+                        and _count_meets_fraction_floor(
+                            supported,
+                            evaluated,
+                            postseal_minimum_factor_support,
+                        )
+                    )
+                    factor_accepted = bool(
+                        visibility_domain_accepted and delta_e_accepted
+                    )
                     if not factor_accepted:
                         failing_factors.append(factor)
+                    if not visibility_domain_accepted:
+                        visibility_domain_failing_factors.append(factor)
+                    if not delta_e_accepted:
+                        delta_e_failing_factors.append(factor)
                     factor_support[factor] = {
                         "retained_injected_pixel_count": factor_pixels,
-                        "supported_pixel_count": supported,
-                        "unsupported_pixel_count": factor_pixels - supported,
-                        "support_fraction": (
-                            supported / factor_pixels if factor_pixels else None
+                        "full_supported_pixel_count": full_supported,
+                        "full_unsupported_pixel_count": (
+                            factor_pixels - full_supported
                         ),
+                        "full_support_fraction": (
+                            full_supported / factor_pixels
+                            if factor_pixels
+                            else None
+                        ),
+                        "visibility_evaluated_pixel_count": evaluated,
+                        "visibility_evaluated_fraction": visibility_fraction,
+                        "visibility_domain_accepted": (
+                            visibility_domain_accepted
+                        ),
+                        "visibility_support_domain": (
+                            "full_retained_injected_factor"
+                            if factor == "C"
+                            else "unfeathered_retained_injected_core"
+                        ),
+                        "supported_pixel_count": supported,
+                        "unsupported_pixel_count": evaluated - supported,
+                        "support_fraction": (
+                            supported / evaluated if evaluated else None
+                        ),
+                        "delta_e_accepted": delta_e_accepted,
                         "feathered_pixel_count": int(
                             (
-                                factor_mask & (recipient_feather < 1.0)
+                                factor_mask & ~visibility_core
                             ).count_nonzero().item()
                         ),
                         "accepted": factor_accepted,
                     }
                 postseal_failure_reasons: list[str] = []
-                if not union_accepted:
+                if not union_visibility_domain_accepted:
+                    postseal_failure_reasons.append(
+                        "postseal_eafd_visibility_domain_below_floor"
+                    )
+                if not union_delta_e_accepted:
                     postseal_failure_reasons.append(
                         "postseal_eafd_delta_e_support_below_floor"
                     )
-                if failing_factors:
+                if visibility_domain_failing_factors:
+                    postseal_failure_reasons.append(
+                        "postseal_factor_visibility_domain_below_floor"
+                    )
+                if delta_e_failing_factors:
                     postseal_failure_reasons.append(
                         "postseal_factor_delta_e_support_below_floor"
                     )
@@ -2472,16 +2577,48 @@ class BatchCompositor:
                                 "retained_injected_eafd_pixel_count": (
                                     union_pixels
                                 ),
-                                "supported_pixel_count": union_supported,
-                                "unsupported_pixel_count": (
-                                    union_pixels - union_supported
+                                "full_supported_pixel_count": (
+                                    union_full_supported
                                 ),
-                                "support_fraction": (
-                                    union_supported / union_pixels
+                                "full_unsupported_pixel_count": (
+                                    union_pixels - union_full_supported
+                                ),
+                                "full_support_fraction": (
+                                    union_full_supported / union_pixels
                                     if union_pixels
                                     else None
                                 ),
+                                "visibility_support_domain": (
+                                    "full_c_plus_unfeathered_surface_core"
+                                ),
+                                "visibility_evaluated_pixel_count": (
+                                    union_evaluated
+                                ),
+                                "visibility_evaluated_fraction": (
+                                    union_visibility_fraction
+                                ),
+                                "visibility_domain_accepted": (
+                                    union_visibility_domain_accepted
+                                ),
+                                "delta_e_accepted": (
+                                    union_delta_e_accepted
+                                ),
+                                "supported_pixel_count": union_supported,
+                                "unsupported_pixel_count": (
+                                    union_evaluated - union_supported
+                                ),
+                                "support_fraction": (
+                                    union_supported / union_evaluated
+                                    if union_evaluated
+                                    else None
+                                ),
                                 "factors": factor_support,
+                                "visibility_domain_failing_factors": (
+                                    visibility_domain_failing_factors
+                                ),
+                                "delta_e_failing_factors": (
+                                    delta_e_failing_factors
+                                ),
                                 "failing_factors": failing_factors,
                                 "accepted": bool(
                                     union_accepted and not failing_factors
