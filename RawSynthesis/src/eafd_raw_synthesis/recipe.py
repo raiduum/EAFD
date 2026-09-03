@@ -25,6 +25,11 @@ _RETENTION_PROFILES: tuple[str, ...] = (
 )
 _SURFACE_FACTORS: tuple[str, ...] = ("F", "G", "D")
 _SURFACE_ATLAS_POLICY = "whole_specimen_surface_atlas_v1"
+_SURFACE_ATLAS_RETRY_SWEEP_SEED_NAMESPACE = (
+    # Regression-pinned independently from the public policy label so a
+    # provenance wording correction cannot silently reorder donor recipes.
+    "deterministic_surface_atlas_full_pool_sweep_max_strength_v1"
+)
 
 
 def _semantic_pattern(label: str) -> tuple[str, ...]:
@@ -1712,6 +1717,8 @@ class RecipeSampler:
         mode: str,
         background_sample_id: str,
         retention_target: RetentionTarget,
+        *,
+        surface_atlas_recovery_attempt_rank: int | None = None,
     ) -> list[tuple[AssetRecord, str]]:
         if mode == "no_injection":
             return []
@@ -1787,18 +1794,42 @@ class RecipeSampler:
                     "no eligible coherent surface atlas satisfies the "
                     f"{retention_target.profile}/{surface_factor} target"
                 )
-            append_asset(
-                self._choose_weighted(
-                    rng,
-                    candidates,
-                    background_sample_id=background_sample_id,
-                    background_image_sha256=background_image_sha256,
-                    used_asset_ids=used_assets,
-                    used_donor_ids=used_donors,
-                    target_factor=surface_factor,
-                ),
-                surface_factor,
+            selected_atlas = self._choose_weighted(
+                rng,
+                candidates,
+                background_sample_id=background_sample_id,
+                background_image_sha256=background_image_sha256,
+                used_asset_ids=used_assets,
+                used_donor_ids=used_donors,
+                target_factor=surface_factor,
             )
+            if surface_atlas_recovery_attempt_rank is not None:
+                # Keep the weighted draw above even when recovery overrides
+                # its result.  Consuming the same RNG draw preserves every
+                # downstream geometry/rotation draw from the v13 stream.
+                # The target-seeded order visits the complete exact-pattern
+                # pool once before modulo starts the next sweep.
+                ordered_candidates = tuple(
+                    sorted(
+                        candidates,
+                        key=lambda asset: (
+                            derive_seed(
+                                self.run_seed,
+                                (
+                                    f"{retention_target.target_seed}:"
+                                    f"{asset.asset_id}"
+                                ),
+                                _SURFACE_ATLAS_RETRY_SWEEP_SEED_NAMESPACE,
+                            ),
+                            asset.asset_id,
+                        ),
+                    )
+                )
+                selected_atlas = ordered_candidates[
+                    surface_atlas_recovery_attempt_rank
+                    % len(ordered_candidates)
+                ]
+            append_asset(selected_atlas, surface_factor)
             if _uses_decomposed_c_surface_pair(
                 retention_target.profile,
                 retention_target.required_factors,
@@ -2196,11 +2227,25 @@ class RecipeSampler:
             background_sample_id=background.sample_id,
             target_seed=target_seed,
         )
+        retry_recovery = self.synthesis["label_consistency"][
+            "retry_recovery"
+        ]
+        retry_recovery_start_attempt = int(
+            retry_recovery["start_attempt"]
+        )
+        surface_atlas_recovery_attempt_rank = (
+            attempt - retry_recovery_start_attempt
+            if attempt >= retry_recovery_start_attempt
+            else None
+        )
         selected_assets = self._select_assets(
             composition_rng,
             mode,
             background.sample_id,
             retention_target,
+            surface_atlas_recovery_attempt_rank=(
+                surface_atlas_recovery_attempt_rank
+            ),
         )
         if len(selected_assets) != int(retention_target.placement_count):
             raise InputContractError(
@@ -2323,6 +2368,21 @@ class RecipeSampler:
         placements_list: list[PlacementRecipe] = []
         for z_order, (asset, target_factor) in enumerate(selected_assets):
             center_x, center_y = placement_centers[z_order]
+            sampled_rotation_degrees = float(
+                composition_rng.uniform(min_rotation, max_rotation)
+            )
+            sampled_residual_strength = float(
+                composition_rng.uniform(
+                    sampled_min_strength, max_strength
+                )
+            )
+            if (
+                surface_atlas_recovery_attempt_rank is not None
+                and asset.asset_kind == "surface_atlas"
+            ):
+                # This bounded recovery applies only to the coherent surface
+                # atlas.  A paired local C patch keeps its sampled strength.
+                sampled_residual_strength = max_strength
             placements_list.append(
                 PlacementRecipe(
                     asset_id=asset.asset_id,
@@ -2332,14 +2392,8 @@ class RecipeSampler:
                     center_x_fraction=center_x,
                     center_y_fraction=center_y,
                     roi_size=placement_roi_sizes[z_order],
-                    rotation_degrees=float(
-                        composition_rng.uniform(min_rotation, max_rotation)
-                    ),
-                    residual_strength=float(
-                        composition_rng.uniform(
-                            sampled_min_strength, max_strength
-                        )
-                    ),
+                    rotation_degrees=sampled_rotation_degrees,
+                    residual_strength=sampled_residual_strength,
                     z_order=z_order,
                     asset_kind=asset.asset_kind,
                     donor_dataset_fingerprint=(

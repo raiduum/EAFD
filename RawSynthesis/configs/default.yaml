@@ -115,9 +115,12 @@ synthesis:
       C_WITH_SURFACE: [1, 2]
       SURFACE_ONLY: [1, 1]
   label_consistency:
-    policy_id: retry_inject_until_retention_appearance_and_atlas_alignment_v13
+    policy_id: retry_inject_until_retention_appearance_and_atlas_alignment_v14
     max_inject_attempts: 128
     retry_min_residual_strength: 1.15
+    retry_recovery:
+      policy_id: deterministic_surface_atlas_permutation_cycle_max_strength_v1
+      start_attempt: 16
     clip_unretained_injected_appearance: true
     recipient_surface_appearance_feather:
       policy_id: recipient_surface_inner_cosine_feather_v2

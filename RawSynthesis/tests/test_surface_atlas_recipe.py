@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import replace
+from dataclasses import asdict, replace
 import unittest
 
 import numpy as np
@@ -815,6 +815,215 @@ class SurfaceAtlasRecipeTests(unittest.TestCase):
                 recipe.placements[0].semantic_factors == expected_pattern
                 for recipe in recipes
             )
+        )
+
+    def test_retry_recovery_preserves_pre_start_recipe_stream(self) -> None:
+        config = _config("SURFACE_ONLY", "F")
+        config["synthesis"]["retention_targets"][
+            "semantic_pattern_probabilities"
+        ]["SURFACE_ONLY"] = {"F": 1.0, "FG": 0.0, "FGD": 0.0}
+        validate_config(config)
+        later_recovery = copy.deepcopy(config)
+        later_recovery["synthesis"]["label_consistency"]["retry_recovery"][
+            "start_attempt"
+        ] = 32
+        validate_config(later_recovery)
+        atlases = tuple(
+            _asset(
+                f"recovery-f-{index}",
+                primary_factor="F",
+                semantic_factors=("F",),
+                asset_kind="surface_atlas",
+            )
+            for index in range(4)
+        )
+
+        def sampler(candidate_config: dict) -> RecipeSampler:
+            return RecipeSampler(
+                (_sample(),),
+                atlases,
+                dataset_fingerprint="retry-recovery-dataset",
+                background_dataset_fingerprint="background-dataset",
+                config=candidate_config,
+            )
+
+        default_sampler = sampler(config)
+        later_sampler = sampler(later_recovery)
+        default_recipes = tuple(
+            default_sampler.sample(
+                0,
+                attempt=attempt,
+                synthesis_mode_override="inject",
+            )
+            for attempt in range(16)
+        )
+        later_recipes = tuple(
+            later_sampler.sample(
+                0,
+                attempt=attempt,
+                synthesis_mode_override="inject",
+            )
+            for attempt in range(16)
+        )
+
+        self.assertEqual(default_recipes, later_recipes)
+        self.assertEqual(
+            stable_digest([asdict(recipe) for recipe in default_recipes]),
+            "97fcbaecd8a1e1083d8b21f4711c341908f49ba88df5a82e67b42b4c7defd82b",
+        )
+
+    def test_retry_recovery_sweeps_exact_pattern_pool_at_max_strength(
+        self,
+    ) -> None:
+        config = _config("SURFACE_ONLY", "F")
+        config["synthesis"]["retention_targets"][
+            "semantic_pattern_probabilities"
+        ]["SURFACE_ONLY"] = {"F": 1.0, "FG": 0.0, "FGD": 0.0}
+        validate_config(config)
+        exact_atlases = tuple(
+            _asset(
+                f"sweep-f-{index}",
+                primary_factor="F",
+                semantic_factors=("F",),
+                asset_kind="surface_atlas",
+            )
+            for index in range(5)
+        )
+        distractors = (
+            _asset(
+                "sweep-fg-primary-f",
+                primary_factor="F",
+                semantic_factors=("F", "G"),
+                asset_kind="surface_atlas",
+            ),
+            _asset(
+                "sweep-fg-primary-g",
+                primary_factor="G",
+                semantic_factors=("F", "G"),
+                asset_kind="surface_atlas",
+            ),
+        )
+        assets = (*exact_atlases, *distractors)
+
+        def selected_ids(candidate_assets: tuple[AssetRecord, ...]) -> tuple[str, ...]:
+            sampler = RecipeSampler(
+                (_sample(),),
+                candidate_assets,
+                dataset_fingerprint="retry-sweep-dataset",
+                background_dataset_fingerprint="background-dataset",
+                config=config,
+            )
+            start = int(
+                config["synthesis"]["label_consistency"]["retry_recovery"][
+                    "start_attempt"
+                ]
+            )
+            recipes = tuple(
+                sampler.sample(
+                    0,
+                    attempt=start + rank,
+                    synthesis_mode_override="inject",
+                )
+                for rank in range(len(exact_atlases))
+            )
+            maximum_strength = float(
+                config["synthesis"]["residual_strength"][1]
+            )
+            for recipe in recipes:
+                self.assertEqual(len(recipe.placements), 1)
+                placement = recipe.placements[0]
+                self.assertEqual(placement.asset_kind, "surface_atlas")
+                self.assertEqual(placement.semantic_factors, ("F",))
+                self.assertEqual(placement.target_factor, "F")
+                self.assertEqual(placement.residual_strength, maximum_strength)
+            return tuple(recipe.placements[0].asset_id for recipe in recipes)
+
+        forward_ids = selected_ids(tuple(assets))
+        reverse_ids = selected_ids(tuple(reversed(assets)))
+        self.assertEqual(forward_ids, reverse_ids)
+        self.assertEqual(len(set(forward_ids)), len(exact_atlases))
+        self.assertEqual(set(forward_ids), {asset.asset_id for asset in exact_atlases})
+
+    def test_retry_recovery_does_not_leak_to_local_c_or_c_only(self) -> None:
+        recovery_config = _config("C_WITH_SURFACE", "F")
+        recovery_config["synthesis"]["retention_targets"][
+            "semantic_pattern_probabilities"
+        ]["C_WITH_SURFACE"] = {"CF": 1.0, "CFG": 0.0, "CFGD": 0.0}
+        validate_config(recovery_config)
+        later_recovery = copy.deepcopy(recovery_config)
+        later_recovery["synthesis"]["label_consistency"]["retry_recovery"][
+            "start_attempt"
+        ] = 32
+        validate_config(later_recovery)
+        assets = (
+            _asset(
+                "recovery-c",
+                primary_factor="C",
+                semantic_factors=("C",),
+                asset_kind="factor_patch",
+            ),
+            _asset(
+                "recovery-f",
+                primary_factor="F",
+                semantic_factors=("F",),
+                asset_kind="surface_atlas",
+            ),
+        )
+
+        def sample(candidate_config: dict):
+            return RecipeSampler(
+                (_sample(),),
+                assets,
+                dataset_fingerprint="retry-non-leak-dataset",
+                background_dataset_fingerprint="background-dataset",
+                config=candidate_config,
+            ).sample(0, attempt=16, synthesis_mode_override="inject")
+
+        recovered = sample(recovery_config)
+        ordinary = sample(later_recovery)
+        recovered_surface, recovered_c = recovered.placements
+        ordinary_surface, ordinary_c = ordinary.placements
+        self.assertEqual(
+            replace(
+                recovered_surface,
+                residual_strength=ordinary_surface.residual_strength,
+            ),
+            ordinary_surface,
+        )
+        self.assertEqual(
+            recovered_surface.residual_strength,
+            float(recovery_config["synthesis"]["residual_strength"][1]),
+        )
+        self.assertEqual(recovered_c, ordinary_c)
+
+        c_only_recovery = _config("C_ONLY", "F")
+        c_only_later = copy.deepcopy(c_only_recovery)
+        c_only_later["synthesis"]["label_consistency"]["retry_recovery"][
+            "start_attempt"
+        ] = 32
+        validate_config(c_only_later)
+        c_assets = tuple(
+            _asset(
+                f"recovery-c-only-{index}",
+                primary_factor="C",
+                semantic_factors=("C",),
+                asset_kind="factor_patch",
+            )
+            for index in range(2)
+        )
+
+        def sample_c_only(candidate_config: dict):
+            return RecipeSampler(
+                (_sample(),),
+                c_assets,
+                dataset_fingerprint="retry-c-only-dataset",
+                background_dataset_fingerprint="background-dataset",
+                config=candidate_config,
+            ).sample(0, attempt=16, synthesis_mode_override="inject")
+
+        self.assertEqual(
+            sample_c_only(c_only_recovery),
+            sample_c_only(c_only_later),
         )
 
     def test_surface_atlas_weight_is_bounded_and_primary_alias_invariant(

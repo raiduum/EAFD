@@ -7,6 +7,10 @@ from pathlib import Path
 import yaml
 
 from eafd_raw_synthesis.config import DEFAULT_CONFIG, load_config, validate_config
+from eafd_raw_synthesis.constants import (
+    LABEL_CONSISTENCY_POLICY_ID,
+    SURFACE_ATLAS_RETRY_RECOVERY_POLICY_ID,
+)
 from eafd_raw_synthesis.errors import ConfigurationError
 
 
@@ -216,13 +220,20 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
         )
         self.assertEqual(
             config["synthesis"]["label_consistency"]["policy_id"],
-            "retry_inject_until_retention_appearance_and_atlas_alignment_v13",
+            LABEL_CONSISTENCY_POLICY_ID,
         )
         self.assertEqual(
             config["synthesis"]["label_consistency"][
                 "retry_min_residual_strength"
             ],
             1.15,
+        )
+        self.assertEqual(
+            config["synthesis"]["label_consistency"]["retry_recovery"],
+            {
+                "policy_id": SURFACE_ATLAS_RETRY_RECOVERY_POLICY_ID,
+                "start_attempt": 16,
+            },
         )
         self.assertEqual(
             config["synthesis"]["label_consistency"][
@@ -940,6 +951,65 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
             ] = value
             with self.subTest(value=value), self.assertRaises(ConfigurationError):
                 validate_config(config)
+
+    def test_retry_recovery_contract_is_exact_and_bounded_by_retry_cap(
+        self,
+    ) -> None:
+        for value in (None, [], "invalid"):
+            config = self._retention_config()
+            config["synthesis"]["label_consistency"][
+                "retry_recovery"
+            ] = value
+            with self.subTest(value=value), self.assertRaises(
+                ConfigurationError
+            ):
+                validate_config(config)
+
+        for mutation in ("missing", "extra"):
+            config = self._retention_config()
+            recovery = config["synthesis"]["label_consistency"][
+                "retry_recovery"
+            ]
+            if mutation == "missing":
+                recovery.pop("start_attempt")
+            else:
+                recovery["unexpected"] = True
+            with self.subTest(mutation=mutation), self.assertRaises(
+                ConfigurationError
+            ):
+                validate_config(config)
+
+        config = self._retention_config()
+        config["synthesis"]["label_consistency"]["retry_recovery"][
+            "policy_id"
+        ] = "unsupported"
+        with self.assertRaises(ConfigurationError):
+            validate_config(config)
+
+        for value in (
+            0,
+            -1,
+            1.5,
+            True,
+            float("inf"),
+            "invalid",
+            None,
+            128,
+            129,
+        ):
+            config = self._retention_config()
+            config["synthesis"]["label_consistency"]["retry_recovery"][
+                "start_attempt"
+            ] = value
+            with self.subTest(value=value), self.assertRaises(
+                ConfigurationError
+            ):
+                validate_config(config)
+
+        config = self._retention_config()
+        config["synthesis"]["label_consistency"]["max_inject_attempts"] = 16
+        with self.assertRaises(ConfigurationError):
+            validate_config(config)
 
 
 if __name__ == "__main__":

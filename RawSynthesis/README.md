@@ -1,7 +1,7 @@
 # EAFD Raw Synthesis
 
 `eafd-raw-synth` creates deterministic synthetic RGB images and four-factor
-Early-Age Frost Damage (EAFD) masks. Version 0.11.1 uses one whole-specimen
+Early-Age Frost Damage (EAFD) masks. Version 0.11.2 uses one whole-specimen
 `surface_atlas` for every surface recipe. CF/CFG pair that atlas with a local
 C patch, while CFGD retains one coherent atlas. Surface-atlas C geometry stays
 at the source specimen-bounding-box resolution until generation. The supported
@@ -414,6 +414,15 @@ The schedule is deterministic for a fixed config, seed, manifests, donor-bank
 fingerprints, start index, and count. Backgrounds are traversed round-robin, so
 no small fixed block monopolizes the run. Donor-bank order is canonicalized;
 duplicate banks and self-donor use are rejected.
+
+Injection retry is deliberately two-stage. Attempts 0 through 15 retain the
+weighted stochastic donor and strength stream. From attempt 16, a surface
+target walks a target-seeded permutation of every eligible exact-pattern atlas,
+without repetition until that pool is exhausted; a new cycle starts only when
+retry budget remains. It uses the configured maximum residual strength for that
+atlas only. The target factor set, geometry policy, Delta E gates, scoring,
+mask-union rule, and local-C strength are unchanged. Per-sample provenance and
+the run summary report when this recovery stage supplied the accepted sample.
 
 Each published sample contains:
 
