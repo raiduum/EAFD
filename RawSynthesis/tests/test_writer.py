@@ -74,6 +74,89 @@ class WriterContractTests(unittest.TestCase):
             self.assertEqual(record["mask_status"]["F"], "emitted")
             self.assertEqual(set(record["mask_paths"]), {"F", "EAFD"})
 
+    def test_abort_preserves_successful_pending_prefix_in_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            writer = AsyncRunWriter(
+                root / "run",
+                workers=1,
+                image_format="png",
+                mask_polarity="black_foreground",
+            )
+            masks = np.zeros((4, 8, 8), dtype=bool)
+            for index in range(3):
+                writer.submit(
+                    record={
+                        "synthetic_id": f"syn_{index}",
+                        "synthesis_mode": "no_injection",
+                    },
+                    rgb=np.full((8, 8, 3), 0.5, dtype=np.float32),
+                    factor_masks=masks,
+                    factor_levels={factor: None for factor in FACTORS},
+                    total_mask=masks.any(axis=0),
+                    total_level=None,
+                )
+
+            writer.abort()
+
+            failed_directories = list(root.glob(".run.tmp-*.failed"))
+            self.assertEqual(len(failed_directories), 1)
+            failed = failed_directories[0]
+            records = [
+                json.loads(line)
+                for line in (failed / "synthetic_manifest.jsonl")
+                .read_text()
+                .splitlines()
+            ]
+            self.assertEqual(
+                [record["synthetic_id"] for record in records],
+                ["syn_0", "syn_1", "syn_2"],
+            )
+            self.assertEqual(
+                sorted(path.name for path in (failed / "images").iterdir()),
+                ["syn_0.png", "syn_1.png", "syn_2.png"],
+            )
+
+    def test_abort_never_records_a_success_after_failed_pending_write(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            writer = AsyncRunWriter(
+                root / "run",
+                workers=1,
+                image_format="png",
+                mask_polarity="black_foreground",
+            )
+            empty = np.zeros((4, 8, 8), dtype=bool)
+            levels = {factor: None for factor in FACTORS}
+            for index, mode in enumerate(
+                ("no_injection", "inject", "no_injection")
+            ):
+                writer.submit(
+                    record={
+                        "synthetic_id": f"syn_{index}",
+                        "synthesis_mode": mode,
+                    },
+                    rgb=np.full((8, 8, 3), 0.5, dtype=np.float32),
+                    factor_masks=empty,
+                    factor_levels=levels,
+                    total_mask=empty.any(axis=0),
+                    total_level=None,
+                )
+
+            writer.abort()
+
+            failed = next(root.glob(".run.tmp-*.failed"))
+            records = [
+                json.loads(line)
+                for line in (failed / "synthetic_manifest.jsonl")
+                .read_text()
+                .splitlines()
+            ]
+            self.assertEqual(
+                [record["synthetic_id"] for record in records],
+                ["syn_0"],
+            )
+
     def test_inject_without_retained_eafd_is_rejected(self) -> None:
         masks = np.zeros((4, 16, 16), dtype=bool)
         self._assert_write_fails(

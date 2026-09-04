@@ -168,13 +168,14 @@ class AsyncRunWriter:
         }
 
     def _drain_one(self) -> None:
-        future, record = self.pending.popleft()
+        future, record = self.pending[0]
         written = future.result()
         record.update(written)
         self.manifest_handle.write(
             json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
             + "\n"
         )
+        self.pending.popleft()
         self.count += 1
 
     def submit(
@@ -220,8 +221,23 @@ class AsyncRunWriter:
 
     def abort(self) -> None:
         """Close resources and preserve an incomplete run for diagnosis."""
-        self.executor.shutdown(wait=True, cancel_futures=True)
+        # Earlier versions closed the manifest without draining the bounded
+        # async queue.  A later synthesis failure could therefore make the
+        # recoverable manifest lag up to ``maximum_pending - 1`` completely
+        # written samples.  Preserve the longest successful in-order prefix;
+        # never append a record after the first failed file future.
+        self.executor.shutdown(wait=True, cancel_futures=False)
+        while self.pending:
+            try:
+                self._drain_one()
+            except Exception:
+                for future, _record in self.pending:
+                    future.cancel()
+                self.pending.clear()
+                break
         if not self.manifest_handle.closed:
+            self.manifest_handle.flush()
+            os.fsync(self.manifest_handle.fileno())
             self.manifest_handle.close()
         failed = self.temporary.with_name(f"{self.temporary.name}.failed")
         if self.temporary.exists() and not failed.exists():

@@ -367,10 +367,21 @@ class CrossDatasetPipelineTests(unittest.TestCase):
                     (root / "out_enabled" / enabled_path).read_bytes(),
                     (root / "out_disabled" / disabled_path).read_bytes(),
                 )
-            self.assertTrue(
-                enabled_record["appearance_augmentation"]["local_luminance"][
-                    "selected_for_reinforcement"
-                ]
+            enabled_luminance = enabled_record["appearance_augmentation"][
+                "local_luminance"
+            ]
+            self.assertIn(
+                enabled_luminance["resolution_reason"],
+                {
+                    "reinforce_applied",
+                    "reinforce_headroom_exhausted",
+                    "stochastic_preserve",
+                },
+            )
+            self.assertEqual(
+                enabled_luminance["selected_for_reinforcement"],
+                enabled_luminance["selector_unit"]
+                < enabled_luminance["application_probability"],
             )
             self.assertEqual(
                 disabled_record["appearance_augmentation"]["local_luminance"][

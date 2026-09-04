@@ -8,6 +8,7 @@ import yaml
 
 from eafd_raw_synthesis.config import DEFAULT_CONFIG, load_config, validate_config
 from eafd_raw_synthesis.constants import (
+    DECOMPOSED_C_SURFACE_PROPOSAL_POLICY_ID,
     DECOMPOSED_C_SURFACE_RELATION_POLICY_ID,
     LABEL_CONSISTENCY_POLICY_ID,
     SURFACE_ATLAS_RETRY_RECOVERY_POLICY_ID,
@@ -226,6 +227,14 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
             config["synthesis"]["label_consistency"]["policy_id"],
             LABEL_CONSISTENCY_POLICY_ID,
         )
+        self.assertEqual(config["synthesis"]["asset_cache_items"], 64)
+        self.assertEqual(config["synthesis"]["writer_workers"], 2)
+        self.assertEqual(
+            config["synthesis"]["label_consistency"][
+                "max_inject_attempts"
+            ],
+            512,
+        )
         self.assertEqual(
             config["synthesis"]["label_consistency"][
                 "retry_min_residual_strength"
@@ -245,6 +254,9 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
             ],
             {
                 "policy_id": DECOMPOSED_C_SURFACE_RELATION_POLICY_ID,
+                "proposal_policy_id": (
+                    DECOMPOSED_C_SURFACE_PROPOSAL_POLICY_ID
+                ),
                 "mode_probabilities": {
                     "overlap": 0.55,
                     "adjacent": 0.25,
@@ -339,6 +351,7 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
 
         for key, value in (
             ("policy_id", "unsupported"),
+            ("proposal_policy_id", "unsupported"),
             ("distance_reference", "output_diagonal"),
         ):
             config = self._retention_config()
@@ -1169,7 +1182,7 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
                 validate_config(config)
 
     def test_label_consistency_cap_is_positive_and_bounded(self) -> None:
-        for value in (0, -1, 1.5, True, 129, float("inf"), "invalid"):
+        for value in (0, -1, 1.5, True, 1025, float("inf"), "invalid"):
             config = copy.deepcopy(DEFAULT_CONFIG)
             config["synthesis"]["label_consistency"][
                 "max_inject_attempts"
@@ -1219,8 +1232,8 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
             float("inf"),
             "invalid",
             None,
-            128,
-            129,
+            512,
+            513,
         ):
             config = self._retention_config()
             config["synthesis"]["label_consistency"]["retry_recovery"][

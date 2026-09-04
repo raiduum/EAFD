@@ -406,6 +406,73 @@ class SurfaceAtlasRecipeTests(unittest.TestCase):
                         len(attempts),
                     )
 
+    def test_adjacent_relation_proposes_local_c_from_specimen_periphery(
+        self,
+    ) -> None:
+        config = _config("C_WITH_SURFACE", "F")
+        config["synthesis"]["retention_targets"][
+            "semantic_pattern_probabilities"
+        ]["C_WITH_SURFACE"] = {"CF": 1.0, "CFG": 0.0, "CFGD": 0.0}
+        relation = config["synthesis"]["label_consistency"][
+            "decomposed_c_surface_relation"
+        ]
+        relation["mode_probabilities"] = {
+            "overlap": 0.0,
+            "adjacent": 1.0,
+            "independent": 0.0,
+        }
+        validate_config(config)
+        sampler = RecipeSampler(
+            (_sample(),),
+            self.assets,
+            dataset_fingerprint="adjacent-periphery-proposal",
+            background_dataset_fingerprint="background-dataset",
+            config=config,
+            specimen_roi_provider=lambda _sample_id: _roi(),
+        )
+        provided = sampler._specimen_geometry("normal_001")
+        self.assertIsNotNone(provided)
+        _mask, geometry = provided
+
+        early_radii: list[float] = []
+        late_radii: list[float] = []
+        for attempt in range(48):
+            recipe = sampler.sample(
+                0,
+                attempt=attempt,
+                synthesis_mode_override="inject",
+            )
+            local_c = next(
+                placement
+                for placement in recipe.placements
+                if placement.target_factor == "C"
+            )
+            x = local_c.center_x_fraction * 1023
+            y = local_c.center_y_fraction * 1023
+            radius = float(
+                np.hypot(
+                    (x - geometry.center_x) / geometry.radius_x,
+                    (y - geometry.center_y) / geometry.radius_y,
+                )
+            )
+            if attempt < 16:
+                early_radii.append(radius)
+            else:
+                late_radii.append(radius)
+
+        self.assertTrue(
+            any(
+                radius < geometry.periphery_radius_threshold
+                for radius in early_radii
+            )
+        )
+        self.assertTrue(
+            all(
+                radius >= geometry.periphery_radius_threshold
+                for radius in late_radii
+            )
+        )
+
     def test_relation_is_not_applicable_outside_decomposed_cf_cfg(self) -> None:
         cases: list[tuple[str, dict, str]] = []
 

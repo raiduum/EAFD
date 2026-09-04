@@ -1,7 +1,7 @@
 # EAFD Raw Synthesis
 
 `eafd-raw-synth` creates deterministic synthetic RGB images and four-factor
-Early-Age Frost Damage (EAFD) masks. Version 0.11.3 uses one whole-specimen
+Early-Age Frost Damage (EAFD) masks. Version 0.11.4 uses one whole-specimen
 `surface_atlas` for every surface recipe. CF/CFG pair that atlas with a local
 C patch, while CFGD retains one coherent atlas. Surface-atlas C geometry stays
 at the source specimen-bounding-box resolution until generation. Split CF/CFG
@@ -112,7 +112,7 @@ level exactly as before, so the default distribution intentionally remains
 weighted toward strong, H-level training examples.
 
 An exact pattern remains fixed across composition retries. The default retry
-budget is 128 attempts so a sparse pattern-specific donor pool is not rejected
+budget is 512 attempts so a sparse pattern-specific donor pool is not rejected
 prematurely; this does not relax the Delta-E appearance gates or change an
 already accepted earlier candidate. Attempt zero still samples the complete
 configured residual-strength interval `[0.75, 1.25]`. Only after a candidate
@@ -139,7 +139,7 @@ intentionally H-heavy level policy. After the pattern is fixed, its primary
 surface sampling alias is selected with the unchanged F/G/D probabilities
 `0.25 / 0.40 / 0.35`.
 
-Version 0.11.3 assigns every split CF/CFG target one deterministic spatial mode,
+Version 0.11.4 assigns every split CF/CFG target one deterministic spatial mode,
 fixed across all retries:
 
 ```text
@@ -166,6 +166,20 @@ label-consistency provenance record the selected mode, retained-mask
 measurements, failures, and retry counts. `run_summary.json` reports accepted
 mode counts, coupled fraction, rejection reasons, and metric distributions by
 mode.
+
+For `adjacent`, early proposals retain uniform spatial sampling. Once retry
+recovery starts at attempt 16, the sampler draws the local C center from the
+recipient specimen periphery before validating the actual final masks. This
+keeps ordinary spatial diversity while rescuing expensive over-overlap cases.
+It is only a proposal optimization: the same overlap, gap, near-band,
+appearance, and retention gates still decide acceptance. The production retry
+budget is 512 attempts (bounded at 1,024 for explicit overrides). The asset
+tensor cache defaults to 64 items and the asynchronous writer to two workers
+to avoid retaining several GiB during long runs. An aborted writer now drains
+its successful pending prefix into the diagnostic manifest instead of leaving
+those completed records orphaned. Each manifest row also records the configured
+retry limit and both recipe fingerprints, so a failed run can be diagnosed
+from its partial manifest without guessing which defaults were active.
 
 An atlas is placed as close as the integer pixel lattice permits to the
 recipient specimen bounding-box center.
@@ -297,12 +311,12 @@ semantic-pattern contract. Once the v11 bank has been built, it can be reused
 for later generation runs unless the Frozen RGB/masks, annotation manifest,
 preparation policy, or code contract changes.
 
-Upgrading from 0.11.2 to 0.11.3 does not change the v11 donor-bank or Normal
+Upgrading from 0.11.3 to 0.11.4 does not change the v11 donor-bank or Normal
 background-manifest schemas, so valid existing prepared assets do not need to
 be prepared again. Reinstall the updated package and rerun `generate` into a
-new or empty output directory: previously generated CF/CFG samples were not
-evaluated under the retained C-to-surface contract and are not updated in
-place.
+new or empty output directory. The guided adjacent proposal changes the
+synthesis namespace, so v0.11.3 partial output must not be mixed with v0.11.4
+records.
 
 ```bash
 eafd-raw-synth prepare-donors \

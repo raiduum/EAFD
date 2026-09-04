@@ -687,26 +687,32 @@ def _composition_recipe_config_fingerprint(config: dict[str, Any]) -> str:
     }
     # Retry exhaustion, deterministic late-retry pool traversal, and
     # post-score appearance clipping must not perturb the underlying random
-    # candidate stream for a synthetic index.  The retry residual-strength
-    # floor is retained because it changes placement appearance for attempts
-    # after zero; increasing only the retry cap or changing only the recovery
-    # start still preserves all pre-recovery candidates.
+    # candidate stream for a synthetic index. The residual-strength floor and
+    # guided-proposal start are retained because they change placement
+    # appearance or geometry once their respective retry phases are reached.
     synthesis = copy.deepcopy(synthesis)
     label_consistency = synthesis.pop("label_consistency")
     synthesis["composition_retry_controls"] = {
         "retry_min_residual_strength": label_consistency[
             "retry_min_residual_strength"
-        ]
+        ],
+        "retry_recovery_policy_id": label_consistency[
+            "retry_recovery"
+        ]["policy_id"],
+        "retry_recovery_start_attempt": label_consistency[
+            "retry_recovery"
+        ]["start_attempt"],
     }
     # The relation mode is selected once per synthetic index and therefore
     # belongs to the sampled composition namespace.  Geometric acceptance
     # thresholds remain part of the full recipe fingerprint without
-    # needlessly perturbing the underlying candidate stream.
+    # needlessly perturbing the candidate stream.
     relation_policy = label_consistency[
         "decomposed_c_surface_relation"
     ]
     synthesis["decomposed_c_surface_relation_selector"] = {
         "policy_id": relation_policy["policy_id"],
+        "proposal_policy_id": relation_policy["proposal_policy_id"],
         "mode_probabilities": copy.deepcopy(
             relation_policy["mode_probabilities"]
         ),
@@ -2772,6 +2778,10 @@ def generate_dataset(
                 "background_manifest_sha256": background_manifest_sha256,
                 "background_clean_policy": clean_policy,
                 "donor_bank_set_fingerprint": donor_bank_set_fingerprint,
+                "recipe_config_fingerprint": recipe_config_fingerprint,
+                "composition_recipe_config_fingerprint": (
+                    composition_recipe_config_fingerprint
+                ),
                 "source_declared_clean": bool(result["verified_clean"]),
                 "source_clean_provenance": (
                     clean_policy
@@ -2817,6 +2827,9 @@ def generate_dataset(
                 ),
                 "label_consistency": {
                     "policy_id": label_consistency_policy["policy_id"],
+                    "configured_max_inject_attempts": (
+                        maximum_inject_attempts
+                    ),
                     "accepted_attempt": int(recipe.attempt),
                     "attempts_evaluated": int(recipe.attempt) + 1,
                     "rejected_attempt_count": int(recipe.attempt),

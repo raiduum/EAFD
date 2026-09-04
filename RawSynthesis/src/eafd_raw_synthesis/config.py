@@ -11,6 +11,7 @@ from .constants import (
     AGGREGATE_COEFFICIENTS,
     AREA_KNOTS,
     C_GEOMETRY_POLICY,
+    DECOMPOSED_C_SURFACE_PROPOSAL_POLICY_ID,
     DECOMPOSED_C_SURFACE_RELATION_POLICY_ID,
     FACTORS,
     LABEL_CONSISTENCY_POLICY_ID,
@@ -24,7 +25,8 @@ from .utils import stable_digest
 # the v0.11 whole-specimen atlas contract.  The still-referenced compatibility
 # values remain fixed in the resolved config and are deliberately absent from
 # public YAML.  The obsolete center-proxy C/surface coupling controls are not
-# retained: v0.11.3 replaces them with a final-mask relation policy.
+# retained: v0.11.4 replaces them with a final-mask relation policy and a
+# provenance-bound proposal strategy for the expensive adjacent mode.
 _LEGACY_LOCAL_SURFACE_COMPATIBILITY: dict[str, Any] = {
     "semantic_density_weight_power": 0.0,
     "surface_asset_minimum_normalized_primary_support_fraction": {
@@ -164,7 +166,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "rotation_degrees": [-35.0, 35.0],
         "residual_strength": [0.75, 1.25],
         "center_fraction": [0.18, 0.82],
-        "asset_cache_items": 512,
+        "asset_cache_items": 64,
         "roi_buckets": [128, 192, 256, 384, 512, 768, 896, 1024],
         "surface_atlas_overscan_fraction": 1.20,
         "surface_atlas_bucket_step": 64,
@@ -186,7 +188,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             ),
         },
         "occlusion_alpha_threshold": 0.90,
-        "writer_workers": 4,
+        "writer_workers": 2,
         "output_image_format": "png",
         "output_mask_polarity": "black_foreground",
         "retention_targets": {
@@ -223,7 +225,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         },
         "label_consistency": {
             "policy_id": LABEL_CONSISTENCY_POLICY_ID,
-            "max_inject_attempts": 128,
+            "max_inject_attempts": 512,
             "retry_min_residual_strength": 1.15,
             "retry_recovery": {
                 "policy_id": SURFACE_ATLAS_RETRY_RECOVERY_POLICY_ID,
@@ -231,6 +233,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
             },
             "decomposed_c_surface_relation": {
                 "policy_id": DECOMPOSED_C_SURFACE_RELATION_POLICY_ID,
+                "proposal_policy_id": (
+                    DECOMPOSED_C_SURFACE_PROPOSAL_POLICY_ID
+                ),
                 "mode_probabilities": {
                     "overlap": 0.55,
                     "adjacent": 0.25,
@@ -826,9 +831,9 @@ def validate_config(config: dict[str, Any]) -> None:
         consistency["max_inject_attempts"],
         "synthesis.label_consistency.max_inject_attempts",
     )
-    if maximum_attempts > 128:
+    if maximum_attempts > 1024:
         raise ConfigurationError(
-            "synthesis.label_consistency.max_inject_attempts must be <= 128"
+            "synthesis.label_consistency.max_inject_attempts must be <= 1024"
         )
     retry_min_strength = _finite_number(
         consistency["retry_min_residual_strength"],
@@ -866,6 +871,7 @@ def validate_config(config: dict[str, Any]) -> None:
     c_surface_relation = consistency["decomposed_c_surface_relation"]
     expected_c_surface_relation_keys = {
         "policy_id",
+        "proposal_policy_id",
         "mode_probabilities",
         "distance_reference",
         "near_distance_fraction",
@@ -884,6 +890,12 @@ def validate_config(config: dict[str, Any]) -> None:
     ):
         raise ConfigurationError(
             "unsupported decomposed C-surface relation policy"
+        )
+    if c_surface_relation["proposal_policy_id"] != (
+        DECOMPOSED_C_SURFACE_PROPOSAL_POLICY_ID
+    ):
+        raise ConfigurationError(
+            "unsupported decomposed C-surface proposal policy"
         )
     _probability_mapping(
         c_surface_relation["mode_probabilities"],
