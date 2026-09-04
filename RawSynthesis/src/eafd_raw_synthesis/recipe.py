@@ -8,7 +8,7 @@ from typing import Any, Callable, Iterable
 
 import numpy as np
 
-from .constants import FACTORS
+from .constants import DECOMPOSED_C_SURFACE_PROPOSAL_POLICY_ID, FACTORS
 from .errors import InputContractError
 from .records import AssetRecord, RawSampleRecord
 
@@ -2313,9 +2313,27 @@ class RecipeSampler:
                 )
                 surface_slot += 1
             else:
+                local_c_band = None
+                if (
+                    retention_target.profile == "C_WITH_SURFACE"
+                    and target_factor == "C"
+                    and c_surface_spatial_relation_mode == "adjacent"
+                    and attempt >= retry_recovery_start_attempt
+                    and c_surface_relation_policy["proposal_policy_id"]
+                    == DECOMPOSED_C_SURFACE_PROPOSAL_POLICY_ID
+                ):
+                    # A whole-specimen surface atlas is centered on the
+                    # recipient.  Preserve uniform early proposals for spatial
+                    # diversity, then sample the paired local C patch from the
+                    # specimen periphery once retry recovery begins.  This
+                    # gives difficult adjacent targets a useful proposal
+                    # instead of relying on hundreds of random overlaps.
+                    local_c_band = "periphery"
                 placement_centers.append(
                     self._sample_specimen_center(
-                        composition_rng, background.sample_id
+                        composition_rng,
+                        background.sample_id,
+                        band=local_c_band,
                     )
                 )
                 scale_fraction = float(

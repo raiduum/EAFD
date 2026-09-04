@@ -63,7 +63,7 @@ synthesis:
   rotation_degrees: [-35.0, 35.0]
   residual_strength: [0.75, 1.25]
   center_fraction: [0.18, 0.82]
-  asset_cache_items: 512
+  asset_cache_items: 64
   roi_buckets: [128, 192, 256, 384, 512, 768, 896, 1024]
   surface_atlas_overscan_fraction: 1.20
   surface_atlas_bucket_step: 64
@@ -87,7 +87,7 @@ synthesis:
       rotation_coverage_threshold: 0.45
       c_with_surface_minimum_roi_size_pixels: 256
   occlusion_alpha_threshold: 0.90
-  writer_workers: 4
+  writer_workers: 2
   output_image_format: png
   output_mask_polarity: black_foreground
   retention_targets:
@@ -115,14 +115,15 @@ synthesis:
       C_WITH_SURFACE: [1, 2]
       SURFACE_ONLY: [1, 1]
   label_consistency:
-    policy_id: retry_inject_until_retention_appearance_atlas_and_c_surface_relation_v15
-    max_inject_attempts: 128
+    policy_id: retry_inject_until_retention_appearance_atlas_and_c_surface_relation_v16
+    max_inject_attempts: 512
     retry_min_residual_strength: 1.15
     retry_recovery:
       policy_id: deterministic_surface_atlas_permutation_cycle_max_strength_v1
       start_attempt: 16
     decomposed_c_surface_relation:
-      policy_id: retained_decomposed_c_surface_relation_v1
+      policy_id: retained_decomposed_c_surface_relation_guided_proposal_v2
+      proposal_policy_id: uniform_then_specimen_periphery_for_adjacent_local_c_v1
       mode_probabilities:
         overlap: 0.55
         adjacent: 0.25

@@ -1317,11 +1317,11 @@ class LabelConsistencyRetryTests(unittest.TestCase):
         first = load_config()
         self.assertEqual(
             _recipe_config_fingerprint(first),
-            "3e00e3381c86b66e0ff459d3c6856d384f2afa95231190065ec3411b8cc30abc",
+            "63264640fae4dd7b47a95b554e2dea3e9ca1d2bf4d8a81731915dd3bbd5791e4",
         )
         self.assertEqual(
             _composition_recipe_config_fingerprint(first),
-            "a1e4c4d8cd5da3b22dabe599066f69f8483f188249e888629aafee5c17474b0b",
+            "347f1637f365e287df44aae0acc267278bea94c879cd96835ace93cbd00d1eda",
         )
         self.assertEqual(
             stable_digest(
@@ -1364,9 +1364,27 @@ class LabelConsistencyRetryTests(unittest.TestCase):
             _recipe_config_fingerprint(first),
             _recipe_config_fingerprint(recovery_start_changed),
         )
-        self.assertEqual(
+        self.assertNotEqual(
             _composition_recipe_config_fingerprint(first),
             _composition_recipe_config_fingerprint(recovery_start_changed),
+        )
+
+        recovery_policy_changed = load_config()
+        recovery_policy_changed["synthesis"]["label_consistency"][
+            "retry_recovery"
+        ]["policy_id"] = "future_retry_recovery_policy"
+        self.assertNotEqual(
+            _composition_recipe_config_fingerprint(first),
+            _composition_recipe_config_fingerprint(recovery_policy_changed),
+        )
+
+        proposal_changed = load_config()
+        proposal_changed["synthesis"]["label_consistency"][
+            "decomposed_c_surface_relation"
+        ]["proposal_policy_id"] = "future_proposal_policy"
+        self.assertNotEqual(
+            _composition_recipe_config_fingerprint(first),
+            _composition_recipe_config_fingerprint(proposal_changed),
         )
 
         capacity_changed = load_config()
@@ -1792,6 +1810,14 @@ class PipelineSmokeTests(unittest.TestCase):
                 (root / "out" / "synthetic_manifest.jsonl").read_text()
             )
             self.assertEqual(record["schema_version"], "eafd.synthetic_record.v11")
+            self.assertEqual(
+                record["recipe_config_fingerprint"],
+                summary["recipe_config_fingerprint"],
+            )
+            self.assertEqual(
+                record["composition_recipe_config_fingerprint"],
+                summary["composition_recipe_config_fingerprint"],
+            )
             expected_local_c_geometry = config["synthesis"][
                 "placement_transform"
             ]["local_c_factor_patch_geometry"]
@@ -1873,6 +1899,14 @@ class PipelineSmokeTests(unittest.TestCase):
                 record["label_consistency"]["accepted_attempt"], 0
             )
             self.assertEqual(
+                record["label_consistency"][
+                    "configured_max_inject_attempts"
+                ],
+                config["synthesis"]["label_consistency"][
+                    "max_inject_attempts"
+                ],
+            )
+            self.assertEqual(
                 record["label_consistency"]["retry_recovery"],
                 {
                     "policy_id": config["synthesis"][
@@ -1917,10 +1951,21 @@ class PipelineSmokeTests(unittest.TestCase):
                 ],
                 "stochastic_severity_conditioned_lstar_v1",
             )
-            self.assertTrue(
-                record["appearance_augmentation"]["local_luminance"][
-                    "selected_for_reinforcement"
-                ]
+            luminance = record["appearance_augmentation"][
+                "local_luminance"
+            ]
+            self.assertIn(
+                luminance["resolution_reason"],
+                {
+                    "reinforce_applied",
+                    "reinforce_headroom_exhausted",
+                    "stochastic_preserve",
+                },
+            )
+            self.assertEqual(
+                luminance["selected_for_reinforcement"],
+                luminance["selector_unit"]
+                < luminance["application_probability"],
             )
             self.assertGreater(
                 record["appearance_augmentation"]["local_luminance"][
