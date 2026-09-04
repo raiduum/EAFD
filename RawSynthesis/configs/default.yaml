@@ -115,7 +115,7 @@ synthesis:
       C_WITH_SURFACE: [1, 2]
       SURFACE_ONLY: [1, 1]
   label_consistency:
-    policy_id: retry_inject_until_retention_appearance_atlas_and_c_surface_relation_v16
+    policy_id: retry_inject_until_retention_appearance_atlas_and_c_surface_relation_v17
     max_inject_attempts: 512
     retry_min_residual_strength: 1.15
     retry_recovery:
@@ -123,7 +123,7 @@ synthesis:
       start_attempt: 16
     decomposed_c_surface_relation:
       policy_id: retained_decomposed_c_surface_relation_guided_proposal_v2
-      proposal_policy_id: uniform_then_specimen_periphery_for_adjacent_local_c_v1
+      proposal_policy_id: uniform_then_actual_retained_surface_boundary_translation_postseal_core_preferred_v2
       mode_probabilities:
         overlap: 0.55
         adjacent: 0.25

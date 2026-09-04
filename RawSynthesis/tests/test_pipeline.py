@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -17,6 +18,10 @@ from eafd_raw_synthesis.assets import (
     build_asset_bank,
 )
 from eafd_raw_synthesis.config import load_config, validate_config
+from eafd_raw_synthesis.compositor import (
+    _centered_canvas_axis_placement,
+    _lossless_rotation_canvas_size,
+)
 from eafd_raw_synthesis.constants import (
     DECOMPOSED_C_SURFACE_RELATION_POLICY_ID,
     FACTORS,
@@ -31,6 +36,8 @@ from eafd_raw_synthesis.pipeline import (
     _inject_result_is_accepted,
     _measure_retained_decomposed_c_surface_relation,
     _measure_retained_injected_surface_union_geometry,
+    _propose_actual_surface_boundary_c_translation,
+    _propose_actual_surface_boundary_c_translations,
     _recipe_config_fingerprint,
     _resolve_label_consistent_batch,
     _validate_donor_asset_manifest,
@@ -794,6 +801,264 @@ class LabelConsistencyRetryTests(unittest.TestCase):
         self.assertEqual(relation["major_component_gap_failure_count"], 0)
         self.assertTrue(accepted)
 
+    def test_actual_surface_boundary_proposal_translates_distant_c(self) -> None:
+        surface = np.zeros((100, 100), dtype=bool)
+        surface[20:80, 20:40] = True
+        c_mask = np.zeros_like(surface)
+        c_mask[60:70, 70:80] = True
+        recipe = self._decomposed_relation_recipe("adjacent")
+        result = self._final_mask_relation_result(
+            recipe,
+            c_mask=c_mask,
+            surface_mask=surface,
+        )
+        specimen = np.zeros_like(surface)
+        specimen[5:95, 5:95] = True
+        result["surface_mask"] = specimen
+        result["retained_decomposed_c_surface_relation"] = (
+            _measure_retained_decomposed_c_surface_relation(
+                result,
+                result["scoring"],
+                recipe=recipe,
+                config=load_config(),
+            )
+        )
+        self.assertFalse(
+            result["retained_decomposed_c_surface_relation"]["accepted"]
+        )
+
+        proposed, diagnostic = (
+            _propose_actual_surface_boundary_c_translation(
+                recipe,
+                result,
+                config=load_config(),
+            )
+        )
+
+        self.assertIsNotNone(proposed)
+        self.assertTrue(diagnostic["applied"])
+        self.assertGreater(diagnostic["candidate_pool_count"], 0)
+        self.assertGreater(diagnostic["candidate_checks"], 0)
+        predicted = diagnostic["predicted_actual_mask_relation"]
+        relation_policy = load_config()["synthesis"]["label_consistency"][
+            "decomposed_c_surface_relation"
+        ]
+        self.assertLessEqual(
+            predicted["c_overlap_fraction"],
+            relation_policy["adjacent"]["maximum_c_overlap_fraction"],
+        )
+        self.assertLessEqual(
+            predicted["minimum_gap_fraction"],
+            relation_policy["adjacent"][
+                "maximum_minimum_gap_fraction"
+            ],
+        )
+        self.assertGreaterEqual(
+            predicted["c_near_surface_fraction"],
+            relation_policy["adjacent"][
+                "minimum_c_near_surface_fraction"
+            ],
+        )
+        self.assertGreaterEqual(
+            predicted["recipient_visibility_core_fraction"], 0.995
+        )
+        self.assertNotEqual(
+            proposed.placements[1].center_x_fraction,
+            recipe.placements[1].center_x_fraction,
+        )
+        canvas_size = _lossless_rotation_canvas_size(
+            recipe.placements[1].roi_size
+        )
+        old_x0 = _centered_canvas_axis_placement(
+            recipe.placements[1].center_x_fraction,
+            specimen.shape[1],
+            canvas_size,
+        )[0]
+        old_y0 = _centered_canvas_axis_placement(
+            recipe.placements[1].center_y_fraction,
+            specimen.shape[0],
+            canvas_size,
+        )[0]
+        new_x0 = _centered_canvas_axis_placement(
+            proposed.placements[1].center_x_fraction,
+            specimen.shape[1],
+            canvas_size,
+        )[0]
+        new_y0 = _centered_canvas_axis_placement(
+            proposed.placements[1].center_y_fraction,
+            specimen.shape[0],
+            canvas_size,
+        )[0]
+        self.assertEqual(
+            (new_x0 - old_x0, new_y0 - old_y0),
+            tuple(diagnostic["translation_pixels_xy"]),
+        )
+
+        repeated, repeated_diagnostic = (
+            _propose_actual_surface_boundary_c_translation(
+                recipe,
+                result,
+                config=load_config(),
+            )
+        )
+        self.assertEqual(proposed, repeated)
+        self.assertEqual(diagnostic, repeated_diagnostic)
+
+        proposals, search = (
+            _propose_actual_surface_boundary_c_translations(
+                recipe,
+                result,
+                config=load_config(),
+            )
+        )
+        repeated_proposals, repeated_search = (
+            _propose_actual_surface_boundary_c_translations(
+                recipe,
+                result,
+                config=load_config(),
+            )
+        )
+        self.assertGreater(len(proposals), 1)
+        self.assertLessEqual(len(proposals), 8)
+        self.assertEqual(search["proposal_count"], len(proposals))
+        self.assertEqual(search["maximum_full_recompositions"], 8)
+        self.assertEqual(
+            [details["proposal_rank"] for _, details in proposals],
+            list(range(1, len(proposals) + 1)),
+        )
+        minimum_separation = search["minimum_proposal_separation_pixels"]
+        translations = [
+            details["translation_pixels_xy"] for _, details in proposals
+        ]
+        for left_index, (left_x, left_y) in enumerate(translations):
+            for right_x, right_y in translations[left_index + 1 :]:
+                self.assertGreaterEqual(
+                    float(np.hypot(right_x - left_x, right_y - left_y)),
+                    minimum_separation,
+                )
+        self.assertEqual(proposals, repeated_proposals)
+        self.assertEqual(search, repeated_search)
+
+    def test_relation_only_failure_uses_same_attempt_boundary_proposal(
+        self,
+    ) -> None:
+        class AdjacentSampler:
+            def __init__(self) -> None:
+                self.calls: list[tuple[int, int, str | None]] = []
+                self.synthesis = {
+                    "label_consistency": {
+                        "retry_recovery": {
+                            "policy_id": "test-recovery",
+                            "start_attempt": 0,
+                        }
+                    }
+                }
+
+            def sample(
+                self,
+                index: int,
+                *,
+                attempt: int = 0,
+                synthesis_mode_override: str | None = None,
+            ) -> SampleRecipe:
+                self.calls.append(
+                    (index, attempt, synthesis_mode_override)
+                )
+                return replace(
+                    LabelConsistencyRetryTests._decomposed_relation_recipe(
+                        "adjacent"
+                    ),
+                    synthetic_id=f"syn_{index}",
+                    synthetic_index=index,
+                    attempt=attempt,
+                )
+
+        sampler = AdjacentSampler()
+        composed_centers: list[tuple[float, float]] = []
+
+        def compose(recipes, **_kwargs):
+            recipe = recipes[0]
+            local_c = recipe.placements[1]
+            composed_centers.append(
+                (
+                    local_c.center_x_fraction,
+                    local_c.center_y_fraction,
+                )
+            )
+            surface = np.zeros((100, 100), dtype=bool)
+            surface[20:80, 20:40] = True
+            c_mask = np.zeros_like(surface)
+            if len(composed_centers) <= 2:
+                c_mask[60:70, 70:80] = True
+            else:
+                c_mask[40:50, 40:44] = True
+            output = self._final_mask_relation_result(
+                recipe,
+                c_mask=c_mask,
+                surface_mask=surface,
+            )
+            return {
+                key: (value,)
+                if not isinstance(value, np.ndarray)
+                else value[None]
+                for key, value in output.items()
+            }
+
+        with patch("eafd_raw_synthesis.pipeline._compose_batch", compose):
+            recipes, results = _resolve_label_consistent_batch(
+                [0],
+                sampler=sampler,
+                backgrounds=object(),
+                compositor=SimpleNamespace(config=load_config()),
+                max_inject_attempts=2,
+            )
+
+        self.assertEqual(len(composed_centers), 3)
+        self.assertNotEqual(composed_centers[0], composed_centers[1])
+        self.assertNotEqual(composed_centers[1], composed_centers[2])
+        self.assertEqual(len(sampler.calls), 1)
+        self.assertEqual(recipes[0].attempt, 0)
+        history = results[0]["label_consistency_attempt_history"]
+        self.assertEqual(len(history), 3)
+        self.assertEqual(
+            [entry["composition_accepted"] for entry in history],
+            [False, False, True],
+        )
+        self.assertEqual(history[0]["proposal_phase"], "sampled")
+        self.assertEqual(
+            history[0]["actual_surface_boundary_c_translation"][
+                "proposal_count"
+            ],
+            8,
+        )
+        self.assertEqual(
+            history[1]["proposal_phase"],
+            "actual_retained_surface_boundary_guided",
+        )
+        self.assertEqual(
+            history[2]["proposal_phase"],
+            "actual_retained_surface_boundary_guided",
+        )
+        self.assertFalse(
+            history[1]["actual_surface_boundary_c_translation"][
+                "full_recomposition_accepted"
+            ]
+        )
+        self.assertTrue(
+            history[2]["actual_surface_boundary_c_translation"][
+                "full_recomposition_accepted"
+            ]
+        )
+        self.assertTrue(
+            results[0]["actual_surface_boundary_c_translation"]["applied"]
+        )
+        self.assertEqual(
+            results[0]["actual_surface_boundary_c_translation"][
+                "proposal_rank"
+            ],
+            2,
+        )
+
     def test_decomposed_independent_accepts_distant_final_masks(self) -> None:
         surface = np.zeros((100, 100), dtype=bool)
         surface[10:30, 10:30] = True
@@ -1008,7 +1273,7 @@ class LabelConsistencyRetryTests(unittest.TestCase):
             )
 
         with patch("eafd_raw_synthesis.pipeline._compose_batch", compose):
-            recipes, _ = _resolve_label_consistent_batch(
+            recipes, results = _resolve_label_consistent_batch(
                 [0],
                 sampler=sampler,
                 backgrounds=object(),
@@ -1027,7 +1292,7 @@ class LabelConsistencyRetryTests(unittest.TestCase):
             return self._outputs(recipes, passing_attempt_by_index={})
 
         with patch("eafd_raw_synthesis.pipeline._compose_batch", compose):
-            recipes, _ = _resolve_label_consistent_batch(
+            recipes, results = _resolve_label_consistent_batch(
                 [0],
                 sampler=sampler,
                 backgrounds=object(),
@@ -1037,6 +1302,11 @@ class LabelConsistencyRetryTests(unittest.TestCase):
         self.assertEqual(calls, 1)
         self.assertEqual(recipes[0].attempt, 0)
         self.assertEqual(len(sampler.calls), 1)
+        history = results[0]["label_consistency_attempt_history"]
+        self.assertEqual(len(history), 1)
+        self.assertTrue(history[0]["composition_accepted"])
+        self.assertTrue(history[0]["retention_target_satisfied"])
+        self.assertEqual(history[0]["proposal_phase"], "sampled")
 
     def test_exhaustion_is_fail_closed(self) -> None:
         sampler = self._Sampler({0: "inject"})
@@ -1317,11 +1587,11 @@ class LabelConsistencyRetryTests(unittest.TestCase):
         first = load_config()
         self.assertEqual(
             _recipe_config_fingerprint(first),
-            "63264640fae4dd7b47a95b554e2dea3e9ca1d2bf4d8a81731915dd3bbd5791e4",
+            "2cde72deb5c64cab9317d7f29ba82e6af183d40b771caa890f89deb12490b1c7",
         )
         self.assertEqual(
             _composition_recipe_config_fingerprint(first),
-            "347f1637f365e287df44aae0acc267278bea94c879cd96835ace93cbd00d1eda",
+            "93794256dc00ddbe8b17057a133de442c3a2d9febe23f59bf4771c5111a47fbc",
         )
         self.assertEqual(
             stable_digest(
@@ -1707,6 +1977,19 @@ class PipelineSmokeTests(unittest.TestCase):
             self.assertEqual(
                 summary["label_consistency"]["retried_sample_count"], 0
             )
+            self.assertEqual(
+                summary["label_consistency"]["rejected_attempt_count"], 0
+            )
+            self.assertEqual(
+                summary["label_consistency"]["composition_evaluation_count"],
+                1,
+            )
+            self.assertEqual(
+                summary["label_consistency"][
+                    "rejected_composition_evaluation_count"
+                ],
+                0,
+            )
             self.assertEqual(len(summary["donor_banks"]), 1)
             donor_provenance = summary["donor_banks"][0]
             self.assertEqual(
@@ -1897,6 +2180,24 @@ class PipelineSmokeTests(unittest.TestCase):
             )
             self.assertEqual(
                 record["label_consistency"]["accepted_attempt"], 0
+            )
+            self.assertEqual(
+                record["label_consistency"]["attempts_evaluated"], 1
+            )
+            self.assertEqual(
+                record["label_consistency"]["recipe_attempts_evaluated"], 1
+            )
+            self.assertEqual(
+                record["label_consistency"]["rejected_attempt_count"], 0
+            )
+            self.assertEqual(
+                record["label_consistency"][
+                    "rejected_composition_evaluation_count"
+                ],
+                0,
+            )
+            self.assertEqual(
+                record["label_consistency"]["composition_evaluations"], 1
             )
             self.assertEqual(
                 record["label_consistency"][

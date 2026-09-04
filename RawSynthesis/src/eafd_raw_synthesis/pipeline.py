@@ -27,6 +27,7 @@ from .compositor import (
     BatchCompositor,
     _centered_canvas_axis_placement,
     _lossless_rotation_canvas_size,
+    _recipient_surface_inner_feather,
 )
 from .constants import (
     FACTORS,
@@ -1843,6 +1844,469 @@ def _surface_atlas_retry_recovery_applied(
     )
 
 
+_ADJACENT_BOUNDARY_PROPOSAL_MAXIMUM_CANDIDATE_CHECKS = 256
+_ADJACENT_BOUNDARY_PROPOSAL_MAXIMUM_FULL_RECOMPOSITIONS = 8
+_ADJACENT_BOUNDARY_PROPOSAL_PREFERRED_CORE_FRACTION = 0.995
+_ADJACENT_BOUNDARY_PROPOSAL_MINIMUM_SEPARATION_DIAMETER_FRACTION = 0.02
+
+
+def _passes_all_non_relation_inject_gates(
+    acceptance: dict[str, Any],
+) -> bool:
+    """Return whether only the decomposed C-surface relation may be invalid."""
+
+    return bool(
+        acceptance.get("base_label_valid") is True
+        and acceptance.get("invalid_target_for_inject") is False
+        and not acceptance.get("missing_required_factors")
+        and not acceptance.get("present_forbidden_factors")
+        and acceptance.get("preobservation_appearance_support_valid") is True
+        and acceptance.get("postseal_appearance_support_valid") is True
+        and acceptance.get(
+            "retained_injected_surface_union_geometry_valid"
+        )
+        is True
+        and acceptance.get("native_c_geometry_support_valid") is True
+    )
+
+
+def _propose_actual_surface_boundary_c_translations(
+    recipe: SampleRecipe,
+    result: dict[str, Any],
+    *,
+    config: dict[str, Any],
+) -> tuple[tuple[tuple[SampleRecipe, dict[str, Any]], ...], dict[str, Any]]:
+    """Propose bounded retained-C translations against the actual surface.
+
+    This is a proposal optimization, not an acceptance shortcut.  It uses the
+    exact transformed-and-clipped masks from an otherwise quality-valid
+    candidate, holds the donor assets/rotation/strength fixed, and changes only
+    the local C center.  The caller must sequentially compose and validate each
+    returned recipe again with the ordinary fail-closed quality gates.
+    """
+
+    policy = config["synthesis"]["label_consistency"][
+        "decomposed_c_surface_relation"
+    ]
+    policy_id = str(policy["proposal_policy_id"])
+    diagnostic: dict[str, Any] = {
+        "policy_id": policy_id,
+        "reference": (
+            "actual_retained_injected_C_vs_actual_retained_injected_"
+            "F_union_G_union_D"
+        ),
+        "applied": False,
+        "candidate_pool_count": 0,
+        "candidate_checks": 0,
+        "maximum_candidate_checks": (
+            _ADJACENT_BOUNDARY_PROPOSAL_MAXIMUM_CANDIDATE_CHECKS
+        ),
+        "maximum_full_recompositions": (
+            _ADJACENT_BOUNDARY_PROPOSAL_MAXIMUM_FULL_RECOMPOSITIONS
+        ),
+        "proposal_count": 0,
+        "proposals": [],
+        "minimum_proposal_separation_fraction_of_specimen_diameter": (
+            _ADJACENT_BOUNDARY_PROPOSAL_MINIMUM_SEPARATION_DIAMETER_FRACTION
+        ),
+        "spatial_separation_rejection_count": 0,
+    }
+    relation = result.get("retained_decomposed_c_surface_relation")
+    if (
+        not _decomposed_c_surface_relation_is_applicable(recipe)
+        or recipe.c_surface_spatial_relation_mode != "adjacent"
+        or not isinstance(relation, dict)
+        or relation.get("applicable") is not True
+        or relation.get("mode") != "adjacent"
+        or relation.get("policy_id")
+        != recipe.c_surface_spatial_relation_policy_id
+        or relation.get("accepted") is True
+    ):
+        diagnostic["not_applied_reason"] = "candidate_not_adjacent_relation_failure"
+        return (), diagnostic
+
+    c_slots = [
+        slot
+        for slot, placement in enumerate(recipe.placements)
+        if placement.asset_kind == "factor_patch"
+        and placement.target_factor == "C"
+        and tuple(placement.semantic_factors) == ("C",)
+    ]
+    if len(c_slots) != 1:
+        diagnostic["not_applied_reason"] = "local_c_placement_contract_mismatch"
+        return (), diagnostic
+    c_slot = c_slots[0]
+    c_placement = recipe.placements[c_slot]
+
+    injected = np.asarray(result["injected_factor_visible"], dtype=bool)
+    retained = np.asarray(
+        result["scoring"]["retained_factor_masks"], dtype=bool
+    )
+    specimen = np.asarray(result["surface_mask"], dtype=bool)
+    if (
+        injected.shape != retained.shape
+        or injected.ndim != 3
+        or injected.shape[0] != len(FACTORS)
+        or specimen.shape != injected.shape[1:]
+    ):
+        raise ValueError(
+            "retained, injected, and specimen masks are incompatible"
+        )
+    retained_injected = retained & injected
+    c_mask = retained_injected[FACTORS.index("C")]
+    surface_mask = np.any(retained_injected[1:], axis=0)
+    if not c_mask.any() or not surface_mask.any() or not specimen.any():
+        diagnostic["not_applied_reason"] = "retained_relation_mask_empty"
+        return (), diagnostic
+
+    c_ys, c_xs = np.nonzero(c_mask)
+    crop_y0, crop_y1 = int(c_ys.min()), int(c_ys.max()) + 1
+    crop_x0, crop_x1 = int(c_xs.min()), int(c_xs.max()) + 1
+    c_template = c_mask[crop_y0:crop_y1, crop_x0:crop_x1]
+    height, width = specimen.shape
+    template_height, template_width = c_template.shape
+    if template_height > height or template_width > width:
+        diagnostic["not_applied_reason"] = "retained_c_template_exceeds_output"
+        return (), diagnostic
+
+    template_float = c_template.astype(np.float32)
+    c_pixel_count = int(np.count_nonzero(c_template))
+    if c_pixel_count <= 0:  # pragma: no cover - guarded above
+        diagnostic["not_applied_reason"] = "retained_c_template_empty"
+        return (), diagnostic
+
+    specimen_pixel_count = int(np.count_nonzero(specimen))
+    equivalent_diameter = 2.0 * math.sqrt(specimen_pixel_count / math.pi)
+    minimum_proposal_separation_pixels = max(
+        4,
+        int(
+            math.ceil(
+                equivalent_diameter
+                * _ADJACENT_BOUNDARY_PROPOSAL_MINIMUM_SEPARATION_DIAMETER_FRACTION
+            )
+        ),
+    )
+    diagnostic["minimum_proposal_separation_pixels"] = (
+        minimum_proposal_separation_pixels
+    )
+    distance_to_surface = cv2.distanceTransform(
+        np.logical_not(surface_mask).astype(np.uint8),
+        cv2.DIST_L2,
+        cv2.DIST_MASK_PRECISE,
+    )
+    near_distance_pixels = (
+        float(policy["near_distance_fraction"]) * equivalent_diameter
+    )
+    near_surface = distance_to_surface <= near_distance_pixels
+    feather_policy = config["synthesis"]["label_consistency"][
+        "recipient_surface_appearance_feather"
+    ]
+    feather_width_pixels = max(
+        1.0,
+        min(height, width)
+        * float(
+            feather_policy["width_fraction_of_min_output_dimension"]
+        ),
+    )
+    recipient_visibility_core = _recipient_surface_inner_feather(
+        specimen,
+        width_pixels=feather_width_pixels,
+    ) == 1.0
+
+    def matched_counts(mask: np.ndarray) -> np.ndarray:
+        matched = cv2.matchTemplate(
+            mask.astype(np.float32),
+            template_float,
+            cv2.TM_CCORR,
+        )
+        return np.rint(matched).astype(np.int64)
+
+    specimen_counts = matched_counts(specimen)
+    overlap_counts = matched_counts(surface_mask)
+    near_counts = matched_counts(near_surface & specimen)
+    visibility_core_counts = matched_counts(recipient_visibility_core)
+    adjacent_policy = policy["adjacent"]
+    maximum_overlap = float(
+        adjacent_policy["maximum_c_overlap_fraction"]
+    )
+    minimum_near = float(
+        adjacent_policy["minimum_c_near_surface_fraction"]
+    )
+    valid = (
+        (specimen_counts == c_pixel_count)
+        & (overlap_counts <= math.floor(maximum_overlap * c_pixel_count))
+        & (near_counts >= math.ceil(minimum_near * c_pixel_count))
+    )
+    candidate_ys, candidate_xs = np.nonzero(valid)
+    diagnostic["candidate_pool_count"] = int(candidate_xs.size)
+    diagnostic["retained_c_template_pixel_count"] = c_pixel_count
+    diagnostic["preferred_recipient_visibility_core_fraction"] = (
+        _ADJACENT_BOUNDARY_PROPOSAL_PREFERRED_CORE_FRACTION
+    )
+    if candidate_xs.size == 0:
+        diagnostic["not_applied_reason"] = "no_boundary_translation_candidate"
+        return (), diagnostic
+
+    # Check the closest candidates first.  The original center is already a
+    # deterministic random draw, so minimum translation preserves both its
+    # spatial diversity and its already-validated local appearance.
+    squared_shift = (
+        (candidate_xs.astype(np.int64) - crop_x0) ** 2
+        + (candidate_ys.astype(np.int64) - crop_y0) ** 2
+    )
+    candidate_core_counts = visibility_core_counts[
+        candidate_ys, candidate_xs
+    ]
+    preferred_core = candidate_core_counts >= math.ceil(
+        _ADJACENT_BOUNDARY_PROPOSAL_PREFERRED_CORE_FRACTION
+        * c_pixel_count
+    )
+    candidate_order = np.lexsort(
+        (
+            candidate_xs,
+            candidate_ys,
+            -candidate_core_counts,
+            squared_shift,
+            np.logical_not(preferred_core),
+        )
+    )
+    template_ys, template_xs = np.nonzero(c_template)
+    component_count, component_labels, component_stats, _ = (
+        cv2.connectedComponentsWithStats(
+            c_template.astype(np.uint8), connectivity=8
+        )
+    )
+    component_policy = policy["major_component"]
+    output_reference = min(height, width)
+    major_component_pixel_threshold = max(
+        int(component_policy["minimum_pixels_floor"]),
+        int(
+            math.ceil(
+                int(component_policy["minimum_pixels_at_1024"])
+                * (output_reference / 1024.0) ** 2
+            )
+        ),
+        int(
+            math.ceil(
+                float(component_policy["minimum_fraction_of_c"])
+                * c_pixel_count
+            )
+        ),
+    )
+    major_component_ids = tuple(
+        component_index
+        for component_index in range(1, int(component_count))
+        if int(component_stats[component_index, cv2.CC_STAT_AREA])
+        >= major_component_pixel_threshold
+    )
+    template_component_ids = component_labels[template_ys, template_xs]
+    maximum_minimum_gap = float(
+        adjacent_policy["maximum_minimum_gap_fraction"]
+    ) * equivalent_diameter
+    maximum_major_gap = float(
+        component_policy["maximum_gap_fraction"]
+    ) * equivalent_diameter
+
+    proposals: list[tuple[SampleRecipe, dict[str, Any]]] = []
+    proposal_positions: list[tuple[int, int]] = []
+    for geometric_order_rank, order_index in enumerate(
+        candidate_order[
+            :_ADJACENT_BOUNDARY_PROPOSAL_MAXIMUM_CANDIDATE_CHECKS
+        ],
+        start=1,
+    ):
+        candidate_y0 = int(candidate_ys[order_index])
+        candidate_x0 = int(candidate_xs[order_index])
+        shift_x = candidate_x0 - crop_x0
+        shift_y = candidate_y0 - crop_y0
+        if shift_x == 0 and shift_y == 0:
+            continue
+        diagnostic["candidate_checks"] = int(
+            diagnostic["candidate_checks"]
+        ) + 1
+        translated_ys = template_ys + candidate_y0
+        translated_xs = template_xs + candidate_x0
+        translated_distances = distance_to_surface[
+            translated_ys, translated_xs
+        ]
+        if float(translated_distances.min()) > maximum_minimum_gap:
+            continue
+        if any(
+            float(
+                translated_distances[
+                    template_component_ids == component_index
+                ].min()
+            )
+            > maximum_major_gap
+            for component_index in major_component_ids
+        ):
+            continue
+
+        # Convert the requested translation through the compositor's exact
+        # padded-canvas placement rule.  Adding a fraction directly can move
+        # an even canvas by one pixel less or more at a half-integer rounding
+        # boundary, which is enough to violate the deliberately tight
+        # adjacent-overlap cap after the proposal prefilter passed.
+        canvas_size = _lossless_rotation_canvas_size(c_placement.roi_size)
+        _, realized_center_x, _ = _centered_canvas_axis_placement(
+            c_placement.center_x_fraction,
+            width,
+            canvas_size,
+        )
+        _, realized_center_y, _ = _centered_canvas_axis_placement(
+            c_placement.center_y_fraction,
+            height,
+            canvas_size,
+        )
+        new_center_x = (realized_center_x + shift_x) / float(
+            max(width - 1, 1)
+        )
+        new_center_y = (realized_center_y + shift_y) / float(
+            max(height - 1, 1)
+        )
+        if not (0.0 <= new_center_x <= 1.0 and 0.0 <= new_center_y <= 1.0):
+            continue
+        center_pixel_x = int(round(new_center_x * max(width - 1, 1)))
+        center_pixel_y = int(round(new_center_y * max(height - 1, 1)))
+        if not specimen[center_pixel_y, center_pixel_x]:
+            continue
+        minimum_distance_to_prior_proposal = min(
+            (
+                math.hypot(
+                    candidate_x0 - prior_x,
+                    candidate_y0 - prior_y,
+                )
+                for prior_x, prior_y in proposal_positions
+            ),
+            default=None,
+        )
+        if (
+            minimum_distance_to_prior_proposal is not None
+            and minimum_distance_to_prior_proposal
+            < minimum_proposal_separation_pixels
+        ):
+            diagnostic["spatial_separation_rejection_count"] = int(
+                diagnostic["spatial_separation_rejection_count"]
+            ) + 1
+            continue
+
+        translated_overlap = int(
+            np.count_nonzero(surface_mask[translated_ys, translated_xs])
+        )
+        translated_near = int(
+            np.count_nonzero(
+                translated_distances <= near_distance_pixels
+            )
+        )
+        replacement = replace(
+            c_placement,
+            center_x_fraction=new_center_x,
+            center_y_fraction=new_center_y,
+        )
+        placements = list(recipe.placements)
+        placements[c_slot] = replacement
+        proposal_diagnostic = {
+            "policy_id": policy_id,
+            "reference": diagnostic["reference"],
+            "applied": True,
+            "proposal_rank": len(proposals) + 1,
+            "geometric_candidate_order_rank": geometric_order_rank,
+            "geometric_candidate_check_rank": int(
+                diagnostic["candidate_checks"]
+            ),
+            "minimum_proposal_separation_pixels": (
+                minimum_proposal_separation_pixels
+            ),
+            "minimum_distance_to_prior_proposal_pixels": (
+                minimum_distance_to_prior_proposal
+            ),
+            "source_center_fraction_xy": [
+                float(c_placement.center_x_fraction),
+                float(c_placement.center_y_fraction),
+            ],
+            "proposed_center_fraction_xy": [
+                new_center_x,
+                new_center_y,
+            ],
+            "translation_pixels_xy": [shift_x, shift_y],
+            "predicted_actual_mask_relation": {
+                "c_overlap_fraction": (
+                    translated_overlap / float(c_pixel_count)
+                ),
+                "minimum_gap_fraction": (
+                    float(translated_distances.min())
+                    / equivalent_diameter
+                ),
+                "c_near_surface_fraction": (
+                    translated_near / float(c_pixel_count)
+                ),
+                "recipient_visibility_core_fraction": (
+                    int(candidate_core_counts[order_index])
+                    / float(c_pixel_count)
+                ),
+                "major_component_maximum_minimum_gap_fraction": (
+                    max(
+                        (
+                            float(
+                                translated_distances[
+                                    template_component_ids
+                                    == component_index
+                                ].min()
+                            )
+                            / equivalent_diameter
+                            for component_index in major_component_ids
+                        ),
+                        default=None,
+                    )
+                ),
+            },
+        }
+        proposals.append(
+            (replace(recipe, placements=tuple(placements)), proposal_diagnostic)
+        )
+        proposal_positions.append((candidate_x0, candidate_y0))
+        if len(proposals) >= (
+            _ADJACENT_BOUNDARY_PROPOSAL_MAXIMUM_FULL_RECOMPOSITIONS
+        ):
+            break
+
+    diagnostic["applied"] = bool(proposals)
+    diagnostic["proposal_count"] = len(proposals)
+    diagnostic["proposals"] = [
+        dict(proposal_diagnostic)
+        for _, proposal_diagnostic in proposals
+    ]
+    if not proposals:
+        diagnostic["not_applied_reason"] = (
+            "boundary_candidate_checks_exhausted"
+        )
+    return tuple(proposals), diagnostic
+
+
+def _propose_actual_surface_boundary_c_translation(
+    recipe: SampleRecipe,
+    result: dict[str, Any],
+    *,
+    config: dict[str, Any],
+) -> tuple[SampleRecipe | None, dict[str, Any]]:
+    """Return the first bounded proposal for diagnostic compatibility."""
+
+    proposals, search_diagnostic = (
+        _propose_actual_surface_boundary_c_translations(
+            recipe,
+            result,
+            config=config,
+        )
+    )
+    if not proposals:
+        return None, search_diagnostic
+    proposed_recipe, proposal_diagnostic = proposals[0]
+    return proposed_recipe, {
+        **search_diagnostic,
+        **proposal_diagnostic,
+    }
+
+
 def _resolve_label_consistent_batch(
     indices: list[int],
     *,
@@ -1885,6 +2349,46 @@ def _resolve_label_consistent_batch(
     retry_recovery_start_attempt = int(retry_recovery["start_attempt"])
     pending = list(range(len(indices)))
 
+    def append_attempt_history(
+        original_position: int,
+        recipe: SampleRecipe,
+        acceptance: dict[str, Any],
+        *,
+        composition_accepted: bool,
+        proposal_phase: str,
+        boundary_guidance: dict[str, Any] | None = None,
+    ) -> None:
+        surface_atlas_placements = [
+            placement
+            for placement in recipe.placements
+            if placement.asset_kind == "surface_atlas"
+        ]
+        status = {
+            "attempt": int(recipe.attempt),
+            "composition_accepted": bool(composition_accepted),
+            "proposal_phase": proposal_phase,
+            "retry_recovery_applied": (
+                _surface_atlas_retry_recovery_applied(
+                    recipe,
+                    recovery_start_attempt=retry_recovery_start_attempt,
+                )
+            ),
+            "surface_atlas_asset_ids": [
+                placement.asset_id
+                for placement in surface_atlas_placements
+            ],
+            "surface_atlas_residual_strengths": [
+                float(placement.residual_strength)
+                for placement in surface_atlas_placements
+            ],
+            **acceptance,
+        }
+        if boundary_guidance is not None:
+            status["actual_surface_boundary_c_translation"] = dict(
+                boundary_guidance
+            )
+        attempt_histories_by_position[original_position].append(status)
+
     while pending:
         pending_recipes = [
             recipes_by_position[position] for position in pending
@@ -1906,36 +2410,23 @@ def _resolve_label_consistent_batch(
             if recipe.synthesis_mode == "no_injection":
                 accepted = True
                 acceptance: dict[str, Any] | None = None
+                append_attempt_history(
+                    original_position,
+                    recipe,
+                    {"retention_target_satisfied": True},
+                    composition_accepted=True,
+                    proposal_phase="sampled",
+                )
             else:
                 accepted, acceptance = _inject_result_acceptance(
                     recipe, result
                 )
-                surface_atlas_placements = [
-                    placement
-                    for placement in recipe.placements
-                    if placement.asset_kind == "surface_atlas"
-                ]
-                attempt_histories_by_position[original_position].append(
-                    {
-                        "attempt": int(recipe.attempt),
-                        "retry_recovery_applied": (
-                            _surface_atlas_retry_recovery_applied(
-                                recipe,
-                                recovery_start_attempt=(
-                                    retry_recovery_start_attempt
-                                ),
-                            )
-                        ),
-                        "surface_atlas_asset_ids": [
-                            placement.asset_id
-                            for placement in surface_atlas_placements
-                        ],
-                        "surface_atlas_residual_strengths": [
-                            float(placement.residual_strength)
-                            for placement in surface_atlas_placements
-                        ],
-                        **acceptance,
-                    }
+                append_attempt_history(
+                    original_position,
+                    recipe,
+                    acceptance,
+                    composition_accepted=accepted,
+                    proposal_phase="sampled",
                 )
             if accepted:
                 accepted_result = dict(result)
@@ -1944,6 +2435,85 @@ def _resolve_label_consistent_batch(
                 )
                 results_by_position[original_position] = accepted_result
                 continue
+
+            if (
+                acceptance is not None
+                and int(recipe.attempt) >= retry_recovery_start_attempt
+                and recipe.c_surface_spatial_relation_mode == "adjacent"
+                and _passes_all_non_relation_inject_gates(acceptance)
+                and acceptance.get(
+                    "retained_decomposed_c_surface_relation_valid"
+                )
+                is False
+            ):
+                guided_proposals, boundary_search = (
+                    _propose_actual_surface_boundary_c_translations(
+                        recipe,
+                        result,
+                        config=compositor.config,
+                    )
+                )
+                attempt_histories_by_position[original_position][-1][
+                    "actual_surface_boundary_c_translation"
+                ] = dict(boundary_search)
+                for guided_evaluation_rank, (
+                    guided_recipe,
+                    boundary_guidance,
+                ) in enumerate(guided_proposals, start=1):
+                    guided_outputs = _compose_batch(
+                        [guided_recipe],
+                        backgrounds=backgrounds,
+                        compositor=compositor,
+                    )
+                    guided_result = _result_at(guided_outputs, 0)
+                    guided_accepted, guided_acceptance = (
+                        _inject_result_acceptance(
+                            guided_recipe, guided_result
+                        )
+                    )
+                    evaluated_boundary_guidance = {
+                        **boundary_guidance,
+                        "full_recomposition_evaluation_rank": (
+                            guided_evaluation_rank
+                        ),
+                        "full_recomposition_accepted": bool(
+                            guided_accepted
+                        ),
+                    }
+                    append_attempt_history(
+                        original_position,
+                        guided_recipe,
+                        guided_acceptance,
+                        composition_accepted=guided_accepted,
+                        proposal_phase=(
+                            "actual_retained_surface_boundary_guided"
+                        ),
+                        boundary_guidance=evaluated_boundary_guidance,
+                    )
+                    recipe = guided_recipe
+                    result = guided_result
+                    acceptance = guided_acceptance
+                    if guided_accepted:
+                        accepted_result = dict(guided_result)
+                        accepted_result[
+                            "label_consistency_attempt_history"
+                        ] = tuple(
+                            attempt_histories_by_position[
+                                original_position
+                            ]
+                        )
+                        accepted_result[
+                            "actual_surface_boundary_c_translation"
+                        ] = dict(evaluated_boundary_guidance)
+                        recipes_by_position[
+                            original_position
+                        ] = guided_recipe
+                        results_by_position[
+                            original_position
+                        ] = accepted_result
+                        break
+                if results_by_position[original_position] is not None:
+                    continue
 
             next_attempt = int(recipe.attempt) + 1
             if next_attempt >= max_inject_attempts:
@@ -2021,7 +2591,15 @@ def _resolve_label_consistent_batch(
                     "synthetic_id": recipe.synthetic_id,
                     "synthetic_index": recipe.synthetic_index,
                     "background_sample_id": recipe.background_sample_id,
-                    "attempts_evaluated": max_inject_attempts,
+                    "attempts_evaluated": int(recipe.attempt) + 1,
+                    "recipe_attempts_evaluated": (
+                        int(recipe.attempt) + 1
+                    ),
+                    "composition_evaluations": len(attempt_history),
+                    "rejected_composition_evaluation_count": sum(
+                        status.get("composition_accepted") is False
+                        for status in attempt_history
+                    ),
                     "last_recipe_seed": recipe.recipe_seed,
                     "last_injected_pixel_count": int(
                         np.count_nonzero(
@@ -2044,8 +2622,20 @@ def _resolve_label_consistent_batch(
                     "retention_target": recipe.retention_target.to_dict(),
                     "last_retention_target_status": acceptance,
                     "retry_recovery_policy": dict(retry_recovery),
-                    "retry_recovery_attempts_evaluated": sum(
+                    "retry_recovery_attempts_evaluated": len(
+                        {
+                            int(status["attempt"])
+                            for status in attempt_history
+                            if status.get("retry_recovery_applied")
+                        }
+                    ),
+                    "retry_recovery_composition_evaluations": sum(
                         bool(status.get("retry_recovery_applied"))
+                        for status in attempt_history
+                    ),
+                    "actual_surface_boundary_c_translation_evaluations": sum(
+                        status.get("proposal_phase")
+                        == "actual_retained_surface_boundary_guided"
                         for status in attempt_history
                     ),
                     "unique_surface_atlas_count_evaluated": len(
@@ -2271,6 +2861,8 @@ def generate_dataset(
     accepted_attempt_histogram_by_profile: Counter[tuple[str, int]] = Counter()
     retry_recovery_accepted_count = 0
     retry_recovery_accepted_by_profile: Counter[str] = Counter()
+    boundary_c_translation_evaluation_count = 0
+    boundary_c_translation_accepted_count = 0
     retention_target_profile_counts: Counter[str] = Counter()
     retention_target_surface_factor_counts: Counter[str] = Counter()
     retention_target_pattern_counts: Counter[str] = Counter()
@@ -2285,6 +2877,8 @@ def generate_dataset(
     retained_injected_pattern_counts: Counter[str] = Counter()
     retried_sample_count = 0
     rejected_attempt_count = 0
+    composition_evaluation_count = 0
+    rejected_composition_evaluation_count = 0
     appearance_support_rejection_counts: Counter[str] = Counter()
     surface_geometry_rejection_counts: Counter[str] = Counter()
     c_surface_relation_rejection_counts: Counter[str] = Counter()
@@ -2428,6 +3022,47 @@ def generate_dataset(
             level_counts[eafd_level or "omitted_below_0.25"] += 1
             attempt_history = tuple(
                 result.get("label_consistency_attempt_history", ())
+            )
+            sample_composition_evaluations = len(attempt_history)
+            sample_rejected_composition_evaluations = sum(
+                attempt_status.get("composition_accepted") is False
+                for attempt_status in attempt_history
+            )
+            sample_accepted_composition_evaluations = sum(
+                attempt_status.get("composition_accepted") is True
+                for attempt_status in attempt_history
+            )
+            if (
+                sample_composition_evaluations < 1
+                or sample_accepted_composition_evaluations != 1
+                or sample_rejected_composition_evaluations
+                != sample_composition_evaluations - 1
+            ):  # pragma: no cover - resolver owns this contract
+                raise RuntimeError(
+                    "accepted composition history is inconsistent: "
+                    f"{recipe.synthetic_id}"
+                )
+            composition_evaluation_count += sample_composition_evaluations
+            rejected_composition_evaluation_count += (
+                sample_rejected_composition_evaluations
+            )
+            sample_boundary_c_translation_evaluations = sum(
+                attempt_status.get("proposal_phase")
+                == "actual_retained_surface_boundary_guided"
+                for attempt_status in attempt_history
+            )
+            boundary_c_translation_evaluation_count += (
+                sample_boundary_c_translation_evaluations
+            )
+            accepted_boundary_c_translation = result.get(
+                "actual_surface_boundary_c_translation"
+            )
+            boundary_c_translation_accepted = bool(
+                isinstance(accepted_boundary_c_translation, dict)
+                and accepted_boundary_c_translation.get("applied") is True
+            )
+            boundary_c_translation_accepted_count += int(
+                boundary_c_translation_accepted
             )
             sample_appearance_rejection_counts: Counter[str] = Counter()
             sample_surface_geometry_rejection_counts: Counter[str] = Counter()
@@ -2832,7 +3467,28 @@ def generate_dataset(
                     ),
                     "accepted_attempt": int(recipe.attempt),
                     "attempts_evaluated": int(recipe.attempt) + 1,
+                    "recipe_attempts_evaluated": int(recipe.attempt) + 1,
                     "rejected_attempt_count": int(recipe.attempt),
+                    "rejected_composition_evaluation_count": (
+                        sample_rejected_composition_evaluations
+                    ),
+                    "composition_evaluations": (
+                        sample_composition_evaluations
+                    ),
+                    "actual_surface_boundary_c_translation": {
+                        "policy_id": label_consistency_policy[
+                            "decomposed_c_surface_relation"
+                        ]["proposal_policy_id"],
+                        "applied": boundary_c_translation_accepted,
+                        "evaluation_count": (
+                            sample_boundary_c_translation_evaluations
+                        ),
+                        "accepted_proposal": (
+                            dict(accepted_boundary_c_translation)
+                            if boundary_c_translation_accepted
+                            else None
+                        ),
+                    },
                     "retry_recovery": {
                         "policy_id": retry_recovery_policy["policy_id"],
                         "start_attempt": retry_recovery_start_attempt,
@@ -3072,6 +3728,10 @@ def generate_dataset(
             },
             "retried_sample_count": retried_sample_count,
             "rejected_attempt_count": rejected_attempt_count,
+            "composition_evaluation_count": composition_evaluation_count,
+            "rejected_composition_evaluation_count": (
+                rejected_composition_evaluation_count
+            ),
             "retry_recovery": {
                 "policy": retry_recovery_policy,
                 "accepted_sample_count": retry_recovery_accepted_count,
@@ -3114,6 +3774,20 @@ def generate_dataset(
                     if c_surface_relation_applicable_count
                     else None
                 ),
+                "actual_surface_boundary_c_translation": {
+                    "policy_id": label_consistency_policy[
+                        "decomposed_c_surface_relation"
+                    ]["proposal_policy_id"],
+                    "maximum_candidate_checks_per_evaluation": (
+                        _ADJACENT_BOUNDARY_PROPOSAL_MAXIMUM_CANDIDATE_CHECKS
+                    ),
+                    "evaluation_count": (
+                        boundary_c_translation_evaluation_count
+                    ),
+                    "accepted_sample_count": (
+                        boundary_c_translation_accepted_count
+                    ),
+                },
                 "rejection_reason_counts": dict(
                     sorted(c_surface_relation_rejection_counts.items())
                 ),
