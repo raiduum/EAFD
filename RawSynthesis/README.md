@@ -1,11 +1,12 @@
 # EAFD Raw Synthesis
 
 `eafd-raw-synth` creates deterministic synthetic RGB images and four-factor
-Early-Age Frost Damage (EAFD) masks. Version 0.11.2 uses one whole-specimen
+Early-Age Frost Damage (EAFD) masks. Version 0.11.3 uses one whole-specimen
 `surface_atlas` for every surface recipe. CF/CFG pair that atlas with a local
 C patch, while CFGD retains one coherent atlas. Surface-atlas C geometry stays
-at the source specimen-bounding-box resolution until generation. The supported
-factors are only:
+at the source specimen-bounding-box resolution until generation. Split CF/CFG
+also enforce a final retained-mask C-to-surface relationship before publication.
+The supported factors are only:
 
 - `C`: connected microcracking
 - `F`: loss of surface-film continuity
@@ -138,6 +139,34 @@ intentionally H-heavy level policy. After the pattern is fixed, its primary
 surface sampling alias is selected with the unchanged F/G/D probabilities
 `0.25 / 0.40 / 0.35`.
 
+Version 0.11.3 assigns every split CF/CFG target one deterministic spatial mode,
+fixed across all retries:
+
+```text
+overlap      0.55
+adjacent     0.25
+independent  0.20
+```
+
+The relationship is measured from the final retained binary C mask against
+`F | G | D` after transformation and recipient clipping; placement centers are
+not used as a proxy. `overlap` requires at least 10% of C to overlap the surface
+union and at least 60% of C to lie within 2% of the specimen equivalent
+diameter. Except when surface damage already covers at least 70% of the
+specimen, overlap above 85% is rejected to limit a spatial shortcut. `adjacent`
+allows at most 35% overlap, requires a minimum gap no larger than 1% of the
+equivalent diameter, and requires at least 30% of C in the same 2% near band.
+For both coupled modes, every major C component must remain within 3.5% of the
+surface union. `independent` deliberately retains the remaining 20% without a
+C-to-surface proximity constraint.
+
+The selected mode is fail-closed: a geometrically nonconforming candidate is
+rejected and retried without changing its target mode. Per-sample recipe and
+label-consistency provenance record the selected mode, retained-mask
+measurements, failures, and retry counts. `run_summary.json` reports accepted
+mode counts, coupled fraction, rejection reasons, and metric distributions by
+mode.
+
 An atlas is placed as close as the integer pixel lattice permits to the
 recipient specimen bounding-box center.
 The realized center, rather than the unquantized request, must be within 0.75
@@ -268,6 +297,13 @@ semantic-pattern contract. Once the v11 bank has been built, it can be reused
 for later generation runs unless the Frozen RGB/masks, annotation manifest,
 preparation policy, or code contract changes.
 
+Upgrading from 0.11.2 to 0.11.3 does not change the v11 donor-bank or Normal
+background-manifest schemas, so valid existing prepared assets do not need to
+be prepared again. Reinstall the updated package and rerun `generate` into a
+new or empty output directory: previously generated CF/CFG samples were not
+evaluated under the retained C-to-surface contract and are not updated in
+place.
+
 ```bash
 eafd-raw-synth prepare-donors \
   --raw-dir /data/Raw_data/Frozen \
@@ -339,11 +375,11 @@ same file with `--config` before `generate`.
 
 The public default YAML exposes only controls that affect the v0.11 atlas or
 local-C pipeline. Legacy local F/G/D patch-selection, multi-slot scale,
-periphery/coupling, composite-patch, and tight-crop fields are intentionally
-omitted. The resolver retains their historical constants internally only so
-v0.11 config, recipe, and RNG fingerprints remain stable; attempting to
-override one is a configuration error. Remove such fields when migrating an
-older copied configuration. Configuration schema version 4 remains current;
+periphery, composite-patch, and tight-crop fields are intentionally omitted.
+The resolver retains only the still-required historical compatibility values;
+attempting to override one is a configuration error. The obsolete center-proxy
+C/surface coupling fields were removed in 0.11.3 and must also be removed from
+older copied configurations. Configuration schema version 4 remains current;
 the v0.11 defaults add `retention_targets.semantic_pattern_probabilities`.
 
 ## Scale to 100,000 images

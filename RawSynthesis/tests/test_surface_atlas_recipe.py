@@ -7,6 +7,9 @@ import unittest
 import numpy as np
 
 from eafd_raw_synthesis.config import DEFAULT_CONFIG, validate_config
+from eafd_raw_synthesis.constants import (
+    DECOMPOSED_C_SURFACE_RELATION_POLICY_ID,
+)
 from eafd_raw_synthesis.evidence import aggregate_score, score_level
 from eafd_raw_synthesis.errors import ConfigurationError, InputContractError
 from eafd_raw_synthesis.pipeline import _expected_surface_atlas_roi_bucket
@@ -314,6 +317,134 @@ class SurfaceAtlasRecipeTests(unittest.TestCase):
             tuple(placement.semantic_factors for placement in recipe.placements),
             (("F", "G"), ("C",)),
         )
+
+    def test_decomposed_relation_mode_is_fixed_across_composition_retries(
+        self,
+    ) -> None:
+        attempts = (0, 1, 15, 16, 63, 127)
+        patterns = {
+            "CF": ("C", "F"),
+            "CFG": ("C", "F", "G"),
+        }
+        for pattern_label, required_factors in patterns.items():
+            for expected_mode in ("overlap", "adjacent", "independent"):
+                config = _config("C_WITH_SURFACE", "F")
+                config["synthesis"]["retention_targets"][
+                    "semantic_pattern_probabilities"
+                ]["C_WITH_SURFACE"] = {
+                    "CF": float(pattern_label == "CF"),
+                    "CFG": float(pattern_label == "CFG"),
+                    "CFGD": 0.0,
+                }
+                relation = config["synthesis"]["label_consistency"][
+                    "decomposed_c_surface_relation"
+                ]
+                relation["mode_probabilities"] = {
+                    mode: float(mode == expected_mode)
+                    for mode in ("overlap", "adjacent", "independent")
+                }
+                validate_config(config)
+                sampler = RecipeSampler(
+                    (_sample(),),
+                    self.assets,
+                    dataset_fingerprint=(
+                        f"relation-{pattern_label.lower()}-{expected_mode}"
+                    ),
+                    background_dataset_fingerprint="background-dataset",
+                    config=config,
+                    specimen_roi_provider=lambda _sample_id: _roi(),
+                )
+
+                recipes = tuple(
+                    sampler.sample(
+                        0,
+                        attempt=attempt,
+                        synthesis_mode_override="inject",
+                    )
+                    for attempt in attempts
+                )
+                with self.subTest(
+                    pattern=pattern_label,
+                    mode=expected_mode,
+                ):
+                    self.assertEqual(
+                        {
+                            recipe.retention_target.required_factors
+                            for recipe in recipes
+                        },
+                        {required_factors},
+                    )
+                    self.assertEqual(
+                        {
+                            recipe.c_surface_spatial_relation_mode
+                            for recipe in recipes
+                        },
+                        {expected_mode},
+                    )
+                    self.assertEqual(
+                        {
+                            recipe.c_surface_spatial_relation_policy_id
+                            for recipe in recipes
+                        },
+                        {DECOMPOSED_C_SURFACE_RELATION_POLICY_ID},
+                    )
+                    relation_seeds = {
+                        recipe.c_surface_spatial_relation_seed
+                        for recipe in recipes
+                    }
+                    self.assertEqual(len(relation_seeds), 1)
+                    self.assertNotEqual(next(iter(relation_seeds)), 0)
+                    self.assertEqual(
+                        {
+                            recipe.c_surface_spatial_coupling_applied
+                            for recipe in recipes
+                        },
+                        {expected_mode != "independent"},
+                    )
+                    self.assertEqual(
+                        len({recipe.recipe_seed for recipe in recipes}),
+                        len(attempts),
+                    )
+
+    def test_relation_is_not_applicable_outside_decomposed_cf_cfg(self) -> None:
+        cases: list[tuple[str, dict, str]] = []
+
+        c_only = _config("C_ONLY", "F")
+        cases.append(("C_ONLY", c_only, "inject"))
+
+        surface_only = _config("SURFACE_ONLY", "F")
+        cases.append(("SURFACE_ONLY", surface_only, "inject"))
+
+        coherent = _config("C_WITH_SURFACE", "F")
+        coherent["synthesis"]["retention_targets"][
+            "semantic_pattern_probabilities"
+        ]["C_WITH_SURFACE"] = {"CF": 0.0, "CFG": 0.0, "CFGD": 1.0}
+        validate_config(coherent)
+        cases.append(("CFGD", coherent, "inject"))
+
+        no_injection = _config("C_WITH_SURFACE", "F")
+        cases.append(("NO_INJECTION", no_injection, "no_injection"))
+
+        for label, config, mode in cases:
+            recipe = RecipeSampler(
+                (_sample(),),
+                self.assets,
+                dataset_fingerprint=f"relation-not-applicable-{label.lower()}",
+                background_dataset_fingerprint="background-dataset",
+                config=config,
+                specimen_roi_provider=lambda _sample_id: _roi(),
+            ).sample(0, attempt=23, synthesis_mode_override=mode)
+            with self.subTest(profile=label):
+                self.assertEqual(
+                    recipe.c_surface_spatial_relation_policy_id,
+                    "not_applicable",
+                )
+                self.assertEqual(
+                    recipe.c_surface_spatial_relation_mode,
+                    "not_applicable",
+                )
+                self.assertEqual(recipe.c_surface_spatial_relation_seed, 0)
+                self.assertFalse(recipe.c_surface_spatial_coupling_applied)
 
     def test_surface_only_uses_one_atlas_without_c(self) -> None:
         recipe = self._sampler("SURFACE_ONLY", "G").sample(
@@ -869,7 +1000,7 @@ class SurfaceAtlasRecipeTests(unittest.TestCase):
         self.assertEqual(default_recipes, later_recipes)
         self.assertEqual(
             stable_digest([asdict(recipe) for recipe in default_recipes]),
-            "97fcbaecd8a1e1083d8b21f4711c341908f49ba88df5a82e67b42b4c7defd82b",
+            "5d19e9983f815c88988b67787d2651c3c213beb5429722bab20c079e94eb809f",
         )
 
     def test_retry_recovery_sweeps_exact_pattern_pool_at_max_strength(

@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
+import cv2
 import numpy as np
 
 from .assets import (
@@ -697,6 +698,19 @@ def _composition_recipe_config_fingerprint(config: dict[str, Any]) -> str:
             "retry_min_residual_strength"
         ]
     }
+    # The relation mode is selected once per synthetic index and therefore
+    # belongs to the sampled composition namespace.  Geometric acceptance
+    # thresholds remain part of the full recipe fingerprint without
+    # needlessly perturbing the underlying candidate stream.
+    relation_policy = label_consistency[
+        "decomposed_c_surface_relation"
+    ]
+    synthesis["decomposed_c_surface_relation_selector"] = {
+        "policy_id": relation_policy["policy_id"],
+        "mode_probabilities": copy.deepcopy(
+            relation_policy["mode_probabilities"]
+        ),
+    }
     # This is a capacity limit only under round-robin scheduling; it does not
     # alter the background or candidate recipe for any overlapping index.
     synthesis.pop("samples_per_background", None)
@@ -707,7 +721,7 @@ def _composition_recipe_config_fingerprint(config: dict[str, Any]) -> str:
     }
     return stable_digest(
         {
-            "contract": "eafd.composition_recipe_config.v6",
+            "contract": "eafd.composition_recipe_config.v7",
             "config_version": config["version"],
             "seed": config["seed"],
             "harmonization": harmonization,
@@ -1142,6 +1156,290 @@ def _measure_retained_injected_surface_union_geometry(
     }
 
 
+def _decomposed_c_surface_relation_is_applicable(
+    recipe: SampleRecipe,
+) -> bool:
+    required_factors = recipe.retention_target.required_factors
+    return bool(
+        recipe.retention_target.profile == "C_WITH_SURFACE"
+        and surface_atlas_semantic_pattern(
+            recipe.retention_target.profile,
+            required_factors,
+        )
+        != required_factors
+    )
+
+
+def _measure_retained_decomposed_c_surface_relation(
+    result: dict[str, Any],
+    scoring: dict[str, Any],
+    *,
+    recipe: SampleRecipe,
+    config: dict[str, Any],
+) -> dict[str, Any]:
+    """Measure C against actual retained F/G/D support after all transforms.
+
+    Split CF/CFG recipes place a whole-specimen surface atlas and a local C
+    patch independently.  The relation target is fixed per synthetic index,
+    while this function evaluates the realized, clipped binary masks on every
+    retry.  It deliberately does not use either placement center as a proxy
+    for semantic support.
+    """
+
+    policy = config["synthesis"]["label_consistency"][
+        "decomposed_c_surface_relation"
+    ]
+    applicable = _decomposed_c_surface_relation_is_applicable(recipe)
+    mode = str(recipe.c_surface_spatial_relation_mode)
+    coupled = mode in {"overlap", "adjacent"}
+    failure_reasons: list[str] = []
+    if not applicable:
+        if mode != "not_applicable" or (
+            recipe.c_surface_spatial_relation_policy_id != "not_applicable"
+        ):
+            failure_reasons.append(
+                "decomposed_c_surface_relation_recipe_mismatch"
+            )
+        return {
+            "policy_id": str(policy["policy_id"]),
+            "reference": (
+                "retained_injected_C_vs_retained_injected_F_union_G_union_D"
+            ),
+            "applicable": False,
+            "mode": "not_applicable",
+            "coupled": False,
+            "specimen_equivalent_diameter_pixels": None,
+            "c_pixel_count": 0,
+            "surface_pixel_count": 0,
+            "surface_specimen_fraction": None,
+            "overlap_pixel_count": 0,
+            "c_overlap_fraction": None,
+            "minimum_gap_pixels": None,
+            "minimum_gap_fraction": None,
+            "near_distance_pixels": None,
+            "c_near_surface_pixel_count": 0,
+            "c_near_surface_fraction": None,
+            "major_component_pixel_threshold": None,
+            "major_component_count": 0,
+            "major_component_maximum_minimum_gap_pixels": None,
+            "major_component_maximum_minimum_gap_fraction": None,
+            "major_component_gap_failure_count": 0,
+            "overlap_cap_exempted_by_surface_fraction": False,
+            "failure_reasons": failure_reasons,
+            "accepted": not failure_reasons,
+        }
+
+    expected_modes = set(policy["mode_probabilities"])
+    if mode not in expected_modes:
+        failure_reasons.append("decomposed_c_surface_relation_mode_invalid")
+    if recipe.c_surface_spatial_relation_policy_id != policy["policy_id"]:
+        failure_reasons.append(
+            "decomposed_c_surface_relation_policy_mismatch"
+        )
+    if recipe.c_surface_spatial_coupling_applied != coupled:
+        failure_reasons.append(
+            "decomposed_c_surface_relation_coupling_flag_mismatch"
+        )
+
+    retained = np.asarray(scoring["retained_factor_masks"], dtype=bool)
+    injected = np.asarray(result["injected_factor_visible"], dtype=bool)
+    specimen = np.asarray(result["surface_mask"], dtype=bool)
+    if (
+        retained.shape != injected.shape
+        or retained.ndim != 3
+        or retained.shape[0] != len(FACTORS)
+        or specimen.shape != retained.shape[1:]
+    ):
+        raise ValueError(
+            "retained, injected, and specimen masks are incompatible"
+        )
+    retained_injected = retained & injected
+    c_mask = retained_injected[0]
+    surface_mask = np.any(retained_injected[1:], axis=0)
+    c_pixel_count = int(np.count_nonzero(c_mask))
+    surface_pixel_count = int(np.count_nonzero(surface_mask))
+    specimen_pixel_count = int(np.count_nonzero(specimen))
+    if specimen_pixel_count <= 0:
+        raise ValueError("surface mask must contain specimen pixels")
+    equivalent_diameter = 2.0 * math.sqrt(specimen_pixel_count / math.pi)
+    surface_specimen_fraction = surface_pixel_count / float(
+        specimen_pixel_count
+    )
+
+    overlap_pixel_count = int(np.count_nonzero(c_mask & surface_mask))
+    c_overlap_fraction: float | None = None
+    minimum_gap_pixels: float | None = None
+    minimum_gap_fraction: float | None = None
+    near_distance_pixels = (
+        float(policy["near_distance_fraction"]) * equivalent_diameter
+    )
+    c_near_surface_pixel_count = 0
+    c_near_surface_fraction: float | None = None
+    major_component_pixel_threshold: int | None = None
+    major_component_count = 0
+    major_component_maximum_gap_pixels: float | None = None
+    major_component_maximum_gap_fraction: float | None = None
+    major_component_gap_failure_count = 0
+    overlap_cap_exempted = False
+
+    if c_pixel_count <= 0:
+        failure_reasons.append("decomposed_c_surface_relation_c_empty")
+    if surface_pixel_count <= 0:
+        failure_reasons.append("decomposed_c_surface_relation_surface_empty")
+    if c_pixel_count > 0 and surface_pixel_count > 0:
+        c_overlap_fraction = overlap_pixel_count / float(c_pixel_count)
+        distance_to_surface = cv2.distanceTransform(
+            np.logical_not(surface_mask).astype(np.uint8),
+            cv2.DIST_L2,
+            cv2.DIST_MASK_PRECISE,
+        )
+        c_distances = distance_to_surface[c_mask]
+        minimum_gap_pixels = float(c_distances.min())
+        minimum_gap_fraction = minimum_gap_pixels / equivalent_diameter
+        c_near_surface_pixel_count = int(
+            np.count_nonzero(c_distances <= near_distance_pixels)
+        )
+        c_near_surface_fraction = c_near_surface_pixel_count / float(
+            c_pixel_count
+        )
+
+        component_policy = policy["major_component"]
+        output_reference = min(int(value) for value in specimen.shape)
+        scaled_component_floor = int(
+            math.ceil(
+                int(component_policy["minimum_pixels_at_1024"])
+                * (output_reference / 1024.0) ** 2
+            )
+        )
+        major_component_pixel_threshold = max(
+            int(component_policy["minimum_pixels_floor"]),
+            scaled_component_floor,
+            int(
+                math.ceil(
+                    float(component_policy["minimum_fraction_of_c"])
+                    * c_pixel_count
+                )
+            ),
+        )
+        component_count, labels, stats, _ = cv2.connectedComponentsWithStats(
+            c_mask.astype(np.uint8),
+            connectivity=8,
+        )
+        maximum_major_gap = (
+            float(component_policy["maximum_gap_fraction"])
+            * equivalent_diameter
+        )
+        major_component_gaps: list[float] = []
+        for component_index in range(1, int(component_count)):
+            component_pixels = int(
+                stats[component_index, cv2.CC_STAT_AREA]
+            )
+            if component_pixels < major_component_pixel_threshold:
+                continue
+            component_gap = float(
+                distance_to_surface[labels == component_index].min()
+            )
+            major_component_gaps.append(component_gap)
+            if component_gap > maximum_major_gap:
+                major_component_gap_failure_count += 1
+        major_component_count = len(major_component_gaps)
+        if major_component_gaps:
+            major_component_maximum_gap_pixels = max(major_component_gaps)
+            major_component_maximum_gap_fraction = (
+                major_component_maximum_gap_pixels / equivalent_diameter
+            )
+        if coupled and major_component_gap_failure_count:
+            failure_reasons.append(
+                "decomposed_c_surface_major_component_gap_exceeds_maximum"
+            )
+
+        if mode == "overlap":
+            overlap_policy = policy["overlap"]
+            if c_overlap_fraction < float(
+                overlap_policy["minimum_c_overlap_fraction"]
+            ):
+                failure_reasons.append(
+                    "decomposed_c_surface_overlap_below_minimum"
+                )
+            overlap_cap_exempted = surface_specimen_fraction >= float(
+                overlap_policy[
+                    "maximum_overlap_exemption_surface_fraction"
+                ]
+            )
+            if (
+                not overlap_cap_exempted
+                and c_overlap_fraction
+                > float(overlap_policy["maximum_c_overlap_fraction"])
+            ):
+                failure_reasons.append(
+                    "decomposed_c_surface_overlap_above_maximum"
+                )
+            if c_near_surface_fraction < float(
+                overlap_policy["minimum_c_near_surface_fraction"]
+            ):
+                failure_reasons.append(
+                    "decomposed_c_surface_near_fraction_below_minimum"
+                )
+        elif mode == "adjacent":
+            adjacent_policy = policy["adjacent"]
+            if c_overlap_fraction > float(
+                adjacent_policy["maximum_c_overlap_fraction"]
+            ):
+                failure_reasons.append(
+                    "decomposed_c_surface_adjacent_overlap_above_maximum"
+                )
+            if minimum_gap_fraction > float(
+                adjacent_policy["maximum_minimum_gap_fraction"]
+            ):
+                failure_reasons.append(
+                    "decomposed_c_surface_adjacent_gap_exceeds_maximum"
+                )
+            if c_near_surface_fraction < float(
+                adjacent_policy["minimum_c_near_surface_fraction"]
+            ):
+                failure_reasons.append(
+                    "decomposed_c_surface_near_fraction_below_minimum"
+                )
+
+    failure_reasons = list(dict.fromkeys(failure_reasons))
+    return {
+        "policy_id": str(policy["policy_id"]),
+        "reference": (
+            "retained_injected_C_vs_retained_injected_F_union_G_union_D"
+        ),
+        "applicable": True,
+        "mode": mode,
+        "coupled": coupled,
+        "specimen_equivalent_diameter_pixels": equivalent_diameter,
+        "c_pixel_count": c_pixel_count,
+        "surface_pixel_count": surface_pixel_count,
+        "surface_specimen_fraction": surface_specimen_fraction,
+        "overlap_pixel_count": overlap_pixel_count,
+        "c_overlap_fraction": c_overlap_fraction,
+        "minimum_gap_pixels": minimum_gap_pixels,
+        "minimum_gap_fraction": minimum_gap_fraction,
+        "near_distance_pixels": near_distance_pixels,
+        "c_near_surface_pixel_count": c_near_surface_pixel_count,
+        "c_near_surface_fraction": c_near_surface_fraction,
+        "major_component_pixel_threshold": major_component_pixel_threshold,
+        "major_component_count": major_component_count,
+        "major_component_maximum_minimum_gap_pixels": (
+            major_component_maximum_gap_pixels
+        ),
+        "major_component_maximum_minimum_gap_fraction": (
+            major_component_maximum_gap_fraction
+        ),
+        "major_component_gap_failure_count": (
+            major_component_gap_failure_count
+        ),
+        "overlap_cap_exempted_by_surface_fraction": (
+            overlap_cap_exempted
+        ),
+        "failure_reasons": failure_reasons,
+        "accepted": not failure_reasons,
+    }
+
+
 def _compose_batch(
     recipes: list[SampleRecipe],
     *,
@@ -1170,6 +1468,15 @@ def _compose_batch(
         )
         for index, recipe in enumerate(recipes)
     )
+    c_surface_relations = tuple(
+        _measure_retained_decomposed_c_surface_relation(
+            {key: value[index] for key, value in outputs.items()},
+            scoring_results[index],
+            recipe=recipe,
+            config=compositor.config,
+        )
+        for index, recipe in enumerate(recipes)
+    )
     preobservation_appearance_support = (
         compositor.measure_preobservation_appearance_support(
             composite,
@@ -1186,6 +1493,9 @@ def _compose_batch(
     )
     outputs["retained_injected_surface_union_geometry"] = (
         surface_union_geometry
+    )
+    outputs["retained_decomposed_c_surface_relation"] = (
+        c_surface_relations
     )
     outputs["local_luminance_auxiliary"] = luminance_metadata
     return outputs
@@ -1332,6 +1642,43 @@ def _inject_result_acceptance(
         if isinstance(surface_geometry, dict)
         else ["surface_union_geometry_metadata_missing"]
     )
+    c_surface_relation = result.get(
+        "retained_decomposed_c_surface_relation"
+    )
+    c_surface_relation_applicable = (
+        _decomposed_c_surface_relation_is_applicable(recipe)
+    )
+    c_surface_relation_metadata_valid = bool(
+        isinstance(c_surface_relation, dict)
+        and bool(c_surface_relation.get("applicable"))
+        == c_surface_relation_applicable
+        and c_surface_relation.get("mode")
+        == recipe.c_surface_spatial_relation_mode
+        and (
+            not c_surface_relation_applicable
+            or c_surface_relation.get("policy_id")
+            == recipe.c_surface_spatial_relation_policy_id
+        )
+    )
+    c_surface_relation_valid = bool(
+        c_surface_relation_metadata_valid
+        and c_surface_relation.get("accepted") is True
+    )
+    c_surface_relation_failure_reasons = (
+        list(c_surface_relation.get("failure_reasons", ()))
+        if isinstance(c_surface_relation, dict)
+        else ["decomposed_c_surface_relation_metadata_missing"]
+    )
+    if (
+        isinstance(c_surface_relation, dict)
+        and not c_surface_relation_metadata_valid
+    ):
+        c_surface_relation_failure_reasons.append(
+            "decomposed_c_surface_relation_metadata_mismatch"
+        )
+    c_surface_relation_failure_reasons = list(
+        dict.fromkeys(c_surface_relation_failure_reasons)
+    )
     expected_native_c_slots = {
         slot
         for slot, placement in enumerate(recipe.placements)
@@ -1422,6 +1769,7 @@ def _inject_result_acceptance(
         and appearance_support_valid
         and postseal_appearance_valid
         and surface_geometry_valid
+        and c_surface_relation_valid
         and native_c_geometry_support_valid
     )
     return accepted, {
@@ -1448,6 +1796,13 @@ def _inject_result_acceptance(
             surface_geometry_failure_reasons
         ),
         "retained_injected_surface_union_geometry": surface_geometry,
+        "retained_decomposed_c_surface_relation_valid": (
+            c_surface_relation_valid
+        ),
+        "c_surface_relation_failure_reasons": (
+            c_surface_relation_failure_reasons
+        ),
+        "retained_decomposed_c_surface_relation": c_surface_relation,
         "native_c_geometry_support_valid": (
             native_c_geometry_support_valid
         ),
@@ -1593,6 +1948,9 @@ def _resolve_label_consistent_batch(
                     original_position
                 ]
                 rejection_reason_counts: Counter[str] = Counter()
+                c_surface_relation_rejection_reason_counts: Counter[
+                    str
+                ] = Counter()
                 preobservation_support_fractions: list[float] = []
                 postseal_support_fractions: list[float] = []
                 unique_surface_atlas_asset_ids: set[str] = set()
@@ -1601,6 +1959,12 @@ def _resolve_label_consistent_batch(
                         str(reason)
                         for reason in attempt_status.get(
                             "appearance_failure_reasons", ()
+                        )
+                    )
+                    c_surface_relation_rejection_reason_counts.update(
+                        str(reason)
+                        for reason in attempt_status.get(
+                            "c_surface_relation_failure_reasons", ()
                         )
                     )
                     unique_surface_atlas_asset_ids.update(
@@ -1683,6 +2047,14 @@ def _resolve_label_consistent_batch(
                     ),
                     "appearance_rejection_reason_counts": dict(
                         sorted(rejection_reason_counts.items())
+                    ),
+                    "c_surface_relation_mode": (
+                        recipe.c_surface_spatial_relation_mode
+                    ),
+                    "c_surface_relation_rejection_reason_counts": dict(
+                        sorted(
+                            c_surface_relation_rejection_reason_counts.items()
+                        )
                     ),
                     "best_preobservation_eafd_delta_e_support_fraction": (
                         max(preobservation_support_fractions, default=None)
@@ -1909,6 +2281,22 @@ def generate_dataset(
     rejected_attempt_count = 0
     appearance_support_rejection_counts: Counter[str] = Counter()
     surface_geometry_rejection_counts: Counter[str] = Counter()
+    c_surface_relation_rejection_counts: Counter[str] = Counter()
+    c_surface_relation_mode_counts: Counter[str] = Counter()
+    c_surface_relation_applicable_count = 0
+    c_surface_relation_coupled_count = 0
+    accepted_c_surface_overlap_fractions: dict[str, list[float]] = (
+        defaultdict(list)
+    )
+    accepted_c_surface_minimum_gap_fractions: dict[str, list[float]] = (
+        defaultdict(list)
+    )
+    accepted_c_surface_near_fractions: dict[str, list[float]] = (
+        defaultdict(list)
+    )
+    accepted_c_surface_major_component_gap_fractions: dict[
+        str, list[float]
+    ] = defaultdict(list)
     native_c_geometry_support_rejection_counts: Counter[str] = Counter()
     native_c_geometry_support_candidate_count = 0
     native_c_geometry_support_clear_retry_count = 0
@@ -2037,6 +2425,9 @@ def generate_dataset(
             )
             sample_appearance_rejection_counts: Counter[str] = Counter()
             sample_surface_geometry_rejection_counts: Counter[str] = Counter()
+            sample_c_surface_relation_rejection_counts: Counter[str] = (
+                Counter()
+            )
             sample_native_c_geometry_support_rejection_counts: Counter[
                 str
             ] = Counter()
@@ -2073,6 +2464,13 @@ def generate_dataset(
                     sample_surface_geometry_rejection_counts[str(reason)] += 1
                     surface_geometry_rejection_counts[str(reason)] += 1
                 for reason in attempt_status.get(
+                    "c_surface_relation_failure_reasons", ()
+                ):
+                    sample_c_surface_relation_rejection_counts[
+                        str(reason)
+                    ] += 1
+                    c_surface_relation_rejection_counts[str(reason)] += 1
+                for reason in attempt_status.get(
                     "native_c_geometry_support_failure_reasons", ()
                 ):
                     sample_native_c_geometry_support_rejection_counts[
@@ -2094,6 +2492,9 @@ def generate_dataset(
                 )
             surface_union_geometry = result[
                 "retained_injected_surface_union_geometry"
+            ]
+            c_surface_relation = result[
+                "retained_decomposed_c_surface_relation"
             ]
             if recipe.synthesis_mode == "inject":
                 if appearance_support.get("accepted") is not True:
@@ -2220,6 +2621,38 @@ def generate_dataset(
                         accepted_surface_atlas_uncovered_fractions.append(
                             float(uncovered_fraction)
                         )
+                if c_surface_relation.get("accepted") is not True:
+                    raise RuntimeError(
+                        "accepted decomposed C-surface relation is unsatisfied: "
+                        f"{recipe.synthetic_id}"
+                    )
+                if c_surface_relation.get("applicable") is True:
+                    relation_mode = str(c_surface_relation["mode"])
+                    c_surface_relation_applicable_count += 1
+                    c_surface_relation_coupled_count += int(
+                        bool(c_surface_relation["coupled"])
+                    )
+                    for key, destination in (
+                        (
+                            "c_overlap_fraction",
+                            accepted_c_surface_overlap_fractions,
+                        ),
+                        (
+                            "minimum_gap_fraction",
+                            accepted_c_surface_minimum_gap_fractions,
+                        ),
+                        (
+                            "c_near_surface_fraction",
+                            accepted_c_surface_near_fractions,
+                        ),
+                        (
+                            "major_component_maximum_minimum_gap_fraction",
+                            accepted_c_surface_major_component_gap_fractions,
+                        ),
+                    ):
+                        value = c_surface_relation.get(key)
+                        if value is not None:
+                            destination[relation_mode].append(float(value))
             retry_recovery_applied = (
                 _surface_atlas_retry_recovery_applied(
                     recipe,
@@ -2238,6 +2671,9 @@ def generate_dataset(
             ] += 1
             retention_target_profile_counts[
                 recipe.retention_target.profile
+            ] += 1
+            c_surface_relation_mode_counts[
+                recipe.c_surface_spatial_relation_mode
             ] += 1
             target_pattern = "+".join(
                 recipe.retention_target.required_factors
@@ -2408,6 +2844,11 @@ def generate_dataset(
                             sample_surface_geometry_rejection_counts.items()
                         )
                     ),
+                    "c_surface_relation_rejection_reason_counts": dict(
+                        sorted(
+                            sample_c_surface_relation_rejection_counts.items()
+                        )
+                    ),
                     "native_c_geometry_support_rejection_reason_counts": dict(
                         sorted(
                             sample_native_c_geometry_support_rejection_counts.items()
@@ -2438,6 +2879,9 @@ def generate_dataset(
                     ),
                     "retained_injected_surface_union_geometry": (
                         surface_union_geometry
+                    ),
+                    "retained_decomposed_c_surface_relation": (
+                        c_surface_relation
                     ),
                     "native_c_geometry_support": copy.deepcopy(
                         result.get(
@@ -2628,6 +3072,60 @@ def generate_dataset(
             "surface_geometry_rejection_reason_counts": dict(
                 sorted(surface_geometry_rejection_counts.items())
             ),
+            "decomposed_c_surface_relation": {
+                "policy": copy.deepcopy(
+                    label_consistency_policy[
+                        "decomposed_c_surface_relation"
+                    ]
+                ),
+                "reference": (
+                    "retained_injected_C_vs_retained_injected_"
+                    "F_union_G_union_D"
+                ),
+                "accepted_mode_counts": {
+                    mode: int(c_surface_relation_mode_counts[mode])
+                    for mode in (
+                        "overlap",
+                        "adjacent",
+                        "independent",
+                        "not_applicable",
+                    )
+                },
+                "applicable_sample_count": (
+                    c_surface_relation_applicable_count
+                ),
+                "coupled_sample_count": c_surface_relation_coupled_count,
+                "coupled_fraction_of_applicable": (
+                    c_surface_relation_coupled_count
+                    / float(c_surface_relation_applicable_count)
+                    if c_surface_relation_applicable_count
+                    else None
+                ),
+                "rejection_reason_counts": dict(
+                    sorted(c_surface_relation_rejection_counts.items())
+                ),
+                "accepted_metrics_by_mode": {
+                    mode: {
+                        "c_overlap_fraction": _distribution_summary(
+                            accepted_c_surface_overlap_fractions[mode]
+                        ),
+                        "minimum_gap_fraction": _distribution_summary(
+                            accepted_c_surface_minimum_gap_fractions[mode]
+                        ),
+                        "c_near_surface_fraction": _distribution_summary(
+                            accepted_c_surface_near_fractions[mode]
+                        ),
+                        "major_component_maximum_minimum_gap_fraction": (
+                            _distribution_summary(
+                                accepted_c_surface_major_component_gap_fractions[
+                                    mode
+                                ]
+                            )
+                        ),
+                    }
+                    for mode in ("overlap", "adjacent", "independent")
+                },
+            },
             "native_c_geometry_support": {
                 "policy": copy.deepcopy(
                     SURFACE_ATLAS_MANIFEST_POLICY["c_geometry"]

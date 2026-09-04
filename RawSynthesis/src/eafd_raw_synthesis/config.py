@@ -11,6 +11,7 @@ from .constants import (
     AGGREGATE_COEFFICIENTS,
     AREA_KNOTS,
     C_GEOMETRY_POLICY,
+    DECOMPOSED_C_SURFACE_RELATION_POLICY_ID,
     FACTORS,
     LABEL_CONSISTENCY_POLICY_ID,
     SURFACE_ATLAS_RETRY_RECOVERY_POLICY_ID,
@@ -20,10 +21,10 @@ from .utils import stable_digest
 
 
 # These fields were user-tunable local F/G/D patch-selection controls before
-# the v0.11 whole-specimen atlas contract.  They remain in the resolved config
-# at their historical values solely to preserve existing recipe fingerprints
-# and deterministic RNG namespaces.  They are deliberately absent from the
-# public YAML and validation rejects any attempted override.
+# the v0.11 whole-specimen atlas contract.  The still-referenced compatibility
+# values remain fixed in the resolved config and are deliberately absent from
+# public YAML.  The obsolete center-proxy C/surface coupling controls are not
+# retained: v0.11.3 replaces them with a final-mask relation policy.
 _LEGACY_LOCAL_SURFACE_COMPATIBILITY: dict[str, Any] = {
     "semantic_density_weight_power": 0.0,
     "surface_asset_minimum_normalized_primary_support_fraction": {
@@ -67,8 +68,6 @@ _LEGACY_LOCAL_SURFACE_COMPATIBILITY: dict[str, Any] = {
     "surface_target_scale_probabilities": [0.10, 0.60, 0.30],
     "surface_target_periphery_probability": 0.35,
     "surface_target_periphery_band_fraction": 0.25,
-    "c_surface_spatial_coupling_probability": 0.60,
-    "c_surface_spatial_coupling_distance_fraction": [0.02, 0.16],
     "prefer_same_source_companion": True,
 }
 
@@ -229,6 +228,33 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "retry_recovery": {
                 "policy_id": SURFACE_ATLAS_RETRY_RECOVERY_POLICY_ID,
                 "start_attempt": 16,
+            },
+            "decomposed_c_surface_relation": {
+                "policy_id": DECOMPOSED_C_SURFACE_RELATION_POLICY_ID,
+                "mode_probabilities": {
+                    "overlap": 0.55,
+                    "adjacent": 0.25,
+                    "independent": 0.20,
+                },
+                "distance_reference": "specimen_equivalent_diameter",
+                "near_distance_fraction": 0.02,
+                "major_component": {
+                    "minimum_fraction_of_c": 0.10,
+                    "minimum_pixels_at_1024": 24,
+                    "minimum_pixels_floor": 8,
+                    "maximum_gap_fraction": 0.035,
+                },
+                "overlap": {
+                    "minimum_c_overlap_fraction": 0.10,
+                    "minimum_c_near_surface_fraction": 0.60,
+                    "maximum_c_overlap_fraction": 0.85,
+                    "maximum_overlap_exemption_surface_fraction": 0.70,
+                },
+                "adjacent": {
+                    "maximum_c_overlap_fraction": 0.35,
+                    "maximum_minimum_gap_fraction": 0.01,
+                    "minimum_c_near_surface_fraction": 0.30,
+                },
             },
             "clip_unretained_injected_appearance": True,
             "recipient_surface_appearance_feather": {
@@ -784,6 +810,7 @@ def validate_config(config: dict[str, Any]) -> None:
         "max_inject_attempts",
         "retry_min_residual_strength",
         "retry_recovery",
+        "decomposed_c_surface_relation",
         "clip_unretained_injected_appearance",
         "recipient_surface_appearance_feather",
         "preobservation_appearance_support",
@@ -835,6 +862,167 @@ def validate_config(config: dict[str, Any]) -> None:
         raise ConfigurationError(
             "synthesis.label_consistency.retry_recovery.start_attempt must be "
             "less than max_inject_attempts"
+        )
+    c_surface_relation = consistency["decomposed_c_surface_relation"]
+    expected_c_surface_relation_keys = {
+        "policy_id",
+        "mode_probabilities",
+        "distance_reference",
+        "near_distance_fraction",
+        "major_component",
+        "overlap",
+        "adjacent",
+    }
+    if not isinstance(c_surface_relation, dict) or set(
+        c_surface_relation
+    ) != expected_c_surface_relation_keys:
+        raise ConfigurationError(
+            "decomposed_c_surface_relation keys are invalid"
+        )
+    if c_surface_relation["policy_id"] != (
+        DECOMPOSED_C_SURFACE_RELATION_POLICY_ID
+    ):
+        raise ConfigurationError(
+            "unsupported decomposed C-surface relation policy"
+        )
+    _probability_mapping(
+        c_surface_relation["mode_probabilities"],
+        ("overlap", "adjacent", "independent"),
+        "synthesis.label_consistency.decomposed_c_surface_relation."
+        "mode_probabilities",
+    )
+    if c_surface_relation["distance_reference"] != (
+        "specimen_equivalent_diameter"
+    ):
+        raise ConfigurationError(
+            "unsupported decomposed C-surface distance reference"
+        )
+    near_distance_fraction = _finite_number(
+        c_surface_relation["near_distance_fraction"],
+        "decomposed_c_surface_relation.near_distance_fraction",
+    )
+    if not 0.0 < near_distance_fraction <= 0.10:
+        raise ConfigurationError(
+            "decomposed C-surface near distance fraction must be in (0, 0.10]"
+        )
+    major_component = c_surface_relation["major_component"]
+    if not isinstance(major_component, dict) or set(major_component) != {
+        "minimum_fraction_of_c",
+        "minimum_pixels_at_1024",
+        "minimum_pixels_floor",
+        "maximum_gap_fraction",
+    }:
+        raise ConfigurationError(
+            "decomposed C-surface major_component keys are invalid"
+        )
+    major_fraction = _finite_number(
+        major_component["minimum_fraction_of_c"],
+        "decomposed_c_surface_relation.major_component.minimum_fraction_of_c",
+    )
+    if not 0.0 < major_fraction <= 1.0:
+        raise ConfigurationError(
+            "major C component fraction must be in (0, 1]"
+        )
+    major_pixels_at_1024 = _positive_integer(
+        major_component["minimum_pixels_at_1024"],
+        "decomposed_c_surface_relation.major_component."
+        "minimum_pixels_at_1024",
+    )
+    major_pixels_floor = _positive_integer(
+        major_component["minimum_pixels_floor"],
+        "decomposed_c_surface_relation.major_component.minimum_pixels_floor",
+    )
+    if major_pixels_floor > major_pixels_at_1024:
+        raise ConfigurationError(
+            "major C component pixel floor cannot exceed its 1024 reference"
+        )
+    major_gap_fraction = _finite_number(
+        major_component["maximum_gap_fraction"],
+        "decomposed_c_surface_relation.major_component.maximum_gap_fraction",
+    )
+    if not 0.0 < major_gap_fraction <= 0.10:
+        raise ConfigurationError(
+            "major C component maximum gap fraction must be in (0, 0.10]"
+        )
+    overlap_relation = c_surface_relation["overlap"]
+    if not isinstance(overlap_relation, dict) or set(overlap_relation) != {
+        "minimum_c_overlap_fraction",
+        "minimum_c_near_surface_fraction",
+        "maximum_c_overlap_fraction",
+        "maximum_overlap_exemption_surface_fraction",
+    }:
+        raise ConfigurationError(
+            "decomposed C-surface overlap keys are invalid"
+        )
+    overlap_minimum = _finite_number(
+        overlap_relation["minimum_c_overlap_fraction"],
+        "decomposed_c_surface_relation.overlap."
+        "minimum_c_overlap_fraction",
+    )
+    overlap_near_minimum = _finite_number(
+        overlap_relation["minimum_c_near_surface_fraction"],
+        "decomposed_c_surface_relation.overlap."
+        "minimum_c_near_surface_fraction",
+    )
+    overlap_maximum = _finite_number(
+        overlap_relation["maximum_c_overlap_fraction"],
+        "decomposed_c_surface_relation.overlap."
+        "maximum_c_overlap_fraction",
+    )
+    overlap_exemption = _finite_number(
+        overlap_relation[
+            "maximum_overlap_exemption_surface_fraction"
+        ],
+        "decomposed_c_surface_relation.overlap."
+        "maximum_overlap_exemption_surface_fraction",
+    )
+    if not 0.0 <= overlap_minimum <= overlap_maximum <= 1.0:
+        raise ConfigurationError(
+            "decomposed C-surface overlap bounds must be ordered in [0, 1]"
+        )
+    if not 0.0 <= overlap_near_minimum <= 1.0:
+        raise ConfigurationError(
+            "overlap near-surface fraction must be in [0, 1]"
+        )
+    if not 0.0 <= overlap_exemption <= 1.0:
+        raise ConfigurationError(
+            "overlap surface-fraction exemption must be in [0, 1]"
+        )
+    adjacent_relation = c_surface_relation["adjacent"]
+    if not isinstance(adjacent_relation, dict) or set(adjacent_relation) != {
+        "maximum_c_overlap_fraction",
+        "maximum_minimum_gap_fraction",
+        "minimum_c_near_surface_fraction",
+    }:
+        raise ConfigurationError(
+            "decomposed C-surface adjacent keys are invalid"
+        )
+    adjacent_overlap_maximum = _finite_number(
+        adjacent_relation["maximum_c_overlap_fraction"],
+        "decomposed_c_surface_relation.adjacent."
+        "maximum_c_overlap_fraction",
+    )
+    adjacent_gap_maximum = _finite_number(
+        adjacent_relation["maximum_minimum_gap_fraction"],
+        "decomposed_c_surface_relation.adjacent."
+        "maximum_minimum_gap_fraction",
+    )
+    adjacent_near_minimum = _finite_number(
+        adjacent_relation["minimum_c_near_surface_fraction"],
+        "decomposed_c_surface_relation.adjacent."
+        "minimum_c_near_surface_fraction",
+    )
+    if not 0.0 <= adjacent_overlap_maximum <= 1.0:
+        raise ConfigurationError(
+            "adjacent C overlap maximum must be in [0, 1]"
+        )
+    if not 0.0 < adjacent_gap_maximum <= near_distance_fraction:
+        raise ConfigurationError(
+            "adjacent minimum-gap maximum must be in (0, near distance]"
+        )
+    if not 0.0 <= adjacent_near_minimum <= 1.0:
+        raise ConfigurationError(
+            "adjacent near-surface fraction must be in [0, 1]"
         )
     if consistency["clip_unretained_injected_appearance"] is not True:
         raise ConfigurationError(
