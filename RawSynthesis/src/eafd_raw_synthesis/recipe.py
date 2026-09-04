@@ -2322,12 +2322,12 @@ class RecipeSampler:
                     and c_surface_relation_policy["proposal_policy_id"]
                     == DECOMPOSED_C_SURFACE_PROPOSAL_POLICY_ID
                 ):
-                    # A whole-specimen surface atlas is centered on the
-                    # recipient.  Preserve uniform early proposals for spatial
-                    # diversity, then sample the paired local C patch from the
-                    # specimen periphery once retry recovery begins.  This
-                    # gives difficult adjacent targets a useful proposal
-                    # instead of relying on hundreds of random overlaps.
+                    # Preserve uniform early proposals for spatial diversity.
+                    # Once retry recovery begins, a periphery draw remains the
+                    # first candidate.  If it satisfies every non-relation
+                    # quality gate, the resolver can deterministically
+                    # translate this exact retained C mask against the actual
+                    # retained F/G/D support before final revalidation.
                     local_c_band = "periphery"
                 placement_centers.append(
                     self._sample_specimen_center(

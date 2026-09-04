@@ -1,7 +1,7 @@
 # EAFD Raw Synthesis
 
 `eafd-raw-synth` creates deterministic synthetic RGB images and four-factor
-Early-Age Frost Damage (EAFD) masks. Version 0.11.4 uses one whole-specimen
+Early-Age Frost Damage (EAFD) masks. Version 0.11.5 uses one whole-specimen
 `surface_atlas` for every surface recipe. CF/CFG pair that atlas with a local
 C patch, while CFGD retains one coherent atlas. Surface-atlas C geometry stays
 at the source specimen-bounding-box resolution until generation. Split CF/CFG
@@ -139,7 +139,7 @@ intentionally H-heavy level policy. After the pattern is fixed, its primary
 surface sampling alias is selected with the unchanged F/G/D probabilities
 `0.25 / 0.40 / 0.35`.
 
-Version 0.11.4 assigns every split CF/CFG target one deterministic spatial mode,
+Version 0.11.5 assigns every split CF/CFG target one deterministic spatial mode,
 fixed across all retries:
 
 ```text
@@ -169,11 +169,21 @@ mode.
 
 For `adjacent`, early proposals retain uniform spatial sampling. Once retry
 recovery starts at attempt 16, the sampler draws the local C center from the
-recipient specimen periphery before validating the actual final masks. This
-keeps ordinary spatial diversity while rescuing expensive over-overlap cases.
-It is only a proposal optimization: the same overlap, gap, near-band,
-appearance, and retention gates still decide acceptance. The production retry
-budget is 512 attempts (bounded at 1,024 for explicit overrides). The asset
+recipient specimen periphery before validating the actual final masks. If that
+candidate passes every retention, surface-geometry, and pre/post-seal
+appearance gate but fails only the adjacent relation, the resolver holds the
+surface atlas, rotation, and strength fixed and translates the exact retained C
+mask against the actual retained `F | G | D` support. It prefers the nearest
+valid translation with at least 99.5% of C in the recipient visibility core,
+when one exists. If the first full recomposition fails, it can try up to eight
+deterministic, spatially separated boundary translations; every candidate runs
+the complete compositor and all gates again.
+This keeps ordinary spatial diversity while rescuing the good-surface/good-C
+joint-constraint failures that random retries cannot reliably align. It is only
+a proposal optimization: the same overlap, gap, near-band, appearance, and
+retention gates still decide acceptance. The production retry budget is 512
+recipe attempts (bounded at 1,024 for explicit overrides); same-attempt guided
+composition evaluations are separately recorded in provenance. The asset
 tensor cache defaults to 64 items and the asynchronous writer to two workers
 to avoid retaining several GiB during long runs. An aborted writer now drains
 its successful pending prefix into the diagnostic manifest instead of leaving
@@ -311,11 +321,11 @@ semantic-pattern contract. Once the v11 bank has been built, it can be reused
 for later generation runs unless the Frozen RGB/masks, annotation manifest,
 preparation policy, or code contract changes.
 
-Upgrading from 0.11.3 to 0.11.4 does not change the v11 donor-bank or Normal
+Upgrading from 0.11.4 to 0.11.5 does not change the v11 donor-bank or Normal
 background-manifest schemas, so valid existing prepared assets do not need to
 be prepared again. Reinstall the updated package and rerun `generate` into a
 new or empty output directory. The guided adjacent proposal changes the
-synthesis namespace, so v0.11.3 partial output must not be mixed with v0.11.4
+synthesis namespace, so v0.11.4 partial output must not be mixed with v0.11.5
 records.
 
 ```bash

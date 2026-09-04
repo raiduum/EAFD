@@ -3,7 +3,7 @@ from __future__ import annotations
 FACTORS: tuple[str, ...] = ("C", "F", "G", "D")
 
 LABEL_CONSISTENCY_POLICY_ID = (
-    "retry_inject_until_retention_appearance_atlas_and_c_surface_relation_v16"
+    "retry_inject_until_retention_appearance_atlas_and_c_surface_relation_v17"
 )
 SURFACE_ATLAS_RETRY_RECOVERY_POLICY_ID = (
     "deterministic_surface_atlas_permutation_cycle_max_strength_v1"
@@ -12,7 +12,7 @@ DECOMPOSED_C_SURFACE_RELATION_POLICY_ID = (
     "retained_decomposed_c_surface_relation_guided_proposal_v2"
 )
 DECOMPOSED_C_SURFACE_PROPOSAL_POLICY_ID = (
-    "uniform_then_specimen_periphery_for_adjacent_local_c_v1"
+    "uniform_then_actual_retained_surface_boundary_translation_postseal_core_preferred_v2"
 )
 
 OVERALL_MASK = "EAFD"
