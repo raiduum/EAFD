@@ -18,6 +18,8 @@ from eafd_raw_synthesis.assets import (
 )
 from eafd_raw_synthesis.config import load_config, validate_config
 from eafd_raw_synthesis.constants import (
+    DECOMPOSED_C_SURFACE_RELATION_POLICY_ID,
+    FACTORS,
     LABEL_CONSISTENCY_POLICY_ID,
     SPECIMEN_ROI_POLICY,
 )
@@ -25,7 +27,9 @@ from eafd_raw_synthesis.errors import InputContractError
 from eafd_raw_synthesis.indexer import index_raw_folder
 from eafd_raw_synthesis.pipeline import (
     _composition_recipe_config_fingerprint,
+    _inject_result_acceptance,
     _inject_result_is_accepted,
+    _measure_retained_decomposed_c_surface_relation,
     _measure_retained_injected_surface_union_geometry,
     _recipe_config_fingerprint,
     _resolve_label_consistent_batch,
@@ -49,6 +53,23 @@ except ImportError:  # pragma: no cover
 
 
 class LabelConsistencyRetryTests(unittest.TestCase):
+    @staticmethod
+    def _c_surface_relation(
+        *,
+        applicable: bool = False,
+        mode: str = "not_applicable",
+        accepted: bool = True,
+        reasons: tuple[str, ...] = (),
+    ) -> dict:
+        return {
+            "policy_id": DECOMPOSED_C_SURFACE_RELATION_POLICY_ID,
+            "applicable": applicable,
+            "mode": mode,
+            "coupled": mode in {"overlap", "adjacent"},
+            "failure_reasons": list(reasons),
+            "accepted": accepted,
+        }
+
     @staticmethod
     def _appearance_support(
         *, accepted: bool = True, reasons: tuple[str, ...] = ()
@@ -268,6 +289,16 @@ class LabelConsistencyRetryTests(unittest.TestCase):
                 LabelConsistencyRetryTests._surface_geometry()
                 for _ in recipes
             ),
+            "retained_decomposed_c_surface_relation": tuple(
+                LabelConsistencyRetryTests._c_surface_relation(
+                    applicable=(
+                        recipe.c_surface_spatial_relation_mode
+                        != "not_applicable"
+                    ),
+                    mode=recipe.c_surface_spatial_relation_mode,
+                )
+                for recipe in recipes
+            ),
             "local_luminance_auxiliary": tuple(
                 LabelConsistencyRetryTests._postseal_metadata()
                 for _ in recipes
@@ -280,6 +311,7 @@ class LabelConsistencyRetryTests(unittest.TestCase):
         *,
         injected_factors: tuple[str, ...],
         retained_factors: tuple[str, ...],
+        c_surface_relation: dict | None = None,
     ) -> dict:
         factor_order = ("C", "F", "G", "D")
         injected = np.zeros((4, 2, 2), dtype=bool)
@@ -296,6 +328,11 @@ class LabelConsistencyRetryTests(unittest.TestCase):
             ),
             "retained_injected_surface_union_geometry": (
                 LabelConsistencyRetryTests._surface_geometry()
+            ),
+            "retained_decomposed_c_surface_relation": (
+                LabelConsistencyRetryTests._c_surface_relation()
+                if c_surface_relation is None
+                else c_surface_relation
             ),
             "local_luminance_auxiliary": (
                 LabelConsistencyRetryTests._postseal_metadata()
@@ -601,6 +638,7 @@ class LabelConsistencyRetryTests(unittest.TestCase):
         target: RetentionTarget,
         *,
         placements: tuple[PlacementRecipe, ...] | None = None,
+        relation_mode: str = "not_applicable",
     ) -> SampleRecipe:
         return SampleRecipe(
             synthetic_id="syn_target",
@@ -612,6 +650,239 @@ class LabelConsistencyRetryTests(unittest.TestCase):
             placements=(cls._placement(),) if placements is None else placements,
             observation={},
             retention_target=target,
+            c_surface_spatial_coupling_applied=(
+                relation_mode in {"overlap", "adjacent"}
+            ),
+            c_surface_spatial_relation_policy_id=(
+                DECOMPOSED_C_SURFACE_RELATION_POLICY_ID
+                if relation_mode != "not_applicable"
+                else "not_applicable"
+            ),
+            c_surface_spatial_relation_mode=relation_mode,
+            c_surface_spatial_relation_seed=(
+                1234 if relation_mode != "not_applicable" else 0
+            ),
+        )
+
+    @classmethod
+    def _decomposed_relation_recipe(cls, mode: str) -> SampleRecipe:
+        target = replace(
+            cls._target(
+                "C_WITH_SURFACE",
+                surface_factor="F",
+                required=("C", "F"),
+                forbidden=("G", "D"),
+            ),
+            placement_count=2,
+            surface_roi_sizes=(100,),
+        )
+        surface = cls._placement(
+            roi_size=100,
+            semantic_factors=("F",),
+            target_factor="F",
+        )
+        local_c = replace(
+            cls._placement(
+                asset_kind="factor_patch",
+                roi_size=32,
+                semantic_factors=("C",),
+                target_factor="C",
+            ),
+            asset_id="local-c",
+            donor_sample_id="c-donor",
+            z_order=1,
+        )
+        return cls._acceptance_recipe(
+            target,
+            placements=(surface, local_c),
+            relation_mode=mode,
+        )
+
+    @classmethod
+    def _final_mask_relation_result(
+        cls,
+        recipe: SampleRecipe,
+        *,
+        c_mask: np.ndarray,
+        surface_mask: np.ndarray,
+    ) -> dict:
+        if c_mask.shape != surface_mask.shape:
+            raise ValueError("C and surface fixtures must have equal shapes")
+        retained = np.zeros((len(FACTORS), *c_mask.shape), dtype=bool)
+        retained[0] = np.asarray(c_mask, dtype=bool)
+        retained[1] = np.asarray(surface_mask, dtype=bool)
+        injected = retained.copy()
+        scoring = {
+            "retained_factor_masks": retained,
+            "eafd_mask": retained.any(axis=0),
+            "eafd_level": "L",
+        }
+        result = {
+            "injected_factor_visible": injected,
+            "surface_mask": np.ones(c_mask.shape, dtype=bool),
+            "preobservation_appearance_support": cls._appearance_support(),
+            "retained_injected_surface_union_geometry": (
+                cls._surface_geometry()
+            ),
+            "local_luminance_auxiliary": cls._postseal_metadata(),
+            "scoring": scoring,
+        }
+        result["retained_decomposed_c_surface_relation"] = (
+            _measure_retained_decomposed_c_surface_relation(
+                result,
+                scoring,
+                recipe=recipe,
+                config=load_config(),
+            )
+        )
+        return result
+
+    def test_decomposed_overlap_accepts_actual_final_masks(self) -> None:
+        surface = np.zeros((100, 100), dtype=bool)
+        surface[20:80, 20:50] = True
+        c_mask = np.zeros_like(surface)
+        c_mask[30:40, 46:56] = True
+        recipe = self._decomposed_relation_recipe("overlap")
+
+        result = self._final_mask_relation_result(
+            recipe,
+            c_mask=c_mask,
+            surface_mask=surface,
+        )
+        relation = result["retained_decomposed_c_surface_relation"]
+        accepted, status = _inject_result_acceptance(recipe, result)
+
+        self.assertTrue(relation["accepted"])
+        self.assertTrue(relation["applicable"])
+        self.assertTrue(relation["coupled"])
+        self.assertEqual(relation["mode"], "overlap")
+        self.assertEqual(relation["c_pixel_count"], 100)
+        self.assertEqual(relation["surface_pixel_count"], 1800)
+        self.assertEqual(relation["overlap_pixel_count"], 40)
+        self.assertAlmostEqual(relation["c_overlap_fraction"], 0.40)
+        self.assertAlmostEqual(relation["c_near_surface_fraction"], 0.60)
+        self.assertEqual(relation["major_component_count"], 1)
+        self.assertEqual(relation["major_component_gap_failure_count"], 0)
+        self.assertTrue(accepted)
+        self.assertTrue(
+            status["retained_decomposed_c_surface_relation_valid"]
+        )
+
+    def test_decomposed_adjacent_accepts_actual_final_masks(self) -> None:
+        surface = np.zeros((100, 100), dtype=bool)
+        surface[20:80, 20:40] = True
+        c_mask = np.zeros_like(surface)
+        c_mask[30:40, 40:44] = True
+        recipe = self._decomposed_relation_recipe("adjacent")
+
+        result = self._final_mask_relation_result(
+            recipe,
+            c_mask=c_mask,
+            surface_mask=surface,
+        )
+        relation = result["retained_decomposed_c_surface_relation"]
+        accepted, _ = _inject_result_acceptance(recipe, result)
+
+        self.assertTrue(relation["accepted"])
+        self.assertTrue(relation["coupled"])
+        self.assertEqual(relation["mode"], "adjacent")
+        self.assertEqual(relation["overlap_pixel_count"], 0)
+        self.assertEqual(relation["minimum_gap_pixels"], 1.0)
+        self.assertLessEqual(relation["minimum_gap_fraction"], 0.01)
+        self.assertAlmostEqual(relation["c_near_surface_fraction"], 0.50)
+        self.assertEqual(relation["major_component_count"], 1)
+        self.assertEqual(relation["major_component_gap_failure_count"], 0)
+        self.assertTrue(accepted)
+
+    def test_decomposed_independent_accepts_distant_final_masks(self) -> None:
+        surface = np.zeros((100, 100), dtype=bool)
+        surface[10:30, 10:30] = True
+        c_mask = np.zeros_like(surface)
+        c_mask[70:80, 70:80] = True
+        recipe = self._decomposed_relation_recipe("independent")
+
+        result = self._final_mask_relation_result(
+            recipe,
+            c_mask=c_mask,
+            surface_mask=surface,
+        )
+        relation = result["retained_decomposed_c_surface_relation"]
+        accepted, _ = _inject_result_acceptance(recipe, result)
+
+        self.assertTrue(relation["accepted"])
+        self.assertFalse(relation["coupled"])
+        self.assertEqual(relation["mode"], "independent")
+        self.assertEqual(relation["overlap_pixel_count"], 0)
+        self.assertGreater(relation["minimum_gap_fraction"], 0.01)
+        self.assertEqual(relation["c_near_surface_fraction"], 0.0)
+        self.assertEqual(relation["major_component_count"], 1)
+        self.assertEqual(relation["major_component_gap_failure_count"], 1)
+        self.assertTrue(accepted)
+
+    def test_decomposed_overlap_rejects_distant_final_masks(self) -> None:
+        surface = np.zeros((100, 100), dtype=bool)
+        surface[10:30, 10:30] = True
+        c_mask = np.zeros_like(surface)
+        c_mask[70:80, 70:80] = True
+        recipe = self._decomposed_relation_recipe("overlap")
+
+        result = self._final_mask_relation_result(
+            recipe,
+            c_mask=c_mask,
+            surface_mask=surface,
+        )
+        relation = result["retained_decomposed_c_surface_relation"]
+        accepted, status = _inject_result_acceptance(recipe, result)
+
+        self.assertFalse(relation["accepted"])
+        self.assertIn(
+            "decomposed_c_surface_overlap_below_minimum",
+            relation["failure_reasons"],
+        )
+        self.assertIn(
+            "decomposed_c_surface_near_fraction_below_minimum",
+            relation["failure_reasons"],
+        )
+        self.assertFalse(accepted)
+        self.assertFalse(
+            status["retained_decomposed_c_surface_relation_valid"]
+        )
+        self.assertNotIn(
+            "decomposed_c_surface_relation_metadata_mismatch",
+            status["c_surface_relation_failure_reasons"],
+        )
+
+    def test_decomposed_relation_metadata_fails_closed(self) -> None:
+        surface = np.zeros((100, 100), dtype=bool)
+        surface[20:80, 20:50] = True
+        c_mask = np.zeros_like(surface)
+        c_mask[30:40, 46:56] = True
+        recipe = self._decomposed_relation_recipe("overlap")
+        result = self._final_mask_relation_result(
+            recipe,
+            c_mask=c_mask,
+            surface_mask=surface,
+        )
+
+        missing = dict(result)
+        missing.pop("retained_decomposed_c_surface_relation")
+        accepted, status = _inject_result_acceptance(recipe, missing)
+        self.assertFalse(accepted)
+        self.assertEqual(
+            status["c_surface_relation_failure_reasons"],
+            ["decomposed_c_surface_relation_metadata_missing"],
+        )
+
+        mismatched = dict(result)
+        mismatched["retained_decomposed_c_surface_relation"] = {
+            **result["retained_decomposed_c_surface_relation"],
+            "mode": "adjacent",
+        }
+        accepted, status = _inject_result_acceptance(recipe, mismatched)
+        self.assertFalse(accepted)
+        self.assertIn(
+            "decomposed_c_surface_relation_metadata_mismatch",
+            status["c_surface_relation_failure_reasons"],
         )
 
     def test_c_only_rejects_an_injected_surface_companion(self) -> None:
@@ -648,13 +919,20 @@ class LabelConsistencyRetryTests(unittest.TestCase):
                 surface_factor="G",
                 required=("C", "G"),
                 forbidden=(),
-            )
+            ),
+            relation_mode="independent",
+        )
+        relation = self._c_surface_relation(
+            applicable=True,
+            mode="independent",
         )
         self.assertFalse(
             _inject_result_is_accepted(
                 recipe,
                 self._acceptance_result(
-                    injected_factors=("C", "G"), retained_factors=("C",)
+                    injected_factors=("C", "G"),
+                    retained_factors=("C",),
+                    c_surface_relation=relation,
                 ),
             )
         )
@@ -664,6 +942,7 @@ class LabelConsistencyRetryTests(unittest.TestCase):
                 self._acceptance_result(
                     injected_factors=("C", "G"),
                     retained_factors=("C", "G"),
+                    c_surface_relation=relation,
                 ),
             )
         )
@@ -888,13 +1167,15 @@ class LabelConsistencyRetryTests(unittest.TestCase):
                 recipe = super().sample(index, **kwargs)
                 placement = replace(
                     recipe.placements[0],
-                    semantic_factors=("C", "F"),
-                    semantic_factor_scores={"C": 0.8, "F": 0.8},
+                    semantic_factors=FACTORS,
+                    semantic_factor_scores={
+                        factor: 0.8 for factor in FACTORS
+                    },
                 )
                 target = LabelConsistencyRetryTests._target(
                     "C_WITH_SURFACE",
-                    required=("C", "F"),
-                    forbidden=("G", "D"),
+                    required=FACTORS,
+                    forbidden=(),
                 )
                 return replace(
                     recipe,
@@ -910,14 +1191,25 @@ class LabelConsistencyRetryTests(unittest.TestCase):
                 passing_attempt_by_index={0: 0},
             )
             for position, recipe in enumerate(recipes):
-                outputs["injected_factor_visible"][position, 0, 0, 1] = True
+                for factor_index, (y, x) in enumerate(
+                    ((0, 1), (0, 0), (1, 0), (1, 1))
+                ):
+                    outputs["injected_factor_visible"][
+                        position, factor_index, y, x
+                    ] = True
                 scoring = outputs["scoring"][position]
-                scoring["retained_factor_masks"][0, 0, 1] = True
+                for factor_index, (y, x) in enumerate(
+                    ((0, 1), (0, 0), (1, 0), (1, 1))
+                ):
+                    scoring["retained_factor_masks"][factor_index, y, x] = (
+                        True
+                    )
                 scoring["eafd_mask"] = scoring["retained_factor_masks"].any(
                     axis=0
                 )
-                scoring["factor_scores"]["C"] = 0.5
-                scoring["factor_levels"]["C"] = "M"
+                for factor in FACTORS:
+                    scoring["factor_scores"][factor] = 0.5
+                    scoring["factor_levels"][factor] = "M"
             outputs["native_c_geometry_support_by_placement"] = tuple(
                 (
                     self._native_c_geometry_support(
@@ -958,16 +1250,18 @@ class LabelConsistencyRetryTests(unittest.TestCase):
                 recipe = super().sample(index, **kwargs)
                 placement = replace(
                     recipe.placements[0],
-                    semantic_factors=("C", "F"),
-                    semantic_factor_scores={"C": 0.8, "F": 0.8},
+                    semantic_factors=FACTORS,
+                    semantic_factor_scores={
+                        factor: 0.8 for factor in FACTORS
+                    },
                 )
                 return replace(
                     recipe,
                     placements=(placement,),
                     retention_target=LabelConsistencyRetryTests._target(
                         "C_WITH_SURFACE",
-                        required=("C", "F"),
-                        forbidden=("G", "D"),
+                        required=FACTORS,
+                        forbidden=(),
                     ),
                 )
 
@@ -979,14 +1273,25 @@ class LabelConsistencyRetryTests(unittest.TestCase):
                 passing_attempt_by_index={0: 0},
             )
             for position in range(len(recipes)):
-                outputs["injected_factor_visible"][position, 0, 0, 1] = True
+                for factor_index, (y, x) in enumerate(
+                    ((0, 1), (0, 0), (1, 0), (1, 1))
+                ):
+                    outputs["injected_factor_visible"][
+                        position, factor_index, y, x
+                    ] = True
                 scoring = outputs["scoring"][position]
-                scoring["retained_factor_masks"][0, 0, 1] = True
+                for factor_index, (y, x) in enumerate(
+                    ((0, 1), (0, 0), (1, 0), (1, 1))
+                ):
+                    scoring["retained_factor_masks"][factor_index, y, x] = (
+                        True
+                    )
                 scoring["eafd_mask"] = scoring["retained_factor_masks"].any(
                     axis=0
                 )
-                scoring["factor_scores"]["C"] = 0.5
-                scoring["factor_levels"]["C"] = "M"
+                for factor in FACTORS:
+                    scoring["factor_scores"][factor] = 0.5
+                    scoring["factor_levels"][factor] = "M"
             outputs["native_c_geometry_support_by_placement"] = tuple(
                 (self._native_c_geometry_support(accepted=False),)
                 for _ in recipes
@@ -1012,11 +1317,11 @@ class LabelConsistencyRetryTests(unittest.TestCase):
         first = load_config()
         self.assertEqual(
             _recipe_config_fingerprint(first),
-            "9138b473a68b575fd15216cfe931d8e41e1e13dbc270bb84f63181a29fa742db",
+            "3e00e3381c86b66e0ff459d3c6856d384f2afa95231190065ec3411b8cc30abc",
         )
         self.assertEqual(
             _composition_recipe_config_fingerprint(first),
-            "93d2ff6170d27a42b123becd6ac82dc98fa6d1e5db8b1d2b56027067c1deb6ad",
+            "a1e4c4d8cd5da3b22dabe599066f69f8483f188249e888629aafee5c17474b0b",
         )
         self.assertEqual(
             stable_digest(

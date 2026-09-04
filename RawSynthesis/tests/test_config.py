@@ -8,6 +8,7 @@ import yaml
 
 from eafd_raw_synthesis.config import DEFAULT_CONFIG, load_config, validate_config
 from eafd_raw_synthesis.constants import (
+    DECOMPOSED_C_SURFACE_RELATION_POLICY_ID,
     LABEL_CONSISTENCY_POLICY_ID,
     SURFACE_ATLAS_RETRY_RECOVERY_POLICY_ID,
 )
@@ -89,6 +90,11 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
         self.assertNotIn("semantic_density_weight_power", targets)
         self.assertNotIn("surface_target_scale_fractions", targets)
         self.assertNotIn("prefer_same_source_companion", targets)
+        self.assertNotIn("c_surface_spatial_coupling_probability", targets)
+        self.assertNotIn(
+            "c_surface_spatial_coupling_distance_fraction",
+            targets,
+        )
         self.assertNotIn(
             "surface_asset_maximum_effective_linear_magnification",
             targets,
@@ -213,8 +219,6 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
                 "surface_target_scale_probabilities": [0.10, 0.60, 0.30],
                 "surface_target_periphery_probability": 0.35,
                 "surface_target_periphery_band_fraction": 0.25,
-                "c_surface_spatial_coupling_probability": 0.60,
-                "c_surface_spatial_coupling_distance_fraction": [0.02, 0.16],
                 "prefer_same_source_companion": True,
             },
         )
@@ -233,6 +237,38 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
             {
                 "policy_id": SURFACE_ATLAS_RETRY_RECOVERY_POLICY_ID,
                 "start_attempt": 16,
+            },
+        )
+        self.assertEqual(
+            config["synthesis"]["label_consistency"][
+                "decomposed_c_surface_relation"
+            ],
+            {
+                "policy_id": DECOMPOSED_C_SURFACE_RELATION_POLICY_ID,
+                "mode_probabilities": {
+                    "overlap": 0.55,
+                    "adjacent": 0.25,
+                    "independent": 0.20,
+                },
+                "distance_reference": "specimen_equivalent_diameter",
+                "near_distance_fraction": 0.02,
+                "major_component": {
+                    "minimum_fraction_of_c": 0.10,
+                    "minimum_pixels_at_1024": 24,
+                    "minimum_pixels_floor": 8,
+                    "maximum_gap_fraction": 0.035,
+                },
+                "overlap": {
+                    "minimum_c_overlap_fraction": 0.10,
+                    "minimum_c_near_surface_fraction": 0.60,
+                    "maximum_c_overlap_fraction": 0.85,
+                    "maximum_overlap_exemption_surface_fraction": 0.70,
+                },
+                "adjacent": {
+                    "maximum_c_overlap_fraction": 0.35,
+                    "maximum_minimum_gap_fraction": 0.01,
+                    "minimum_c_near_surface_fraction": 0.30,
+                },
             },
         )
         self.assertEqual(
@@ -277,6 +313,218 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
             },
         )
         validate_config(config)
+
+    def test_decomposed_c_surface_relation_contract_is_exact(self) -> None:
+        for value in (None, [], "invalid"):
+            config = self._retention_config()
+            config["synthesis"]["label_consistency"][
+                "decomposed_c_surface_relation"
+            ] = value
+            with self.subTest(value=value), self.assertRaises(ConfigurationError):
+                validate_config(config)
+
+        for mutation in ("missing", "extra"):
+            config = self._retention_config()
+            relation = config["synthesis"]["label_consistency"][
+                "decomposed_c_surface_relation"
+            ]
+            if mutation == "missing":
+                relation.pop("distance_reference")
+            else:
+                relation["unexpected"] = True
+            with self.subTest(mutation=mutation), self.assertRaises(
+                ConfigurationError
+            ):
+                validate_config(config)
+
+        for key, value in (
+            ("policy_id", "unsupported"),
+            ("distance_reference", "output_diagonal"),
+        ):
+            config = self._retention_config()
+            config["synthesis"]["label_consistency"][
+                "decomposed_c_surface_relation"
+            ][key] = value
+            with self.subTest(key=key), self.assertRaises(ConfigurationError):
+                validate_config(config)
+
+        for section in ("major_component", "overlap", "adjacent"):
+            for mutation in ("missing", "extra"):
+                config = self._retention_config()
+                nested = config["synthesis"]["label_consistency"][
+                    "decomposed_c_surface_relation"
+                ][section]
+                if mutation == "missing":
+                    nested.pop(next(iter(nested)))
+                else:
+                    nested["unexpected"] = True
+                with (
+                    self.subTest(section=section, mutation=mutation),
+                    self.assertRaises(ConfigurationError),
+                ):
+                    validate_config(config)
+
+    def test_decomposed_c_surface_relation_mode_probabilities_are_validated(
+        self,
+    ) -> None:
+        modes = ("overlap", "adjacent", "independent")
+        for selected_mode in modes:
+            config = self._retention_config()
+            config["synthesis"]["label_consistency"][
+                "decomposed_c_surface_relation"
+            ]["mode_probabilities"] = {
+                mode: float(mode == selected_mode) for mode in modes
+            }
+            with self.subTest(valid_mode=selected_mode):
+                validate_config(config)
+
+        for mutation in ("missing", "extra", "not_mapping"):
+            config = self._retention_config()
+            relation = config["synthesis"]["label_consistency"][
+                "decomposed_c_surface_relation"
+            ]
+            probabilities = relation["mode_probabilities"]
+            if mutation == "missing":
+                probabilities.pop("independent")
+            elif mutation == "extra":
+                probabilities["unexpected"] = 0.0
+            else:
+                relation["mode_probabilities"] = [1.0]
+            with self.subTest(mutation=mutation), self.assertRaises(
+                ConfigurationError
+            ):
+                validate_config(config)
+
+        for value in (
+            -0.1,
+            True,
+            False,
+            float("nan"),
+            float("inf"),
+            "0.55",
+            None,
+        ):
+            config = self._retention_config()
+            config["synthesis"]["label_consistency"][
+                "decomposed_c_surface_relation"
+            ]["mode_probabilities"]["overlap"] = value
+            with self.subTest(value=value), self.assertRaises(ConfigurationError):
+                validate_config(config)
+
+        config = self._retention_config()
+        config["synthesis"]["label_consistency"][
+            "decomposed_c_surface_relation"
+        ]["mode_probabilities"] = {
+            "overlap": 0.50,
+            "adjacent": 0.25,
+            "independent": 0.20,
+        }
+        with self.assertRaisesRegex(ConfigurationError, "must sum to 1"):
+            validate_config(config)
+
+    def test_decomposed_c_surface_relation_geometry_bounds_are_validated(
+        self,
+    ) -> None:
+        for value in (0.01, 0.10):
+            config = self._retention_config()
+            relation = config["synthesis"]["label_consistency"][
+                "decomposed_c_surface_relation"
+            ]
+            relation["near_distance_fraction"] = value
+            relation["adjacent"]["maximum_minimum_gap_fraction"] = value
+            with self.subTest(valid_near_distance=value):
+                validate_config(config)
+
+        bounded_fraction_cases = (
+            ("major_component", "minimum_fraction_of_c", False),
+            ("overlap", "minimum_c_overlap_fraction", True),
+            ("overlap", "minimum_c_near_surface_fraction", True),
+            ("overlap", "maximum_c_overlap_fraction", True),
+            (
+                "overlap",
+                "maximum_overlap_exemption_surface_fraction",
+                True,
+            ),
+            ("adjacent", "maximum_c_overlap_fraction", True),
+            ("adjacent", "minimum_c_near_surface_fraction", True),
+        )
+        for section, key, zero_allowed in bounded_fraction_cases:
+            invalid_values = [
+                -0.01,
+                1.01,
+                True,
+                float("nan"),
+                float("inf"),
+                "0.5",
+            ]
+            if not zero_allowed:
+                invalid_values.append(0.0)
+            for value in invalid_values:
+                config = self._retention_config()
+                config["synthesis"]["label_consistency"][
+                    "decomposed_c_surface_relation"
+                ][section][key] = value
+                with (
+                    self.subTest(section=section, key=key, value=value),
+                    self.assertRaises(ConfigurationError),
+                ):
+                    validate_config(config)
+
+        for key in ("minimum_pixels_at_1024", "minimum_pixels_floor"):
+            for value in (0, -1, 1.5, True, float("inf"), "invalid"):
+                config = self._retention_config()
+                config["synthesis"]["label_consistency"][
+                    "decomposed_c_surface_relation"
+                ]["major_component"][key] = value
+                with self.subTest(key=key, value=value), self.assertRaises(
+                    ConfigurationError
+                ):
+                    validate_config(config)
+
+        config = self._retention_config()
+        config["synthesis"]["label_consistency"][
+            "decomposed_c_surface_relation"
+        ]["major_component"]["minimum_pixels_floor"] = 25
+        with self.assertRaisesRegex(ConfigurationError, "floor cannot exceed"):
+            validate_config(config)
+
+        for section, key, maximum in (
+            ("root", "near_distance_fraction", 0.10),
+            ("major_component", "maximum_gap_fraction", 0.10),
+        ):
+            for value in (0.0, -0.01, maximum + 0.001, True, float("nan"), "0.02"):
+                config = self._retention_config()
+                relation = config["synthesis"]["label_consistency"][
+                    "decomposed_c_surface_relation"
+                ]
+                if section == "root":
+                    relation[key] = value
+                else:
+                    relation[section][key] = value
+                with (
+                    self.subTest(section=section, key=key, value=value),
+                    self.assertRaises(ConfigurationError),
+                ):
+                    validate_config(config)
+
+        config = self._retention_config()
+        overlap = config["synthesis"]["label_consistency"][
+            "decomposed_c_surface_relation"
+        ]["overlap"]
+        overlap["minimum_c_overlap_fraction"] = 0.90
+        overlap["maximum_c_overlap_fraction"] = 0.80
+        with self.assertRaisesRegex(ConfigurationError, "bounds must be ordered"):
+            validate_config(config)
+
+        for value in (0.0, -0.01, 0.021, True, float("nan"), "0.01"):
+            config = self._retention_config()
+            config["synthesis"]["label_consistency"][
+                "decomposed_c_surface_relation"
+            ]["adjacent"]["maximum_minimum_gap_fraction"] = value
+            with self.subTest(adjacent_gap=value), self.assertRaises(
+                ConfigurationError
+            ):
+                validate_config(config)
 
     def test_local_c_factor_patch_geometry_contract_is_exact(self) -> None:
         mutations = {
@@ -699,7 +947,7 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
             ):
                 validate_config(config)
 
-    def test_surface_area_periphery_and_coupling_controls_are_bounded(self) -> None:
+    def test_legacy_surface_area_and_periphery_controls_are_locked(self) -> None:
         scalar_cases = (
             (
                 "surface_target_minimum_center_distance_fraction",
@@ -712,10 +960,6 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
             (
                 "surface_target_periphery_band_fraction",
                 (0.0, -0.1, 0.5, True, float("nan"), "0.25"),
-            ),
-            (
-                "c_surface_spatial_coupling_probability",
-                (-0.1, 1.1, True, float("nan"), "0.6"),
             ),
         )
         for key, invalid_values in scalar_cases:
@@ -736,25 +980,6 @@ class SynthesisConsistencyConfigurationTests(unittest.TestCase):
             with self.subTest(roi_floor=value), self.assertRaises(
                 ConfigurationError
             ):
-                validate_config(config)
-
-        invalid_ranges = (
-            (0.1, 0.2),
-            [0.1],
-            [0.1, 0.2, 0.3],
-            [-0.1, 0.2],
-            [0.2, 1.1],
-            [0.3, 0.2],
-            [True, 0.2],
-            [0.1, float("nan")],
-            ["0.1", 0.2],
-        )
-        for value in invalid_ranges:
-            config = self._retention_config()
-            config["synthesis"]["retention_targets"][
-                "c_surface_spatial_coupling_distance_fraction"
-            ] = value
-            with self.subTest(value=value), self.assertRaises(ConfigurationError):
                 validate_config(config)
 
     def test_surface_profiles_use_one_atlas_and_at_most_one_local_c(self) -> None:

@@ -223,6 +223,9 @@ class SampleRecipe:
     retention_target: RetentionTarget = _NO_INJECTION_RETENTION_TARGET
     surface_periphery_slot_count: int = 0
     c_surface_spatial_coupling_applied: bool = False
+    c_surface_spatial_relation_policy_id: str = "not_applicable"
+    c_surface_spatial_relation_mode: str = "not_applicable"
+    c_surface_spatial_relation_seed: int = 0
     background_schedule: str = ""
     background_schedule_round: int = 0
     background_schedule_position: int = 0
@@ -2118,45 +2121,6 @@ class RecipeSampler:
             f"SPECIMEN_ROI_CENTER_SAMPLING_EXHAUSTED: {sample_id}/{band}"
         )
 
-    def _sample_coupled_center(
-        self,
-        rng: np.random.Generator,
-        sample_id: str,
-        anchor: tuple[float, float],
-    ) -> tuple[float, float]:
-        distance_low, distance_high = map(
-            float,
-            self.retention_config[
-                "c_surface_spatial_coupling_distance_fraction"
-            ],
-        )
-        provided = self._specimen_geometry(sample_id)
-        if provided is None:
-            low, high = map(float, self.synthesis["center_fraction"])
-            for _ in range(128):
-                angle = float(rng.uniform(0.0, 2.0 * np.pi))
-                distance = float(rng.uniform(distance_low, distance_high))
-                candidate = (
-                    anchor[0] + np.cos(angle) * distance,
-                    anchor[1] + np.sin(angle) * distance,
-                )
-                if low <= candidate[0] <= high and low <= candidate[1] <= high:
-                    return float(candidate[0]), float(candidate[1])
-            return anchor
-        mask, _ = provided
-        height, width = mask.shape
-        anchor_x = anchor[0] * max(width - 1, 1)
-        anchor_y = anchor[1] * max(height - 1, 1)
-        reference = float(min(height, width) - 1)
-        for _ in range(128):
-            angle = float(rng.uniform(0.0, 2.0 * np.pi))
-            distance = float(rng.uniform(distance_low, distance_high)) * reference
-            x = int(round(anchor_x + np.cos(angle) * distance))
-            y = int(round(anchor_y + np.sin(angle) * distance))
-            if 0 <= x < width and 0 <= y < height and mask[y, x]:
-                return x / max(width - 1, 1), y / max(height - 1, 1)
-        return anchor
-
     def _sample_separated_surface_center(
         self,
         rng: np.random.Generator,
@@ -2253,6 +2217,36 @@ class RecipeSampler:
                 f"{synthetic_id}/{retention_target.profile}/"
                 f"{len(selected_assets)}/{retention_target.placement_count}"
             )
+        c_surface_relation_policy = self.synthesis["label_consistency"][
+            "decomposed_c_surface_relation"
+        ]
+        c_surface_spatial_relation_seed = derive_seed(
+            self.run_seed,
+            sampling_id,
+            "decomposed_c_surface_relation",
+        )
+        c_surface_spatial_relation_mode = "not_applicable"
+        if _uses_decomposed_c_surface_pair(
+            retention_target.profile,
+            retention_target.required_factors,
+        ):
+            relation_rng = np.random.default_rng(
+                c_surface_spatial_relation_seed
+            )
+            relation_modes = ("overlap", "adjacent", "independent")
+            relation_probabilities = np.asarray(
+                [
+                    c_surface_relation_policy["mode_probabilities"][mode]
+                    for mode in relation_modes
+                ],
+                dtype=np.float64,
+            )
+            c_surface_spatial_relation_mode = str(
+                relation_rng.choice(
+                    relation_modes,
+                    p=relation_probabilities,
+                )
+            )
         min_scale, max_scale = map(float, self.synthesis["placement_scale_fraction"])
         min_rotation, max_rotation = map(float, self.synthesis["rotation_degrees"])
         min_strength, max_strength = map(float, self.synthesis["residual_strength"])
@@ -2343,28 +2337,9 @@ class RecipeSampler:
                         local_roi_size,
                     )
                 placement_roi_sizes.append(local_roi_size)
-        c_surface_spatial_coupling_applied = bool(
-            retention_target.profile == "C_WITH_SURFACE"
-            and surface_centers
-            and composition_rng.random()
-            < float(
-                self.retention_config[
-                    "c_surface_spatial_coupling_probability"
-                ]
-            )
+        c_surface_spatial_coupling_applied = (
+            c_surface_spatial_relation_mode in {"overlap", "adjacent"}
         )
-        if c_surface_spatial_coupling_applied:
-            c_index = next(
-                index
-                for index, (_, target_factor) in enumerate(selected_assets)
-                if target_factor == "C"
-            )
-            anchor = surface_centers[
-                int(composition_rng.integers(0, len(surface_centers)))
-            ]
-            placement_centers[c_index] = self._sample_coupled_center(
-                composition_rng, background.sample_id, anchor
-            )
         placements_list: list[PlacementRecipe] = []
         for z_order, (asset, target_factor) in enumerate(selected_assets):
             center_x, center_y = placement_centers[z_order]
@@ -2462,6 +2437,19 @@ class RecipeSampler:
             surface_periphery_slot_count=surface_periphery_slot_count,
             c_surface_spatial_coupling_applied=(
                 c_surface_spatial_coupling_applied
+            ),
+            c_surface_spatial_relation_policy_id=str(
+                c_surface_relation_policy["policy_id"]
+                if c_surface_spatial_relation_mode != "not_applicable"
+                else "not_applicable"
+            ),
+            c_surface_spatial_relation_mode=(
+                c_surface_spatial_relation_mode
+            ),
+            c_surface_spatial_relation_seed=(
+                c_surface_spatial_relation_seed
+                if c_surface_spatial_relation_mode != "not_applicable"
+                else 0
             ),
             background_schedule=self.background_schedule,
             background_schedule_round=background_round,
