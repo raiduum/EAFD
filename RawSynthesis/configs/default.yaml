@@ -53,7 +53,7 @@ synthesis:
   output_height: 1024
   output_width: 1024
   background_schedule: round_robin_v1
-  samples_per_background: 1000
+  samples_per_background: 10
   max_injected_assets: 2
   avoid_self_donor: true
   recipe_probabilities:
