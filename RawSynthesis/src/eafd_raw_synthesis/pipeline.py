@@ -5,6 +5,7 @@ import copy
 from dataclasses import replace
 import math
 from pathlib import Path
+import sys
 from typing import Any, Iterable, Sequence
 
 import cv2
@@ -1889,8 +1890,10 @@ def _propose_actual_surface_boundary_c_translations(
         "decomposed_c_surface_relation"
     ]
     policy_id = str(policy["proposal_policy_id"])
+    mode = recipe.c_surface_spatial_relation_mode
     diagnostic: dict[str, Any] = {
         "policy_id": policy_id,
+        "relation_mode": mode,
         "reference": (
             "actual_retained_injected_C_vs_actual_retained_injected_"
             "F_union_G_union_D"
@@ -1914,15 +1917,15 @@ def _propose_actual_surface_boundary_c_translations(
     relation = result.get("retained_decomposed_c_surface_relation")
     if (
         not _decomposed_c_surface_relation_is_applicable(recipe)
-        or recipe.c_surface_spatial_relation_mode != "adjacent"
+        or mode not in {"adjacent", "overlap"}
         or not isinstance(relation, dict)
         or relation.get("applicable") is not True
-        or relation.get("mode") != "adjacent"
+        or relation.get("mode") != mode
         or relation.get("policy_id")
         != recipe.c_surface_spatial_relation_policy_id
         or relation.get("accepted") is True
     ):
-        diagnostic["not_applied_reason"] = "candidate_not_adjacent_relation_failure"
+        diagnostic["not_applied_reason"] = "candidate_not_coupled_relation_failure"
         return (), diagnostic
 
     c_slots = [
@@ -2025,15 +2028,23 @@ def _propose_actual_surface_boundary_c_translations(
     overlap_counts = matched_counts(surface_mask)
     near_counts = matched_counts(near_surface & specimen)
     visibility_core_counts = matched_counts(recipient_visibility_core)
-    adjacent_policy = policy["adjacent"]
+    mode_policy = policy[mode]
     maximum_overlap = float(
-        adjacent_policy["maximum_c_overlap_fraction"]
+        mode_policy["maximum_c_overlap_fraction"]
     )
+    minimum_overlap = 0.0
+    if mode == "overlap":
+        minimum_overlap = float(mode_policy["minimum_c_overlap_fraction"])
+        if np.count_nonzero(surface_mask) / specimen_pixel_count >= float(
+            mode_policy["maximum_overlap_exemption_surface_fraction"]
+        ):
+            maximum_overlap = 1.0
     minimum_near = float(
-        adjacent_policy["minimum_c_near_surface_fraction"]
+        mode_policy["minimum_c_near_surface_fraction"]
     )
     valid = (
         (specimen_counts == c_pixel_count)
+        & (overlap_counts >= math.ceil(minimum_overlap * c_pixel_count))
         & (overlap_counts <= math.floor(maximum_overlap * c_pixel_count))
         & (near_counts >= math.ceil(minimum_near * c_pixel_count))
     )
@@ -2100,9 +2111,10 @@ def _propose_actual_surface_boundary_c_translations(
         >= major_component_pixel_threshold
     )
     template_component_ids = component_labels[template_ys, template_xs]
-    maximum_minimum_gap = float(
-        adjacent_policy["maximum_minimum_gap_fraction"]
-    ) * equivalent_diameter
+    maximum_minimum_gap = (
+        float(mode_policy["maximum_minimum_gap_fraction"]) * equivalent_diameter
+        if mode == "adjacent" else math.inf
+    )
     maximum_major_gap = float(
         component_policy["maximum_gap_fraction"]
     ) * equivalent_diameter
@@ -2207,6 +2219,7 @@ def _propose_actual_surface_boundary_c_translations(
         placements[c_slot] = replacement
         proposal_diagnostic = {
             "policy_id": policy_id,
+            "relation_mode": mode,
             "reference": diagnostic["reference"],
             "applied": True,
             "proposal_rank": len(proposals) + 1,
@@ -2332,6 +2345,10 @@ def _resolve_label_consistent_batch(
     attempt_histories_by_position: list[list[dict[str, Any]]] = [
         [] for _ in indices
     ]
+    # Store recipes only, never full image tensors. Revisit at most eight
+    # otherwise valid overlap candidates only after the ordinary retry loop
+    # would fail. Every index previously accepted keeps its original result.
+    overlap_candidates: list[list[SampleRecipe]] = [[] for _ in indices]
     sampler_synthesis = getattr(sampler, "synthesis", {})
     retry_recovery = (
         sampler_synthesis.get("label_consistency", {}).get(
@@ -2389,6 +2406,72 @@ def _resolve_label_consistent_batch(
             )
         attempt_histories_by_position[original_position].append(status)
 
+    def recover_exhausted_overlap(original_position: int) -> bool:
+        for candidate in overlap_candidates[original_position]:
+            replay = _result_at(_compose_batch(
+                [candidate], backgrounds=backgrounds, compositor=compositor,
+            ), 0)
+            replay_accepted, replay_status = _inject_result_acceptance(
+                candidate, replay
+            )
+            append_attempt_history(
+                original_position, candidate, replay_status,
+                composition_accepted=replay_accepted,
+                proposal_phase="exhausted_overlap_candidate_replay",
+            )
+            if replay_accepted:
+                proposals = ()
+                accepted_recipe, accepted_result = candidate, replay
+                accepted_guidance = None
+            else:
+                if not _passes_all_non_relation_inject_gates(replay_status):
+                    continue
+                proposals, search = _propose_actual_surface_boundary_c_translations(
+                    candidate, replay, config=compositor.config,
+                )
+                attempt_histories_by_position[original_position][-1][
+                    "actual_surface_boundary_c_translation"
+                ] = search
+                accepted_recipe = accepted_result = accepted_guidance = None
+            for rank, (proposed, guidance) in enumerate(proposals, start=1):
+                proposed_result = _result_at(_compose_batch(
+                    [proposed], backgrounds=backgrounds, compositor=compositor,
+                ), 0)
+                accepted, status = _inject_result_acceptance(proposed, proposed_result)
+                evaluated_guidance = {
+                    **guidance,
+                    "full_recomposition_evaluation_rank": rank,
+                    "full_recomposition_accepted": accepted,
+                }
+                append_attempt_history(
+                    original_position, proposed, status,
+                    composition_accepted=accepted,
+                    proposal_phase="actual_retained_surface_boundary_guided",
+                    boundary_guidance=evaluated_guidance,
+                )
+                if accepted:
+                    accepted_recipe, accepted_result = proposed, proposed_result
+                    accepted_guidance = evaluated_guidance
+                    break
+            if accepted_result is not None:
+                accepted_result = dict(accepted_result)
+                accepted_result["label_consistency_attempt_history"] = tuple(
+                    attempt_histories_by_position[original_position]
+                )
+                if accepted_guidance is not None:
+                    accepted_result["actual_surface_boundary_c_translation"] = accepted_guidance
+                accepted_result["exhausted_overlap_recovery"] = {
+                    "policy_id": "exhausted_overlap_valid_candidate_translation_v1",
+                    "ordinary_recipe_attempts_evaluated": max_inject_attempts,
+                    "source_recipe_attempt": candidate.attempt,
+                    "maximum_candidate_replays": 8,
+                    "maximum_full_recompositions_per_candidate": 8,
+                }
+                recipes_by_position[original_position] = accepted_recipe
+                results_by_position[original_position] = accepted_result
+                return True
+        return False
+
     while pending:
         pending_recipes = [
             recipes_by_position[position] for position in pending
@@ -2435,6 +2518,14 @@ def _resolve_label_consistent_batch(
                 )
                 results_by_position[original_position] = accepted_result
                 continue
+
+            if (
+                recipe.c_surface_spatial_relation_mode == "overlap"
+                and acceptance is not None
+                and _passes_all_non_relation_inject_gates(acceptance)
+                and len(overlap_candidates[original_position]) < 8
+            ):
+                overlap_candidates[original_position].append(recipe)
 
             if (
                 acceptance is not None
@@ -2517,6 +2608,8 @@ def _resolve_label_consistent_batch(
 
             next_attempt = int(recipe.attempt) + 1
             if next_attempt >= max_inject_attempts:
+                if recover_exhausted_overlap(original_position):
+                    continue
                 scoring = result["scoring"]
                 if acceptance is None:  # pragma: no cover
                     _, acceptance = _inject_result_acceptance(recipe, result)
@@ -2659,10 +2752,12 @@ def _resolve_label_consistent_batch(
                         max(postseal_support_fractions, default=None)
                     ),
                 }
-                raise InputContractError(
+                error = InputContractError(
                     "INJECT_RETRY_EXHAUSTED: "
                     + str(diagnostic)
                 )
+                error.diagnostics = diagnostic
+                raise error
             recipes_by_position[original_position] = sampler.sample(
                 indices[original_position],
                 attempt=next_attempt,
@@ -2863,6 +2958,7 @@ def generate_dataset(
     retry_recovery_accepted_by_profile: Counter[str] = Counter()
     boundary_c_translation_evaluation_count = 0
     boundary_c_translation_accepted_count = 0
+    exhausted_overlap_recovery_count = 0
     retention_target_profile_counts: Counter[str] = Counter()
     retention_target_surface_factor_counts: Counter[str] = Counter()
     retention_target_pattern_counts: Counter[str] = Counter()
@@ -2946,1126 +3042,1187 @@ def generate_dataset(
     luminance_effect_applied_count = 0
     luminance_active_pixels = 0
     batch_size = int(config["synthesis"]["batch_size"])
+    execution_provenance = {
+        "python_executable": sys.executable,
+        "python_version": sys.version,
+        "torch_version": str(compositor.torch.__version__),
+        "device": str(compositor.device),
+        "source_sha256": {
+            path.name: sha256_file(path)
+            for path in sorted(Path(__file__).parent.glob("*.py"))
+        },
+        "overlap_recovery_implementation": "exhausted_overlap_valid_candidate_translation_v1",
+    }
+    run_context = {
+        "schema_version": "eafd.synthesis_run_context.v1",
+        "start_index": start_index,
+        "stop_index_exclusive": stop,
+        "run_config": config,
+        "run_config_fingerprint": stable_digest(config),
+        "background_manifest_sha256": background_manifest_sha256,
+        "donor_banks": donor_banks,
+        "recipe_config_fingerprint": recipe_config_fingerprint,
+        "composition_recipe_config_fingerprint": composition_recipe_config_fingerprint,
+        "execution_provenance": execution_provenance,
+    }
+    writer = AsyncRunWriter(
+        output_root,
+        workers=int(config["synthesis"]["writer_workers"]),
+        image_format=str(config["synthesis"]["output_image_format"]),
+        mask_polarity=str(config["synthesis"]["output_mask_polarity"]),
+        run_context=run_context,
+    )
 
-    for batch_start in range(start_index, stop, batch_size):
-        indices = list(range(batch_start, min(stop, batch_start + batch_size)))
-        try:
-            recipes, resolved_results = _resolve_label_consistent_batch(
-                indices,
-                sampler=sampler,
-                backgrounds=backgrounds,
-                compositor=compositor,
-                max_inject_attempts=maximum_inject_attempts,
-            )
-        except BaseException:
-            if writer is not None:
-                writer.abort()
-            raise
-        for position, synthetic_index in enumerate(indices):
-            recipe = recipes[position]
-            result = resolved_results[position]
-            scoring = result["scoring"]
-            gated_visible_contributor_scores = result[
-                "visible_source_factor_scores"
-            ]
-            luminance_metadata = result["local_luminance_auxiliary"]
-            luminance_mode_counts[
-                str(luminance_metadata["resolved_mode"])
-            ] += 1
-            luminance_selected_reinforcement_count += int(
-                bool(luminance_metadata["selected_for_reinforcement"])
-            )
-            luminance_effect_applied_count += int(
-                bool(luminance_metadata["effect_applied"])
-            )
-            luminance_active_pixels += int(
-                luminance_metadata["active_pixel_count"]
-            )
-            clip_metadata = luminance_metadata.get(
-                "retained_eafd_appearance_clip", {}
-            )
-            clipped_count = int(clip_metadata.get("clipped_pixel_count", 0))
-            clipped_unretained_injected_pixel_count += clipped_count
-            preseal_count = int(
-                clip_metadata.get(
-                    "post_observation_preseal_outside_retained_eafd_pixel_count",
-                    0,
+    indices: list[int] = []
+    try:
+        for batch_start in range(start_index, stop, batch_size):
+            indices = list(range(batch_start, min(stop, batch_start + batch_size)))
+            try:
+                recipes, resolved_results = _resolve_label_consistent_batch(
+                    indices,
+                    sampler=sampler,
+                    backgrounds=backgrounds,
+                    compositor=compositor,
+                    max_inject_attempts=maximum_inject_attempts,
                 )
-            )
-            postseal_count = int(
-                clip_metadata.get(
-                    "post_observation_postseal_outside_retained_eafd_pixel_count",
-                    0,
+            except BaseException as error:
+                writer.abort(error=error, context={
+                    "stage": "composition", "batch_indices": indices,
+                })
+                raise
+            for position, synthetic_index in enumerate(indices):
+                recipe = recipes[position]
+                result = resolved_results[position]
+                scoring = result["scoring"]
+                gated_visible_contributor_scores = result[
+                    "visible_source_factor_scores"
+                ]
+                luminance_metadata = result["local_luminance_auxiliary"]
+                luminance_mode_counts[
+                    str(luminance_metadata["resolved_mode"])
+                ] += 1
+                luminance_selected_reinforcement_count += int(
+                    bool(luminance_metadata["selected_for_reinforcement"])
                 )
-            )
-            post_observation_preseal_outside_pixel_count += preseal_count
-            post_observation_postseal_outside_pixel_count += postseal_count
-            if postseal_count:
-                raise InputContractError(
-                    "POST_OBSERVATION_EAFD_SEAL_FAILED: "
-                    f"{recipe.synthetic_id}/{postseal_count}"
+                luminance_effect_applied_count += int(
+                    bool(luminance_metadata["effect_applied"])
                 )
-            support_pixels = int(luminance_metadata["support_pixel_count"])
-            luminance_support_pixels += support_pixels
-            luminance_added_delta_sum += (
-                float(luminance_metadata["realized_added_delta_lstar_mean"])
-                * support_pixels
-            )
-            luminance_added_delta_max = max(
-                luminance_added_delta_max,
-                float(luminance_metadata["realized_added_delta_lstar_max"]),
-            )
-            luminance_headroom_limited_pixels += int(
-                luminance_metadata["headroom_limited_pixel_count"]
-            )
-            eafd_level = scoring["eafd_level"]
-            level_counts[eafd_level or "omitted_below_0.25"] += 1
-            attempt_history = tuple(
-                result.get("label_consistency_attempt_history", ())
-            )
-            sample_composition_evaluations = len(attempt_history)
-            sample_rejected_composition_evaluations = sum(
-                attempt_status.get("composition_accepted") is False
-                for attempt_status in attempt_history
-            )
-            sample_accepted_composition_evaluations = sum(
-                attempt_status.get("composition_accepted") is True
-                for attempt_status in attempt_history
-            )
-            if (
-                sample_composition_evaluations < 1
-                or sample_accepted_composition_evaluations != 1
-                or sample_rejected_composition_evaluations
-                != sample_composition_evaluations - 1
-            ):  # pragma: no cover - resolver owns this contract
-                raise RuntimeError(
-                    "accepted composition history is inconsistent: "
-                    f"{recipe.synthetic_id}"
+                luminance_active_pixels += int(
+                    luminance_metadata["active_pixel_count"]
                 )
-            composition_evaluation_count += sample_composition_evaluations
-            rejected_composition_evaluation_count += (
-                sample_rejected_composition_evaluations
-            )
-            sample_boundary_c_translation_evaluations = sum(
-                attempt_status.get("proposal_phase")
-                == "actual_retained_surface_boundary_guided"
-                for attempt_status in attempt_history
-            )
-            boundary_c_translation_evaluation_count += (
-                sample_boundary_c_translation_evaluations
-            )
-            accepted_boundary_c_translation = result.get(
-                "actual_surface_boundary_c_translation"
-            )
-            boundary_c_translation_accepted = bool(
-                isinstance(accepted_boundary_c_translation, dict)
-                and accepted_boundary_c_translation.get("applied") is True
-            )
-            boundary_c_translation_accepted_count += int(
-                boundary_c_translation_accepted
-            )
-            sample_appearance_rejection_counts: Counter[str] = Counter()
-            sample_surface_geometry_rejection_counts: Counter[str] = Counter()
-            sample_c_surface_relation_rejection_counts: Counter[str] = (
-                Counter()
-            )
-            sample_native_c_geometry_support_rejection_counts: Counter[
-                str
-            ] = Counter()
-            for attempt_status in attempt_history:
-                for diagnostic in attempt_status.get(
-                    "native_c_geometry_support", ()
-                ) or ():
-                    if not isinstance(diagnostic, dict) or (
-                        diagnostic.get("applicable") is not True
-                    ):
+                clip_metadata = luminance_metadata.get(
+                    "retained_eafd_appearance_clip", {}
+                )
+                clipped_count = int(clip_metadata.get("clipped_pixel_count", 0))
+                clipped_unretained_injected_pixel_count += clipped_count
+                preseal_count = int(
+                    clip_metadata.get(
+                        "post_observation_preseal_outside_retained_eafd_pixel_count",
+                        0,
+                    )
+                )
+                postseal_count = int(
+                    clip_metadata.get(
+                        "post_observation_postseal_outside_retained_eafd_pixel_count",
+                        0,
+                    )
+                )
+                post_observation_preseal_outside_pixel_count += preseal_count
+                post_observation_postseal_outside_pixel_count += postseal_count
+                if postseal_count:
+                    raise InputContractError(
+                        "POST_OBSERVATION_EAFD_SEAL_FAILED: "
+                        f"{recipe.synthetic_id}/{postseal_count}"
+                    )
+                support_pixels = int(luminance_metadata["support_pixel_count"])
+                luminance_support_pixels += support_pixels
+                luminance_added_delta_sum += (
+                    float(luminance_metadata["realized_added_delta_lstar_mean"])
+                    * support_pixels
+                )
+                luminance_added_delta_max = max(
+                    luminance_added_delta_max,
+                    float(luminance_metadata["realized_added_delta_lstar_max"]),
+                )
+                luminance_headroom_limited_pixels += int(
+                    luminance_metadata["headroom_limited_pixel_count"]
+                )
+                eafd_level = scoring["eafd_level"]
+                level_counts[eafd_level or "omitted_below_0.25"] += 1
+                attempt_history = tuple(
+                    result.get("label_consistency_attempt_history", ())
+                )
+                sample_composition_evaluations = len(attempt_history)
+                sample_rejected_recipe_attempts = sum(
+                    status.get("proposal_phase") == "sampled"
+                    and status.get("composition_accepted") is False
+                    for status in attempt_history
+                )
+                sample_recipe_attempts = max(
+                    (int(status["attempt"]) for status in attempt_history),
+                    default=int(recipe.attempt),
+                ) + 1
+                exhausted_overlap_recovery_count += int(
+                    result.get("exhausted_overlap_recovery") is not None
+                )
+                sample_rejected_composition_evaluations = sum(
+                    attempt_status.get("composition_accepted") is False
+                    for attempt_status in attempt_history
+                )
+                sample_accepted_composition_evaluations = sum(
+                    attempt_status.get("composition_accepted") is True
+                    for attempt_status in attempt_history
+                )
+                if (
+                    sample_composition_evaluations < 1
+                    or sample_accepted_composition_evaluations != 1
+                    or sample_rejected_composition_evaluations
+                    != sample_composition_evaluations - 1
+                ):  # pragma: no cover - resolver owns this contract
+                    raise RuntimeError(
+                        "accepted composition history is inconsistent: "
+                        f"{recipe.synthetic_id}"
+                    )
+                composition_evaluation_count += sample_composition_evaluations
+                rejected_composition_evaluation_count += (
+                    sample_rejected_composition_evaluations
+                )
+                sample_boundary_c_translation_evaluations = sum(
+                    attempt_status.get("proposal_phase")
+                    == "actual_retained_surface_boundary_guided"
+                    for attempt_status in attempt_history
+                )
+                boundary_c_translation_evaluation_count += (
+                    sample_boundary_c_translation_evaluations
+                )
+                accepted_boundary_c_translation = result.get(
+                    "actual_surface_boundary_c_translation"
+                )
+                boundary_c_translation_accepted = bool(
+                    isinstance(accepted_boundary_c_translation, dict)
+                    and accepted_boundary_c_translation.get("applied") is True
+                )
+                boundary_c_translation_accepted_count += int(
+                    boundary_c_translation_accepted
+                )
+                sample_appearance_rejection_counts: Counter[str] = Counter()
+                sample_surface_geometry_rejection_counts: Counter[str] = Counter()
+                sample_c_surface_relation_rejection_counts: Counter[str] = (
+                    Counter()
+                )
+                sample_native_c_geometry_support_rejection_counts: Counter[
+                    str
+                ] = Counter()
+                for attempt_status in attempt_history:
+                    for diagnostic in attempt_status.get(
+                        "native_c_geometry_support", ()
+                    ) or ():
+                        if not isinstance(diagnostic, dict) or (
+                            diagnostic.get("applicable") is not True
+                        ):
+                            continue
+                        native_c_geometry_support_candidate_count += 1
+                        if diagnostic.get("cleared_for_retry") is True:
+                            native_c_geometry_support_clear_retry_count += 1
+                        outside_fraction = diagnostic.get(
+                            "outside_support_fraction"
+                        )
+                        if isinstance(outside_fraction, (int, float)) and not (
+                            isinstance(outside_fraction, bool)
+                        ) and math.isfinite(float(outside_fraction)):
+                            native_c_geometry_support_outside_fractions.append(
+                                float(outside_fraction)
+                            )
+                    if attempt_status.get("retention_target_satisfied") is True:
                         continue
-                    native_c_geometry_support_candidate_count += 1
-                    if diagnostic.get("cleared_for_retry") is True:
-                        native_c_geometry_support_clear_retry_count += 1
-                    outside_fraction = diagnostic.get(
-                        "outside_support_fraction"
-                    )
-                    if isinstance(outside_fraction, (int, float)) and not (
-                        isinstance(outside_fraction, bool)
-                    ) and math.isfinite(float(outside_fraction)):
-                        native_c_geometry_support_outside_fractions.append(
-                            float(outside_fraction)
-                        )
-                if attempt_status.get("retention_target_satisfied") is True:
-                    continue
-                for reason in attempt_status.get(
-                    "appearance_failure_reasons", ()
-                ):
-                    sample_appearance_rejection_counts[str(reason)] += 1
-                    appearance_support_rejection_counts[str(reason)] += 1
-                for reason in attempt_status.get(
-                    "surface_geometry_failure_reasons", ()
-                ):
-                    sample_surface_geometry_rejection_counts[str(reason)] += 1
-                    surface_geometry_rejection_counts[str(reason)] += 1
-                for reason in attempt_status.get(
-                    "c_surface_relation_failure_reasons", ()
-                ):
-                    sample_c_surface_relation_rejection_counts[
-                        str(reason)
-                    ] += 1
-                    c_surface_relation_rejection_counts[str(reason)] += 1
-                for reason in attempt_status.get(
-                    "native_c_geometry_support_failure_reasons", ()
-                ):
-                    sample_native_c_geometry_support_rejection_counts[
-                        str(reason)
-                    ] += 1
-                    native_c_geometry_support_rejection_counts[
-                        str(reason)
-                    ] += 1
-            appearance_support = result[
-                "preobservation_appearance_support"
-            ]
-            postseal_appearance_support = clip_metadata.get(
-                "recipient_surface_boundary_feather"
-            )
-            if not isinstance(postseal_appearance_support, dict):
-                raise RuntimeError(
-                    "postseal appearance support metadata is missing: "
-                    f"{recipe.synthetic_id}"
+                    for reason in attempt_status.get(
+                        "appearance_failure_reasons", ()
+                    ):
+                        sample_appearance_rejection_counts[str(reason)] += 1
+                        appearance_support_rejection_counts[str(reason)] += 1
+                    for reason in attempt_status.get(
+                        "surface_geometry_failure_reasons", ()
+                    ):
+                        sample_surface_geometry_rejection_counts[str(reason)] += 1
+                        surface_geometry_rejection_counts[str(reason)] += 1
+                    for reason in attempt_status.get(
+                        "c_surface_relation_failure_reasons", ()
+                    ):
+                        sample_c_surface_relation_rejection_counts[
+                            str(reason)
+                        ] += 1
+                        c_surface_relation_rejection_counts[str(reason)] += 1
+                    for reason in attempt_status.get(
+                        "native_c_geometry_support_failure_reasons", ()
+                    ):
+                        sample_native_c_geometry_support_rejection_counts[
+                            str(reason)
+                        ] += 1
+                        native_c_geometry_support_rejection_counts[
+                            str(reason)
+                        ] += 1
+                appearance_support = result[
+                    "preobservation_appearance_support"
+                ]
+                postseal_appearance_support = clip_metadata.get(
+                    "recipient_surface_boundary_feather"
                 )
-            surface_union_geometry = result[
-                "retained_injected_surface_union_geometry"
-            ]
-            c_surface_relation = result[
-                "retained_decomposed_c_surface_relation"
-            ]
-            if recipe.synthesis_mode == "inject":
-                if appearance_support.get("accepted") is not True:
+                if not isinstance(postseal_appearance_support, dict):
                     raise RuntimeError(
-                        "accepted appearance support is unsatisfied: "
+                        "postseal appearance support metadata is missing: "
                         f"{recipe.synthetic_id}"
                     )
-                delta_e_support_fraction = appearance_support["delta_e"][
-                    "support_fraction"
+                surface_union_geometry = result[
+                    "retained_injected_surface_union_geometry"
                 ]
-                if delta_e_support_fraction is None:  # pragma: no cover
-                    raise RuntimeError("accepted injection has empty EAFD support")
-                accepted_eafd_delta_e_support_fractions.append(
-                    float(delta_e_support_fraction)
-                )
-                accepted_eafd_delta_e_support_by_level[str(eafd_level)].append(
-                    float(delta_e_support_fraction)
-                )
-                accepted_eafd_delta_e_support_by_profile[
-                    recipe.retention_target.profile
-                ].append(float(delta_e_support_fraction))
-                for factor in FACTORS:
-                    factor_support = appearance_support[
-                        "factor_blend_support"
-                    ]["factors"][factor]
-                    if factor_support["support_fraction"] is not None:
-                        accepted_factor_strength_support_fractions[
-                            factor
-                        ].append(float(factor_support["support_fraction"]))
-                    factor_delta_e_support = appearance_support[
-                        "factor_delta_e_support"
-                    ]["factors"][factor]
-                    if factor_delta_e_support["support_fraction"] is not None:
-                        accepted_factor_delta_e_support_fractions[
-                            factor
-                        ].append(
-                            float(factor_delta_e_support["support_fraction"])
+                c_surface_relation = result[
+                    "retained_decomposed_c_surface_relation"
+                ]
+                if recipe.synthesis_mode == "inject":
+                    if appearance_support.get("accepted") is not True:
+                        raise RuntimeError(
+                            "accepted appearance support is unsatisfied: "
+                            f"{recipe.synthetic_id}"
                         )
-                if postseal_appearance_support.get("accepted") is not True:
-                    raise RuntimeError(
-                        "accepted postseal appearance support is unsatisfied: "
-                        f"{recipe.synthetic_id}"
+                    delta_e_support_fraction = appearance_support["delta_e"][
+                        "support_fraction"
+                    ]
+                    if delta_e_support_fraction is None:  # pragma: no cover
+                        raise RuntimeError("accepted injection has empty EAFD support")
+                    accepted_eafd_delta_e_support_fractions.append(
+                        float(delta_e_support_fraction)
                     )
-                postseal_delta_e = postseal_appearance_support[
-                    "postseal_8bit_delta_e"
-                ]
-                postseal_support_fraction = postseal_delta_e["support_fraction"]
-                if postseal_support_fraction is None:  # pragma: no cover
-                    raise RuntimeError(
-                        "accepted injection has empty postseal EAFD support"
+                    accepted_eafd_delta_e_support_by_level[str(eafd_level)].append(
+                        float(delta_e_support_fraction)
                     )
-                accepted_postseal_eafd_delta_e_support_fractions.append(
-                    float(postseal_support_fraction)
-                )
-                accepted_postseal_eafd_delta_e_support_by_level[
-                    str(eafd_level)
-                ].append(float(postseal_support_fraction))
-                accepted_postseal_eafd_delta_e_support_by_profile[
-                    recipe.retention_target.profile
-                ].append(float(postseal_support_fraction))
-                accepted_postseal_eafd_full_delta_e_support_fractions.append(
-                    float(postseal_delta_e["full_support_fraction"])
-                )
-                accepted_postseal_eafd_visibility_domain_fractions.append(
-                    float(postseal_delta_e["visibility_evaluated_fraction"])
-                )
-                for factor in FACTORS:
-                    factor_postseal = postseal_delta_e["factors"][factor]
-                    factor_postseal_support = factor_postseal["support_fraction"]
-                    if factor_postseal_support is not None:
-                        accepted_postseal_factor_delta_e_support_fractions[
-                            factor
-                        ].append(float(factor_postseal_support))
-                        accepted_postseal_factor_full_delta_e_support_fractions[
-                            factor
-                        ].append(float(factor_postseal["full_support_fraction"]))
-                        accepted_postseal_factor_visibility_domain_fractions[
-                            factor
-                        ].append(
+                    accepted_eafd_delta_e_support_by_profile[
+                        recipe.retention_target.profile
+                    ].append(float(delta_e_support_fraction))
+                    for factor in FACTORS:
+                        factor_support = appearance_support[
+                            "factor_blend_support"
+                        ]["factors"][factor]
+                        if factor_support["support_fraction"] is not None:
+                            accepted_factor_strength_support_fractions[
+                                factor
+                            ].append(float(factor_support["support_fraction"]))
+                        factor_delta_e_support = appearance_support[
+                            "factor_delta_e_support"
+                        ]["factors"][factor]
+                        if factor_delta_e_support["support_fraction"] is not None:
+                            accepted_factor_delta_e_support_fractions[
+                                factor
+                            ].append(
+                                float(factor_delta_e_support["support_fraction"])
+                            )
+                    if postseal_appearance_support.get("accepted") is not True:
+                        raise RuntimeError(
+                            "accepted postseal appearance support is unsatisfied: "
+                            f"{recipe.synthetic_id}"
+                        )
+                    postseal_delta_e = postseal_appearance_support[
+                        "postseal_8bit_delta_e"
+                    ]
+                    postseal_support_fraction = postseal_delta_e["support_fraction"]
+                    if postseal_support_fraction is None:  # pragma: no cover
+                        raise RuntimeError(
+                            "accepted injection has empty postseal EAFD support"
+                        )
+                    accepted_postseal_eafd_delta_e_support_fractions.append(
+                        float(postseal_support_fraction)
+                    )
+                    accepted_postseal_eafd_delta_e_support_by_level[
+                        str(eafd_level)
+                    ].append(float(postseal_support_fraction))
+                    accepted_postseal_eafd_delta_e_support_by_profile[
+                        recipe.retention_target.profile
+                    ].append(float(postseal_support_fraction))
+                    accepted_postseal_eafd_full_delta_e_support_fractions.append(
+                        float(postseal_delta_e["full_support_fraction"])
+                    )
+                    accepted_postseal_eafd_visibility_domain_fractions.append(
+                        float(postseal_delta_e["visibility_evaluated_fraction"])
+                    )
+                    for factor in FACTORS:
+                        factor_postseal = postseal_delta_e["factors"][factor]
+                        factor_postseal_support = factor_postseal["support_fraction"]
+                        if factor_postseal_support is not None:
+                            accepted_postseal_factor_delta_e_support_fractions[
+                                factor
+                            ].append(float(factor_postseal_support))
+                            accepted_postseal_factor_full_delta_e_support_fractions[
+                                factor
+                            ].append(float(factor_postseal["full_support_fraction"]))
+                            accepted_postseal_factor_visibility_domain_fractions[
+                                factor
+                            ].append(
+                                float(
+                                    factor_postseal[
+                                        "visibility_evaluated_fraction"
+                                    ]
+                                )
+                            )
+                    if surface_union_geometry.get("accepted") is not True:
+                        raise RuntimeError(
+                            "accepted surface-union geometry is unsatisfied: "
+                            f"{recipe.synthetic_id}"
+                        )
+                    if surface_union_geometry.get("applicable") is True:
+                        accepted_surface_union_feret_fractions.append(
                             float(
-                                factor_postseal[
-                                    "visibility_evaluated_fraction"
+                                surface_union_geometry[
+                                    "maximum_component_feret_fraction_output_diagonal"
                                 ]
                             )
                         )
-                if surface_union_geometry.get("accepted") is not True:
-                    raise RuntimeError(
-                        "accepted surface-union geometry is unsatisfied: "
-                        f"{recipe.synthetic_id}"
-                    )
-                if surface_union_geometry.get("applicable") is True:
-                    accepted_surface_union_feret_fractions.append(
-                        float(
-                            surface_union_geometry[
-                                "maximum_component_feret_fraction_output_diagonal"
-                            ]
+                        center_error = surface_union_geometry.get(
+                            "surface_atlas_center_error_pixels"
                         )
-                    )
-                    center_error = surface_union_geometry.get(
-                        "surface_atlas_center_error_pixels"
-                    )
-                    if center_error is not None:
-                        accepted_surface_atlas_center_errors.append(
-                            float(center_error)
+                        if center_error is not None:
+                            accepted_surface_atlas_center_errors.append(
+                                float(center_error)
+                            )
+                        atlas_ratio = surface_union_geometry.get(
+                            "surface_atlas_roi_to_specimen_diameter_ratio"
                         )
-                    atlas_ratio = surface_union_geometry.get(
-                        "surface_atlas_roi_to_specimen_diameter_ratio"
-                    )
-                    if atlas_ratio is not None:
-                        accepted_surface_atlas_roi_to_specimen_ratios.append(
-                            float(atlas_ratio)
+                        if atlas_ratio is not None:
+                            accepted_surface_atlas_roi_to_specimen_ratios.append(
+                                float(atlas_ratio)
+                            )
+                        uncovered_count = surface_union_geometry.get(
+                            "surface_atlas_recipient_surface_uncovered_pixel_count"
                         )
-                    uncovered_count = surface_union_geometry.get(
-                        "surface_atlas_recipient_surface_uncovered_pixel_count"
-                    )
-                    if uncovered_count is not None:
-                        accepted_surface_atlas_uncovered_pixel_counts.append(
-                            float(uncovered_count)
+                        if uncovered_count is not None:
+                            accepted_surface_atlas_uncovered_pixel_counts.append(
+                                float(uncovered_count)
+                            )
+                        uncovered_fraction = surface_union_geometry.get(
+                            "surface_atlas_recipient_surface_uncovered_fraction"
                         )
-                    uncovered_fraction = surface_union_geometry.get(
-                        "surface_atlas_recipient_surface_uncovered_fraction"
-                    )
-                    if uncovered_fraction is not None:
-                        accepted_surface_atlas_uncovered_fractions.append(
-                            float(uncovered_fraction)
+                        if uncovered_fraction is not None:
+                            accepted_surface_atlas_uncovered_fractions.append(
+                                float(uncovered_fraction)
+                            )
+                    if c_surface_relation.get("accepted") is not True:
+                        raise RuntimeError(
+                            "accepted decomposed C-surface relation is unsatisfied: "
+                            f"{recipe.synthetic_id}"
                         )
-                if c_surface_relation.get("accepted") is not True:
-                    raise RuntimeError(
-                        "accepted decomposed C-surface relation is unsatisfied: "
-                        f"{recipe.synthetic_id}"
+                    if c_surface_relation.get("applicable") is True:
+                        relation_mode = str(c_surface_relation["mode"])
+                        c_surface_relation_applicable_count += 1
+                        c_surface_relation_coupled_count += int(
+                            bool(c_surface_relation["coupled"])
+                        )
+                        for key, destination in (
+                            (
+                                "c_overlap_fraction",
+                                accepted_c_surface_overlap_fractions,
+                            ),
+                            (
+                                "minimum_gap_fraction",
+                                accepted_c_surface_minimum_gap_fractions,
+                            ),
+                            (
+                                "c_near_surface_fraction",
+                                accepted_c_surface_near_fractions,
+                            ),
+                            (
+                                "major_component_maximum_minimum_gap_fraction",
+                                accepted_c_surface_major_component_gap_fractions,
+                            ),
+                        ):
+                            value = c_surface_relation.get(key)
+                            if value is not None:
+                                destination[relation_mode].append(float(value))
+                retry_recovery_applied = (
+                    _surface_atlas_retry_recovery_applied(
+                        recipe,
+                        recovery_start_attempt=retry_recovery_start_attempt,
                     )
-                if c_surface_relation.get("applicable") is True:
-                    relation_mode = str(c_surface_relation["mode"])
-                    c_surface_relation_applicable_count += 1
-                    c_surface_relation_coupled_count += int(
-                        bool(c_surface_relation["coupled"])
-                    )
-                    for key, destination in (
-                        (
-                            "c_overlap_fraction",
-                            accepted_c_surface_overlap_fractions,
-                        ),
-                        (
-                            "minimum_gap_fraction",
-                            accepted_c_surface_minimum_gap_fractions,
-                        ),
-                        (
-                            "c_near_surface_fraction",
-                            accepted_c_surface_near_fractions,
-                        ),
-                        (
-                            "major_component_maximum_minimum_gap_fraction",
-                            accepted_c_surface_major_component_gap_fractions,
-                        ),
-                    ):
-                        value = c_surface_relation.get(key)
-                        if value is not None:
-                            destination[relation_mode].append(float(value))
-            retry_recovery_applied = (
-                _surface_atlas_retry_recovery_applied(
-                    recipe,
-                    recovery_start_attempt=retry_recovery_start_attempt,
                 )
-            )
-            if retry_recovery_applied:
-                retry_recovery_accepted_count += 1
-                retry_recovery_accepted_by_profile[
+                if retry_recovery_applied:
+                    retry_recovery_accepted_count += 1
+                    retry_recovery_accepted_by_profile[
+                        recipe.retention_target.profile
+                    ] += 1
+                background_usage_by_sample_id[recipe.background_sample_id] += 1
+                accepted_attempt_histogram[int(recipe.attempt)] += 1
+                accepted_attempt_histogram_by_profile[
+                    (recipe.retention_target.profile, int(recipe.attempt))
+                ] += 1
+                retention_target_profile_counts[
                     recipe.retention_target.profile
                 ] += 1
-            background_usage_by_sample_id[recipe.background_sample_id] += 1
-            accepted_attempt_histogram[int(recipe.attempt)] += 1
-            accepted_attempt_histogram_by_profile[
-                (recipe.retention_target.profile, int(recipe.attempt))
-            ] += 1
-            retention_target_profile_counts[
-                recipe.retention_target.profile
-            ] += 1
-            c_surface_relation_mode_counts[
-                recipe.c_surface_spatial_relation_mode
-            ] += 1
-            target_pattern = "+".join(
-                recipe.retention_target.required_factors
-            )
-            retention_target_pattern_counts[
-                target_pattern if target_pattern else "NONE"
-            ] += 1
-            accepted_placement_count_by_profile[
-                (recipe.retention_target.profile, len(recipe.placements))
-            ] += 1
-            accepted_surface_placements = [
-                placement
-                for placement in recipe.placements
-                if placement.target_factor in {"F", "G", "D"}
-            ]
-            accepted_surface_slot_count += len(accepted_surface_placements)
-            accepted_surface_roi_size_counts.update(
-                placement.roi_size
-                for placement in accepted_surface_placements
-            )
-            for placement in accepted_surface_placements:
-                asset = sampler.assets_by_id[placement.asset_id]
-                if asset.asset_kind == "surface_atlas":
-                    continue
-                maximum_surface_magnification = float(
-                    config["synthesis"]["retention_targets"][
-                        "surface_asset_maximum_effective_linear_magnification"
-                    ]
-                )
-                effective_magnification = (
-                    sampler._surface_effective_linear_magnification(
-                        asset,
-                        int(placement.roi_size),
-                    )
-                )
-                if effective_magnification > maximum_surface_magnification:
-                    raise InputContractError(
-                        "SURFACE_EFFECTIVE_LINEAR_MAGNIFICATION_CAP_EXCEEDED: "
-                        f"{recipe.synthetic_id}/{placement.asset_id}/"
-                        f"{effective_magnification:.12g}>"
-                        f"{maximum_surface_magnification:.12g}"
-                    )
-                accepted_surface_effective_linear_magnifications.append(
-                    effective_magnification
-                )
-            if recipe.retention_target.surface_factor is not None:
-                retention_target_surface_factor_counts[
-                    recipe.retention_target.surface_factor
+                c_surface_relation_mode_counts[
+                    recipe.c_surface_spatial_relation_mode
                 ] += 1
-            rejected_attempt_count += int(recipe.attempt)
-            retried_sample_count += int(recipe.attempt > 0)
-            retained_injected_pixels = _retained_injected_pixel_count(result)
-            retained_injected_pixel_count += retained_injected_pixels
-            retained_injected_counts = (
-                _retained_injected_factor_pixel_counts(result)
-            )
-            retained_injected = [
-                factor
-                for factor in FACTORS
-                if retained_injected_counts[factor] > 0
-            ]
-            retained_injected_pattern_counts[
-                "+".join(retained_injected) if retained_injected else "NONE"
-            ] += 1
-            target_satisfied = (
-                recipe.synthesis_mode == "no_injection"
-                or _inject_result_is_accepted(recipe, result)
-            )
-            if not target_satisfied:  # pragma: no cover - resolver guarantees it
-                raise RuntimeError(
-                    f"accepted retention target is unsatisfied: {recipe.synthetic_id}"
+                target_pattern = "+".join(
+                    recipe.retention_target.required_factors
                 )
-            factor_counts = {
-                factor: int(
-                    np.count_nonzero(scoring["retained_factor_masks"][index])
+                retention_target_pattern_counts[
+                    target_pattern if target_pattern else "NONE"
+                ] += 1
+                accepted_placement_count_by_profile[
+                    (recipe.retention_target.profile, len(recipe.placements))
+                ] += 1
+                accepted_surface_placements = [
+                    placement
+                    for placement in recipe.placements
+                    if placement.target_factor in {"F", "G", "D"}
+                ]
+                accepted_surface_slot_count += len(accepted_surface_placements)
+                accepted_surface_roi_size_counts.update(
+                    placement.roi_size
+                    for placement in accepted_surface_placements
                 )
-                for index, factor in enumerate(FACTORS)
-            }
-            for placement in recipe.placements:
-                if placement.donor_bank_id is None:
-                    raise InputContractError(
-                        f"DONOR_BANK_PROVENANCE_MISSING: {placement.asset_id}"
+                for placement in accepted_surface_placements:
+                    asset = sampler.assets_by_id[placement.asset_id]
+                    if asset.asset_kind == "surface_atlas":
+                        continue
+                    maximum_surface_magnification = float(
+                        config["synthesis"]["retention_targets"][
+                            "surface_asset_maximum_effective_linear_magnification"
+                        ]
                     )
-                for factor in placement.semantic_factors:
-                    donor_usage_by_bank_factor[
-                        (placement.donor_bank_id, factor)
+                    effective_magnification = (
+                        sampler._surface_effective_linear_magnification(
+                            asset,
+                            int(placement.roi_size),
+                        )
+                    )
+                    if effective_magnification > maximum_surface_magnification:
+                        raise InputContractError(
+                            "SURFACE_EFFECTIVE_LINEAR_MAGNIFICATION_CAP_EXCEEDED: "
+                            f"{recipe.synthetic_id}/{placement.asset_id}/"
+                            f"{effective_magnification:.12g}>"
+                            f"{maximum_surface_magnification:.12g}"
+                        )
+                    accepted_surface_effective_linear_magnifications.append(
+                        effective_magnification
+                    )
+                if recipe.retention_target.surface_factor is not None:
+                    retention_target_surface_factor_counts[
+                        recipe.retention_target.surface_factor
                     ] += 1
-            record = {
-                "schema_version": "eafd.synthetic_record.v11",
-                "synthetic_id": recipe.synthetic_id,
-                "synthetic_index": synthetic_index,
-                "background_sample_id": recipe.background_sample_id,
-                "background_dataset_fingerprint": (
-                    background_dataset_fingerprint
-                ),
-                "background_manifest_sha256": background_manifest_sha256,
-                "background_clean_policy": clean_policy,
-                "donor_bank_set_fingerprint": donor_bank_set_fingerprint,
-                "recipe_config_fingerprint": recipe_config_fingerprint,
-                "composition_recipe_config_fingerprint": (
-                    composition_recipe_config_fingerprint
-                ),
-                "source_declared_clean": bool(result["verified_clean"]),
-                "source_clean_provenance": (
-                    clean_policy
-                    if bool(result["verified_clean"])
-                    else "annotated_damage_present"
-                ),
-                "synthesis_mode": recipe.synthesis_mode,
-                "placement_transform": {
-                    "policy": placement_transform_policy,
-                    "policy_fingerprint": (
-                        placement_transform_policy_fingerprint
+                rejected_attempt_count += sample_rejected_recipe_attempts
+                retried_sample_count += int(sample_recipe_attempts > 1)
+                retained_injected_pixels = _retained_injected_pixel_count(result)
+                retained_injected_pixel_count += retained_injected_pixels
+                retained_injected_counts = (
+                    _retained_injected_factor_pixel_counts(result)
+                )
+                retained_injected = [
+                    factor
+                    for factor in FACTORS
+                    if retained_injected_counts[factor] > 0
+                ]
+                retained_injected_pattern_counts[
+                    "+".join(retained_injected) if retained_injected else "NONE"
+                ] += 1
+                target_satisfied = (
+                    recipe.synthesis_mode == "no_injection"
+                    or _inject_result_is_accepted(recipe, result)
+                )
+                if not target_satisfied:  # pragma: no cover - resolver guarantees it
+                    raise RuntimeError(
+                        f"accepted retention target is unsatisfied: {recipe.synthetic_id}"
+                    )
+                factor_counts = {
+                    factor: int(
+                        np.count_nonzero(scoring["retained_factor_masks"][index])
+                    )
+                    for index, factor in enumerate(FACTORS)
+                }
+                for placement in recipe.placements:
+                    if placement.donor_bank_id is None:
+                        raise InputContractError(
+                            f"DONOR_BANK_PROVENANCE_MISSING: {placement.asset_id}"
+                        )
+                    for factor in placement.semantic_factors:
+                        donor_usage_by_bank_factor[
+                            (placement.donor_bank_id, factor)
+                        ] += 1
+                record = {
+                    "schema_version": "eafd.synthetic_record.v11",
+                    "synthetic_id": recipe.synthetic_id,
+                    "synthetic_index": synthetic_index,
+                    "background_sample_id": recipe.background_sample_id,
+                    "background_dataset_fingerprint": (
+                        background_dataset_fingerprint
                     ),
-                    "placement_rotation_canvas_sizes": [
-                        {
-                            "z_order": int(placement.z_order),
-                            "nominal_roi_size": int(placement.roi_size),
-                            "rotation_canvas_size": (
-                                _lossless_rotation_canvas_size(
-                                    int(placement.roi_size),
-                                    guard_pixels=int(
-                                        placement_transform_policy[
-                                            "canvas_guard_pixels"
-                                        ]
-                                    ),
-                                )
+                    "background_manifest_sha256": background_manifest_sha256,
+                    "background_clean_policy": clean_policy,
+                    "donor_bank_set_fingerprint": donor_bank_set_fingerprint,
+                    "recipe_config_fingerprint": recipe_config_fingerprint,
+                    "composition_recipe_config_fingerprint": (
+                        composition_recipe_config_fingerprint
+                    ),
+                    "source_declared_clean": bool(result["verified_clean"]),
+                    "source_clean_provenance": (
+                        clean_policy
+                        if bool(result["verified_clean"])
+                        else "annotated_damage_present"
+                    ),
+                    "synthesis_mode": recipe.synthesis_mode,
+                    "placement_transform": {
+                        "policy": placement_transform_policy,
+                        "policy_fingerprint": (
+                            placement_transform_policy_fingerprint
+                        ),
+                        "placement_rotation_canvas_sizes": [
+                            {
+                                "z_order": int(placement.z_order),
+                                "nominal_roi_size": int(placement.roi_size),
+                                "rotation_canvas_size": (
+                                    _lossless_rotation_canvas_size(
+                                        int(placement.roi_size),
+                                        guard_pixels=int(
+                                            placement_transform_policy[
+                                                "canvas_guard_pixels"
+                                            ]
+                                        ),
+                                    )
+                                ),
+                            }
+                            for placement in recipe.placements
+                        ],
+                    },
+                    "retention_target": recipe.retention_target.to_dict(),
+                    "background_schedule_policy_id": (
+                        background_schedule_policy_id
+                    ),
+                    "background_schedule_policy_fingerprint": (
+                        background_schedule_policy_fingerprint
+                    ),
+                    "background_schedule_round": int(
+                        recipe.background_schedule_round
+                    ),
+                    "background_schedule_position": int(
+                        recipe.background_schedule_position
+                    ),
+                    "label_consistency": {
+                        "policy_id": label_consistency_policy["policy_id"],
+                        "configured_max_inject_attempts": (
+                            maximum_inject_attempts
+                        ),
+                        "accepted_attempt": int(recipe.attempt),
+                        "accepted_attempt_definition": "source_recipe_attempt",
+                        "attempts_evaluated": sample_recipe_attempts,
+                        "recipe_attempts_evaluated": sample_recipe_attempts,
+                        "rejected_attempt_count": sample_rejected_recipe_attempts,
+                        "rejected_attempt_count_definition": "rejected_sampled_compositions",
+                        "exhausted_overlap_recovery": result.get("exhausted_overlap_recovery"),
+                        "sampled_composition_evaluations": sum(
+                            status.get("proposal_phase") == "sampled"
+                            for status in attempt_history
+                        ),
+                        "rejected_sampled_composition_evaluations": sample_rejected_recipe_attempts,
+                        "rejected_composition_evaluation_count": (
+                            sample_rejected_composition_evaluations
+                        ),
+                        "composition_evaluations": (
+                            sample_composition_evaluations
+                        ),
+                        "actual_surface_boundary_c_translation": {
+                            "policy_id": label_consistency_policy[
+                                "decomposed_c_surface_relation"
+                            ]["proposal_policy_id"],
+                            "applied": boundary_c_translation_accepted,
+                            "evaluation_count": (
+                                sample_boundary_c_translation_evaluations
                             ),
-                        }
-                        for placement in recipe.placements
+                            "accepted_proposal": (
+                                dict(accepted_boundary_c_translation)
+                                if boundary_c_translation_accepted
+                                else None
+                            ),
+                        },
+                        "retry_recovery": {
+                            "policy_id": retry_recovery_policy["policy_id"],
+                            "start_attempt": retry_recovery_start_attempt,
+                            "applied": retry_recovery_applied,
+                            "recovery_attempt_rank": (
+                                int(recipe.attempt)
+                                - retry_recovery_start_attempt
+                                if retry_recovery_applied
+                                else None
+                            ),
+                            "surface_residual_strength_mode": (
+                                "configured_maximum"
+                                if retry_recovery_applied
+                                else "sampled"
+                            ),
+                        },
+                        "appearance_rejection_reason_counts": dict(
+                            sorted(sample_appearance_rejection_counts.items())
+                        ),
+                        "surface_geometry_rejection_reason_counts": dict(
+                            sorted(
+                                sample_surface_geometry_rejection_counts.items()
+                            )
+                        ),
+                        "c_surface_relation_rejection_reason_counts": dict(
+                            sorted(
+                                sample_c_surface_relation_rejection_counts.items()
+                            )
+                        ),
+                        "native_c_geometry_support_rejection_reason_counts": dict(
+                            sorted(
+                                sample_native_c_geometry_support_rejection_counts.items()
+                            )
+                        ),
+                        "retained_injected_pixel_count": (
+                            retained_injected_pixels
+                        ),
+                        "retained_injected_factor_pixel_counts": (
+                            retained_injected_counts
+                        ),
+                        "retained_injected_factors": retained_injected,
+                        "retention_target_satisfied": target_satisfied,
+                        "unretained_injected_pixel_count_clipped": (
+                            clipped_count
+                        ),
+                        "post_observation_preseal_outside_retained_eafd_pixel_count": (
+                            preseal_count
+                        ),
+                        "post_observation_postseal_outside_retained_eafd_pixel_count": (
+                            postseal_count
+                        ),
+                        "preobservation_appearance_support": (
+                            appearance_support
+                        ),
+                        "postseal_appearance_support": (
+                            postseal_appearance_support
+                        ),
+                        "retained_injected_surface_union_geometry": (
+                            surface_union_geometry
+                        ),
+                        "retained_decomposed_c_surface_relation": (
+                            c_surface_relation
+                        ),
+                        "native_c_geometry_support": copy.deepcopy(
+                            result.get(
+                                "native_c_geometry_support_by_placement", ()
+                            )
+                        ),
+                    },
+                    "factor_scores": scoring["factor_scores"],
+                    "factor_levels": scoring["factor_levels"],
+                    "retained_factors": [
+                        factor
+                        for factor in FACTORS
+                        if scoring["factor_levels"][factor] is not None
                     ],
+                    "eafd_score": scoring["eafd_score"],
+                    "eafd_level": eafd_level,
+                    "damage_classification_target": int(eafd_level is not None),
+                    "damage_classification_basis": "four_factor_aggregate_score",
+                    "scoring_policy_id": scoring["policy_id"],
+                    "c_score_policy_id": scoring["c_score_policy_id"],
+                    "connected_microcrack_geometry": scoring[
+                        "connected_microcrack_geometry"
+                    ],
+                    "specimen_pixel_count": scoring["surface_pixel_count"],
+                    "background_factor_scores": {
+                        factor: float(result["source_factor_scores"][index])
+                        for index, factor in enumerate(FACTORS)
+                    },
+                    "visible_contributor_factor_scores": {
+                        factor: float(gated_visible_contributor_scores[index])
+                        for index, factor in enumerate(FACTORS)
+                    },
+                    "factor_pixel_counts": factor_counts,
+                    "raw_factor_pixel_counts": {
+                        factor: int(np.count_nonzero(result["raw_factor_visible"][index]))
+                        for index, factor in enumerate(FACTORS)
+                    },
+                    "injected_factor_pixel_counts": {
+                        factor: int(
+                            np.count_nonzero(result["injected_factor_visible"][index])
+                        )
+                        for index, factor in enumerate(FACTORS)
+                    },
+                    "final_total_pixel_count": int(
+                        np.count_nonzero(scoring["eafd_mask"])
+                    ),
+                    "appearance_augmentation": {
+                        "local_luminance": result[
+                            "local_luminance_auxiliary"
+                        ]
+                    },
+                    "recipe": recipe.to_dict(),
+                }
+                try:
+                    writer.submit(
+                        record=record,
+                        rgb=result["rgb"],
+                        factor_masks=scoring["retained_factor_masks"],
+                        factor_levels=scoring["factor_levels"],
+                        total_mask=scoring["eafd_mask"],
+                        total_level=eafd_level,
+                    )
+                except BaseException as error:
+                    writer.abort(error=error, context={
+                        "stage": "write_submission", "synthetic_index": synthetic_index,
+                    })
+                    raise
+
+        summary = {
+            "schema_version": "eafd.synthesis_run_summary.v11",
+            "execution_provenance": execution_provenance,
+            "background_manifest_schema_version": background["schema_version"],
+            "background_manifest_sha256": background_manifest_sha256,
+            "background_dataset_fingerprint": background_dataset_fingerprint,
+            "background_clean_policy": clean_policy,
+            "background_annotation_manifest_sha256": background.get(
+                "annotation_manifest_sha256"
+            ),
+            "donor_bank_set_fingerprint": donor_bank_set_fingerprint,
+            "donor_banks": donor_banks,
+            "synthesis_namespace_fingerprint": (
+                synthesis_namespace_fingerprint
+            ),
+            "sampling_namespace_fingerprint": sampling_namespace_fingerprint,
+            "recipe_config_fingerprint": recipe_config_fingerprint,
+            "composition_recipe_config_fingerprint": (
+                composition_recipe_config_fingerprint
+            ),
+            "background_schedule_policy": background_schedule_policy,
+            "background_schedule_policy_fingerprint": (
+                background_schedule_policy_fingerprint
+            ),
+            "background_count": len(sampler.samples),
+            "total_sample_capacity": sampler.total_samples,
+            "background_usage_by_sample_id": {
+                sample.sample_id: background_usage_by_sample_id[sample.sample_id]
+                for sample in sampler.samples
+            },
+            "distinct_background_count": sum(
+                background_usage_by_sample_id[sample.sample_id] > 0
+                for sample in sampler.samples
+            ),
+            "background_usage_min": min(
+                background_usage_by_sample_id[sample.sample_id]
+                for sample in sampler.samples
+            ),
+            "background_usage_max": max(
+                background_usage_by_sample_id[sample.sample_id]
+                for sample in sampler.samples
+            ),
+            "donor_usage_by_bank_factor": {
+                bank["bank_fingerprint"]: {
+                    factor: donor_usage_by_bank_factor[
+                        (bank["bank_fingerprint"], factor)
+                    ]
+                    for factor in FACTORS
+                }
+                for bank in donor_banks
+            },
+            "start_index": start_index,
+            "stop_index_exclusive": stop,
+            "requested_sample_count": stop - start_index,
+            "run_seed": int(config["seed"]),
+            "run_config_fingerprint": stable_digest(config),
+            "run_config": config,
+            "placement_transform": {
+                "policy": placement_transform_policy,
+                "policy_fingerprint": placement_transform_policy_fingerprint,
+            },
+            "surface_asset_geometry": sampler.surface_asset_geometry_summary,
+            "eafd_level_counts": dict(sorted(level_counts.items())),
+            "scoring_policy": dict(config["scoring"]),
+            "label_consistency": {
+                "policy": label_consistency_policy,
+                "exhausted_overlap_recovery": {
+                    "policy_id": "exhausted_overlap_valid_candidate_translation_v1",
+                    "accepted_sample_count": exhausted_overlap_recovery_count,
+                    "maximum_candidate_replays": 8,
+                    "maximum_full_recompositions_per_candidate": 8,
+                    "accepted_attempt_definition": "source_recipe_attempt",
                 },
-                "retention_target": recipe.retention_target.to_dict(),
-                "background_schedule_policy_id": (
-                    background_schedule_policy_id
+                "retention_target_policy": dict(
+                    config["synthesis"]["retention_targets"]
                 ),
-                "background_schedule_policy_fingerprint": (
-                    background_schedule_policy_fingerprint
+                "retention_target_profile_counts": dict(
+                    sorted(retention_target_profile_counts.items())
                 ),
-                "background_schedule_round": int(
-                    recipe.background_schedule_round
+                "retention_target_surface_factor_counts": {
+                    factor: retention_target_surface_factor_counts[factor]
+                    for factor in ("F", "G", "D")
+                },
+                "retention_target_pattern_counts": dict(
+                    sorted(retention_target_pattern_counts.items())
                 ),
-                "background_schedule_position": int(
-                    recipe.background_schedule_position
+                "retained_injected_pattern_counts": dict(
+                    sorted(retained_injected_pattern_counts.items())
                 ),
-                "label_consistency": {
-                    "policy_id": label_consistency_policy["policy_id"],
-                    "configured_max_inject_attempts": (
-                        maximum_inject_attempts
+                "accepted_attempt_histogram": {
+                    str(attempt): count
+                    for attempt, count in sorted(
+                        accepted_attempt_histogram.items()
+                    )
+                },
+                "accepted_attempt_histogram_by_profile": {
+                    profile: {
+                        str(attempt): accepted_attempt_histogram_by_profile[
+                            (profile, attempt)
+                        ]
+                        for attempt in sorted(
+                            candidate_attempt
+                            for candidate_profile, candidate_attempt in (
+                                accepted_attempt_histogram_by_profile
+                            )
+                            if candidate_profile == profile
+                        )
+                    }
+                    for profile in sorted(retention_target_profile_counts)
+                },
+                "retried_sample_count": retried_sample_count,
+                "rejected_attempt_count": rejected_attempt_count,
+                "composition_evaluation_count": composition_evaluation_count,
+                "rejected_composition_evaluation_count": (
+                    rejected_composition_evaluation_count
+                ),
+                "retry_recovery": {
+                    "policy": retry_recovery_policy,
+                    "accepted_sample_count": retry_recovery_accepted_count,
+                    "accepted_sample_count_by_profile": dict(
+                        sorted(retry_recovery_accepted_by_profile.items())
                     ),
-                    "accepted_attempt": int(recipe.attempt),
-                    "attempts_evaluated": int(recipe.attempt) + 1,
-                    "recipe_attempts_evaluated": int(recipe.attempt) + 1,
-                    "rejected_attempt_count": int(recipe.attempt),
-                    "rejected_composition_evaluation_count": (
-                        sample_rejected_composition_evaluations
+                },
+                "appearance_support_rejection_reason_counts": dict(
+                    sorted(appearance_support_rejection_counts.items())
+                ),
+                "surface_geometry_rejection_reason_counts": dict(
+                    sorted(surface_geometry_rejection_counts.items())
+                ),
+                "decomposed_c_surface_relation": {
+                    "policy": copy.deepcopy(
+                        label_consistency_policy[
+                            "decomposed_c_surface_relation"
+                        ]
                     ),
-                    "composition_evaluations": (
-                        sample_composition_evaluations
+                    "reference": (
+                        "retained_injected_C_vs_retained_injected_"
+                        "F_union_G_union_D"
+                    ),
+                    "accepted_mode_counts": {
+                        mode: int(c_surface_relation_mode_counts[mode])
+                        for mode in (
+                            "overlap",
+                            "adjacent",
+                            "independent",
+                            "not_applicable",
+                        )
+                    },
+                    "applicable_sample_count": (
+                        c_surface_relation_applicable_count
+                    ),
+                    "coupled_sample_count": c_surface_relation_coupled_count,
+                    "coupled_fraction_of_applicable": (
+                        c_surface_relation_coupled_count
+                        / float(c_surface_relation_applicable_count)
+                        if c_surface_relation_applicable_count
+                        else None
                     ),
                     "actual_surface_boundary_c_translation": {
                         "policy_id": label_consistency_policy[
                             "decomposed_c_surface_relation"
                         ]["proposal_policy_id"],
-                        "applied": boundary_c_translation_accepted,
+                        "maximum_candidate_checks_per_evaluation": (
+                            _ADJACENT_BOUNDARY_PROPOSAL_MAXIMUM_CANDIDATE_CHECKS
+                        ),
                         "evaluation_count": (
-                            sample_boundary_c_translation_evaluations
+                            boundary_c_translation_evaluation_count
                         ),
-                        "accepted_proposal": (
-                            dict(accepted_boundary_c_translation)
-                            if boundary_c_translation_accepted
-                            else None
+                        "accepted_sample_count": (
+                            boundary_c_translation_accepted_count
                         ),
                     },
-                    "retry_recovery": {
-                        "policy_id": retry_recovery_policy["policy_id"],
-                        "start_attempt": retry_recovery_start_attempt,
-                        "applied": retry_recovery_applied,
-                        "recovery_attempt_rank": (
-                            int(recipe.attempt)
-                            - retry_recovery_start_attempt
-                            if retry_recovery_applied
-                            else None
-                        ),
-                        "surface_residual_strength_mode": (
-                            "configured_maximum"
-                            if retry_recovery_applied
-                            else "sampled"
-                        ),
+                    "rejection_reason_counts": dict(
+                        sorted(c_surface_relation_rejection_counts.items())
+                    ),
+                    "accepted_metrics_by_mode": {
+                        mode: {
+                            "c_overlap_fraction": _distribution_summary(
+                                accepted_c_surface_overlap_fractions[mode]
+                            ),
+                            "minimum_gap_fraction": _distribution_summary(
+                                accepted_c_surface_minimum_gap_fractions[mode]
+                            ),
+                            "c_near_surface_fraction": _distribution_summary(
+                                accepted_c_surface_near_fractions[mode]
+                            ),
+                            "major_component_maximum_minimum_gap_fraction": (
+                                _distribution_summary(
+                                    accepted_c_surface_major_component_gap_fractions[
+                                        mode
+                                    ]
+                                )
+                            ),
+                        }
+                        for mode in ("overlap", "adjacent", "independent")
                     },
-                    "appearance_rejection_reason_counts": dict(
-                        sorted(sample_appearance_rejection_counts.items())
+                },
+                "native_c_geometry_support": {
+                    "policy": copy.deepcopy(
+                        SURFACE_ATLAS_MANIFEST_POLICY["c_geometry"]
                     ),
-                    "surface_geometry_rejection_reason_counts": dict(
+                    "candidate_count": (
+                        native_c_geometry_support_candidate_count
+                    ),
+                    "cleared_for_retry_count": (
+                        native_c_geometry_support_clear_retry_count
+                    ),
+                    "rejection_reason_counts": dict(
                         sorted(
-                            sample_surface_geometry_rejection_counts.items()
+                            native_c_geometry_support_rejection_counts.items()
                         )
                     ),
-                    "c_surface_relation_rejection_reason_counts": dict(
-                        sorted(
-                            sample_c_surface_relation_rejection_counts.items()
+                    "outside_support_fraction": _distribution_summary(
+                        native_c_geometry_support_outside_fractions
+                    ),
+                },
+                "accepted_preobservation_appearance_support": {
+                    "eafd_delta_e_support_fraction": _distribution_summary(
+                        accepted_eafd_delta_e_support_fractions
+                    ),
+                    "eafd_delta_e_support_fraction_by_level": {
+                        level: _distribution_summary(
+                            accepted_eafd_delta_e_support_by_level[level]
+                        )
+                        for level in ("L", "M", "H")
+                    },
+                    "eafd_delta_e_support_fraction_by_profile": {
+                        profile: _distribution_summary(values)
+                        for profile, values in sorted(
+                            accepted_eafd_delta_e_support_by_profile.items()
+                        )
+                    },
+                    "factor_strength_support_fraction": {
+                        factor: _distribution_summary(
+                            accepted_factor_strength_support_fractions[factor]
+                        )
+                        for factor in FACTORS
+                    },
+                    "factor_delta_e_support_fraction": {
+                        factor: _distribution_summary(
+                            accepted_factor_delta_e_support_fractions[factor]
+                        )
+                        for factor in FACTORS
+                    },
+                },
+                "accepted_postseal_appearance_support": {
+                    "reference": "final_written_8bit_rgb_vs_observed_clean_background",
+                    "visibility_support_domain": (
+                        "full_c_plus_unfeathered_surface_core"
+                    ),
+                    "eafd_delta_e_support_fraction": _distribution_summary(
+                        accepted_postseal_eafd_delta_e_support_fractions
+                    ),
+                    "eafd_full_mask_delta_e_support_fraction": (
+                        _distribution_summary(
+                            accepted_postseal_eafd_full_delta_e_support_fractions
                         )
                     ),
-                    "native_c_geometry_support_rejection_reason_counts": dict(
-                        sorted(
-                            sample_native_c_geometry_support_rejection_counts.items()
+                    "eafd_visibility_evaluated_fraction": _distribution_summary(
+                        accepted_postseal_eafd_visibility_domain_fractions
+                    ),
+                    "eafd_delta_e_support_fraction_by_level": {
+                        level: _distribution_summary(
+                            accepted_postseal_eafd_delta_e_support_by_level[level]
+                        )
+                        for level in ("L", "M", "H")
+                    },
+                    "eafd_delta_e_support_fraction_by_profile": {
+                        profile: _distribution_summary(values)
+                        for profile, values in sorted(
+                            accepted_postseal_eafd_delta_e_support_by_profile.items()
+                        )
+                    },
+                    "factor_delta_e_support_fraction": {
+                        factor: _distribution_summary(
+                            accepted_postseal_factor_delta_e_support_fractions[factor]
+                        )
+                        for factor in FACTORS
+                    },
+                    "factor_full_mask_delta_e_support_fraction": {
+                        factor: _distribution_summary(
+                            accepted_postseal_factor_full_delta_e_support_fractions[
+                                factor
+                            ]
+                        )
+                        for factor in FACTORS
+                    },
+                    "factor_visibility_evaluated_fraction": {
+                        factor: _distribution_summary(
+                            accepted_postseal_factor_visibility_domain_fractions[
+                                factor
+                            ]
+                        )
+                        for factor in FACTORS
+                    },
+                },
+                "accepted_retained_injected_surface_union_geometry": {
+                    "maximum_component_feret_fraction_output_diagonal": (
+                        _distribution_summary(
+                            accepted_surface_union_feret_fractions
                         )
                     ),
-                    "retained_injected_pixel_count": (
-                        retained_injected_pixels
+                    "surface_atlas_center_error_pixels": (
+                        _distribution_summary(
+                            accepted_surface_atlas_center_errors
+                        )
                     ),
-                    "retained_injected_factor_pixel_counts": (
-                        retained_injected_counts
+                    "surface_atlas_roi_to_specimen_diameter_ratio": (
+                        _distribution_summary(
+                            accepted_surface_atlas_roi_to_specimen_ratios
+                        )
                     ),
-                    "retained_injected_factors": retained_injected,
-                    "retention_target_satisfied": target_satisfied,
-                    "unretained_injected_pixel_count_clipped": (
-                        clipped_count
+                    "surface_atlas_recipient_surface_uncovered_pixel_count": (
+                        _distribution_summary(
+                            accepted_surface_atlas_uncovered_pixel_counts
+                        )
                     ),
-                    "post_observation_preseal_outside_retained_eafd_pixel_count": (
-                        preseal_count
-                    ),
-                    "post_observation_postseal_outside_retained_eafd_pixel_count": (
-                        postseal_count
-                    ),
-                    "preobservation_appearance_support": (
-                        appearance_support
-                    ),
-                    "postseal_appearance_support": (
-                        postseal_appearance_support
-                    ),
-                    "retained_injected_surface_union_geometry": (
-                        surface_union_geometry
-                    ),
-                    "retained_decomposed_c_surface_relation": (
-                        c_surface_relation
-                    ),
-                    "native_c_geometry_support": copy.deepcopy(
-                        result.get(
-                            "native_c_geometry_support_by_placement", ()
+                    "surface_atlas_recipient_surface_uncovered_fraction": (
+                        _distribution_summary(
+                            accepted_surface_atlas_uncovered_fractions
                         )
                     ),
                 },
-                "factor_scores": scoring["factor_scores"],
-                "factor_levels": scoring["factor_levels"],
-                "retained_factors": [
-                    factor
-                    for factor in FACTORS
-                    if scoring["factor_levels"][factor] is not None
-                ],
-                "eafd_score": scoring["eafd_score"],
-                "eafd_level": eafd_level,
-                "damage_classification_target": int(eafd_level is not None),
-                "damage_classification_basis": "four_factor_aggregate_score",
-                "scoring_policy_id": scoring["policy_id"],
-                "c_score_policy_id": scoring["c_score_policy_id"],
-                "connected_microcrack_geometry": scoring[
-                    "connected_microcrack_geometry"
-                ],
-                "specimen_pixel_count": scoring["surface_pixel_count"],
-                "background_factor_scores": {
-                    factor: float(result["source_factor_scores"][index])
-                    for index, factor in enumerate(FACTORS)
-                },
-                "visible_contributor_factor_scores": {
-                    factor: float(gated_visible_contributor_scores[index])
-                    for index, factor in enumerate(FACTORS)
-                },
-                "factor_pixel_counts": factor_counts,
-                "raw_factor_pixel_counts": {
-                    factor: int(np.count_nonzero(result["raw_factor_visible"][index]))
-                    for index, factor in enumerate(FACTORS)
-                },
-                "injected_factor_pixel_counts": {
-                    factor: int(
-                        np.count_nonzero(result["injected_factor_visible"][index])
-                    )
-                    for index, factor in enumerate(FACTORS)
-                },
-                "final_total_pixel_count": int(
-                    np.count_nonzero(scoring["eafd_mask"])
+                "maximum_accepted_attempt": max(
+                    accepted_attempt_histogram, default=0
                 ),
-                "appearance_augmentation": {
-                    "local_luminance": result[
-                        "local_luminance_auxiliary"
-                    ]
-                },
-                "recipe": recipe.to_dict(),
-            }
-            if writer is None:
-                writer = AsyncRunWriter(
-                    output_root,
-                    workers=int(config["synthesis"]["writer_workers"]),
-                    image_format=str(config["synthesis"]["output_image_format"]),
-                    mask_polarity=str(config["synthesis"]["output_mask_polarity"]),
-                )
-            try:
-                writer.submit(
-                    record=record,
-                    rgb=result["rgb"],
-                    factor_masks=scoring["retained_factor_masks"],
-                    factor_levels=scoring["factor_levels"],
-                    total_mask=scoring["eafd_mask"],
-                    total_level=eafd_level,
-                )
-            except BaseException:
-                writer.abort()
-                raise
-
-    summary = {
-        "schema_version": "eafd.synthesis_run_summary.v11",
-        "background_manifest_schema_version": background["schema_version"],
-        "background_manifest_sha256": background_manifest_sha256,
-        "background_dataset_fingerprint": background_dataset_fingerprint,
-        "background_clean_policy": clean_policy,
-        "background_annotation_manifest_sha256": background.get(
-            "annotation_manifest_sha256"
-        ),
-        "donor_bank_set_fingerprint": donor_bank_set_fingerprint,
-        "donor_banks": donor_banks,
-        "synthesis_namespace_fingerprint": (
-            synthesis_namespace_fingerprint
-        ),
-        "sampling_namespace_fingerprint": sampling_namespace_fingerprint,
-        "recipe_config_fingerprint": recipe_config_fingerprint,
-        "composition_recipe_config_fingerprint": (
-            composition_recipe_config_fingerprint
-        ),
-        "background_schedule_policy": background_schedule_policy,
-        "background_schedule_policy_fingerprint": (
-            background_schedule_policy_fingerprint
-        ),
-        "background_count": len(sampler.samples),
-        "total_sample_capacity": sampler.total_samples,
-        "background_usage_by_sample_id": {
-            sample.sample_id: background_usage_by_sample_id[sample.sample_id]
-            for sample in sampler.samples
-        },
-        "distinct_background_count": sum(
-            background_usage_by_sample_id[sample.sample_id] > 0
-            for sample in sampler.samples
-        ),
-        "background_usage_min": min(
-            background_usage_by_sample_id[sample.sample_id]
-            for sample in sampler.samples
-        ),
-        "background_usage_max": max(
-            background_usage_by_sample_id[sample.sample_id]
-            for sample in sampler.samples
-        ),
-        "donor_usage_by_bank_factor": {
-            bank["bank_fingerprint"]: {
-                factor: donor_usage_by_bank_factor[
-                    (bank["bank_fingerprint"], factor)
-                ]
-                for factor in FACTORS
-            }
-            for bank in donor_banks
-        },
-        "start_index": start_index,
-        "stop_index_exclusive": stop,
-        "requested_sample_count": stop - start_index,
-        "run_seed": int(config["seed"]),
-        "run_config_fingerprint": stable_digest(config),
-        "run_config": config,
-        "placement_transform": {
-            "policy": placement_transform_policy,
-            "policy_fingerprint": placement_transform_policy_fingerprint,
-        },
-        "surface_asset_geometry": sampler.surface_asset_geometry_summary,
-        "eafd_level_counts": dict(sorted(level_counts.items())),
-        "scoring_policy": dict(config["scoring"]),
-        "label_consistency": {
-            "policy": label_consistency_policy,
-            "retention_target_policy": dict(
-                config["synthesis"]["retention_targets"]
-            ),
-            "retention_target_profile_counts": dict(
-                sorted(retention_target_profile_counts.items())
-            ),
-            "retention_target_surface_factor_counts": {
-                factor: retention_target_surface_factor_counts[factor]
-                for factor in ("F", "G", "D")
-            },
-            "retention_target_pattern_counts": dict(
-                sorted(retention_target_pattern_counts.items())
-            ),
-            "retained_injected_pattern_counts": dict(
-                sorted(retained_injected_pattern_counts.items())
-            ),
-            "accepted_attempt_histogram": {
-                str(attempt): count
-                for attempt, count in sorted(
-                    accepted_attempt_histogram.items()
-                )
-            },
-            "accepted_attempt_histogram_by_profile": {
-                profile: {
-                    str(attempt): accepted_attempt_histogram_by_profile[
-                        (profile, attempt)
-                    ]
-                    for attempt in sorted(
-                        candidate_attempt
-                        for candidate_profile, candidate_attempt in (
-                            accepted_attempt_histogram_by_profile
-                        )
-                        if candidate_profile == profile
-                    )
-                }
-                for profile in sorted(retention_target_profile_counts)
-            },
-            "retried_sample_count": retried_sample_count,
-            "rejected_attempt_count": rejected_attempt_count,
-            "composition_evaluation_count": composition_evaluation_count,
-            "rejected_composition_evaluation_count": (
-                rejected_composition_evaluation_count
-            ),
-            "retry_recovery": {
-                "policy": retry_recovery_policy,
-                "accepted_sample_count": retry_recovery_accepted_count,
-                "accepted_sample_count_by_profile": dict(
-                    sorted(retry_recovery_accepted_by_profile.items())
+                "retained_injected_pixel_count": (
+                    retained_injected_pixel_count
+                ),
+                "unretained_injected_pixel_count_clipped": (
+                    clipped_unretained_injected_pixel_count
+                ),
+                "post_observation_preseal_outside_retained_eafd_pixel_count": (
+                    post_observation_preseal_outside_pixel_count
+                ),
+                "post_observation_postseal_outside_retained_eafd_pixel_count": (
+                    post_observation_postseal_outside_pixel_count
                 ),
             },
-            "appearance_support_rejection_reason_counts": dict(
-                sorted(appearance_support_rejection_counts.items())
-            ),
-            "surface_geometry_rejection_reason_counts": dict(
-                sorted(surface_geometry_rejection_counts.items())
-            ),
-            "decomposed_c_surface_relation": {
-                "policy": copy.deepcopy(
-                    label_consistency_policy[
-                        "decomposed_c_surface_relation"
-                    ]
-                ),
-                "reference": (
-                    "retained_injected_C_vs_retained_injected_"
-                    "F_union_G_union_D"
-                ),
-                "accepted_mode_counts": {
-                    mode: int(c_surface_relation_mode_counts[mode])
-                    for mode in (
-                        "overlap",
-                        "adjacent",
-                        "independent",
-                        "not_applicable",
-                    )
-                },
-                "applicable_sample_count": (
-                    c_surface_relation_applicable_count
-                ),
-                "coupled_sample_count": c_surface_relation_coupled_count,
-                "coupled_fraction_of_applicable": (
-                    c_surface_relation_coupled_count
-                    / float(c_surface_relation_applicable_count)
-                    if c_surface_relation_applicable_count
-                    else None
-                ),
-                "actual_surface_boundary_c_translation": {
-                    "policy_id": label_consistency_policy[
-                        "decomposed_c_surface_relation"
-                    ]["proposal_policy_id"],
-                    "maximum_candidate_checks_per_evaluation": (
-                        _ADJACENT_BOUNDARY_PROPOSAL_MAXIMUM_CANDIDATE_CHECKS
+            "placement_geometry": {
+                "policy": {
+                    "surface_asset_locality_policy_id": config["synthesis"]
+                    ["retention_targets"]["surface_asset_locality_policy_id"],
+                    "surface_atlas_center_policy_id": (
+                        "recipient_specimen_bbox_center_parity_aware_v2"
                     ),
-                    "evaluation_count": (
-                        boundary_c_translation_evaluation_count
+                    "surface_atlas_roi_policy_id": (
+                        "overscanned_smallest_covering_bucket_for_recipient_specimen_bbox_v1"
                     ),
-                    "accepted_sample_count": (
-                        boundary_c_translation_accepted_count
+                    "asset_count_by_profile": copy.deepcopy(
+                        config["synthesis"]["retention_targets"]
+                        ["asset_count_by_profile"]
+                    ),
+                    "placement_transform_policy_id": (
+                        placement_transform_policy["policy_id"]
+                    ),
+                    "local_c_factor_patch_geometry_policy_id": (
+                        placement_transform_policy[
+                            "local_c_factor_patch_geometry"
+                        ]["policy_id"]
+                    ),
+                    "c_with_surface_minimum_roi_size_pixels": (
+                        placement_transform_policy[
+                            "local_c_factor_patch_geometry"
+                        ]["c_with_surface_minimum_roi_size_pixels"]
                     ),
                 },
-                "rejection_reason_counts": dict(
-                    sorted(c_surface_relation_rejection_counts.items())
-                ),
-                "accepted_metrics_by_mode": {
-                    mode: {
-                        "c_overlap_fraction": _distribution_summary(
-                            accepted_c_surface_overlap_fractions[mode]
-                        ),
-                        "minimum_gap_fraction": _distribution_summary(
-                            accepted_c_surface_minimum_gap_fractions[mode]
-                        ),
-                        "c_near_surface_fraction": _distribution_summary(
-                            accepted_c_surface_near_fractions[mode]
-                        ),
-                        "major_component_maximum_minimum_gap_fraction": (
-                            _distribution_summary(
-                                accepted_c_surface_major_component_gap_fractions[
-                                    mode
-                                ]
+                "accepted_placement_count_by_profile": {
+                    profile: {
+                        str(count): accepted_placement_count_by_profile[
+                            (profile, count)
+                        ]
+                        for count in sorted(
+                            candidate_count
+                            for candidate_profile, candidate_count in (
+                                accepted_placement_count_by_profile
                             )
+                            if candidate_profile == profile
+                        )
+                    }
+                    for profile in sorted(retention_target_profile_counts)
+                },
+                "accepted_surface_roi_size_counts": {
+                    str(size): count
+                    for size, count in sorted(
+                        accepted_surface_roi_size_counts.items()
+                    )
+                },
+                "accepted_surface_slot_count": accepted_surface_slot_count,
+                "accepted_surface_effective_linear_magnification": (
+                    {
+                        "scope": "legacy_local_surface_assets_only",
+                        **_surface_magnification_summary(
+                            accepted_surface_effective_linear_magnifications,
+                            configured_cap=float(
+                                config["synthesis"]["retention_targets"][
+                                    "surface_asset_maximum_effective_linear_magnification"
+                                ]
+                            ),
                         ),
                     }
-                    for mode in ("overlap", "adjacent", "independent")
-                },
-            },
-            "native_c_geometry_support": {
-                "policy": copy.deepcopy(
-                    SURFACE_ATLAS_MANIFEST_POLICY["c_geometry"]
                 ),
-                "candidate_count": (
-                    native_c_geometry_support_candidate_count
+                "accepted_surface_atlas_center_error_pixels": (
+                    _distribution_summary(accepted_surface_atlas_center_errors)
                 ),
-                "cleared_for_retry_count": (
-                    native_c_geometry_support_clear_retry_count
-                ),
-                "rejection_reason_counts": dict(
-                    sorted(
-                        native_c_geometry_support_rejection_counts.items()
-                    )
-                ),
-                "outside_support_fraction": _distribution_summary(
-                    native_c_geometry_support_outside_fractions
-                ),
-            },
-            "accepted_preobservation_appearance_support": {
-                "eafd_delta_e_support_fraction": _distribution_summary(
-                    accepted_eafd_delta_e_support_fractions
-                ),
-                "eafd_delta_e_support_fraction_by_level": {
-                    level: _distribution_summary(
-                        accepted_eafd_delta_e_support_by_level[level]
-                    )
-                    for level in ("L", "M", "H")
-                },
-                "eafd_delta_e_support_fraction_by_profile": {
-                    profile: _distribution_summary(values)
-                    for profile, values in sorted(
-                        accepted_eafd_delta_e_support_by_profile.items()
-                    )
-                },
-                "factor_strength_support_fraction": {
-                    factor: _distribution_summary(
-                        accepted_factor_strength_support_fractions[factor]
-                    )
-                    for factor in FACTORS
-                },
-                "factor_delta_e_support_fraction": {
-                    factor: _distribution_summary(
-                        accepted_factor_delta_e_support_fractions[factor]
-                    )
-                    for factor in FACTORS
-                },
-            },
-            "accepted_postseal_appearance_support": {
-                "reference": "final_written_8bit_rgb_vs_observed_clean_background",
-                "visibility_support_domain": (
-                    "full_c_plus_unfeathered_surface_core"
-                ),
-                "eafd_delta_e_support_fraction": _distribution_summary(
-                    accepted_postseal_eafd_delta_e_support_fractions
-                ),
-                "eafd_full_mask_delta_e_support_fraction": (
-                    _distribution_summary(
-                        accepted_postseal_eafd_full_delta_e_support_fractions
-                    )
-                ),
-                "eafd_visibility_evaluated_fraction": _distribution_summary(
-                    accepted_postseal_eafd_visibility_domain_fractions
-                ),
-                "eafd_delta_e_support_fraction_by_level": {
-                    level: _distribution_summary(
-                        accepted_postseal_eafd_delta_e_support_by_level[level]
-                    )
-                    for level in ("L", "M", "H")
-                },
-                "eafd_delta_e_support_fraction_by_profile": {
-                    profile: _distribution_summary(values)
-                    for profile, values in sorted(
-                        accepted_postseal_eafd_delta_e_support_by_profile.items()
-                    )
-                },
-                "factor_delta_e_support_fraction": {
-                    factor: _distribution_summary(
-                        accepted_postseal_factor_delta_e_support_fractions[factor]
-                    )
-                    for factor in FACTORS
-                },
-                "factor_full_mask_delta_e_support_fraction": {
-                    factor: _distribution_summary(
-                        accepted_postseal_factor_full_delta_e_support_fractions[
-                            factor
-                        ]
-                    )
-                    for factor in FACTORS
-                },
-                "factor_visibility_evaluated_fraction": {
-                    factor: _distribution_summary(
-                        accepted_postseal_factor_visibility_domain_fractions[
-                            factor
-                        ]
-                    )
-                    for factor in FACTORS
-                },
-            },
-            "accepted_retained_injected_surface_union_geometry": {
-                "maximum_component_feret_fraction_output_diagonal": (
-                    _distribution_summary(
-                        accepted_surface_union_feret_fractions
-                    )
-                ),
-                "surface_atlas_center_error_pixels": (
-                    _distribution_summary(
-                        accepted_surface_atlas_center_errors
-                    )
-                ),
-                "surface_atlas_roi_to_specimen_diameter_ratio": (
+                "accepted_surface_atlas_roi_to_specimen_diameter_ratio": (
                     _distribution_summary(
                         accepted_surface_atlas_roi_to_specimen_ratios
                     )
                 ),
-                "surface_atlas_recipient_surface_uncovered_pixel_count": (
+                "accepted_surface_atlas_recipient_surface_uncovered_pixel_count": (
                     _distribution_summary(
                         accepted_surface_atlas_uncovered_pixel_counts
                     )
                 ),
-                "surface_atlas_recipient_surface_uncovered_fraction": (
+                "accepted_surface_atlas_recipient_surface_uncovered_fraction": (
                     _distribution_summary(
                         accepted_surface_atlas_uncovered_fractions
                     )
                 ),
             },
-            "maximum_accepted_attempt": max(
-                accepted_attempt_histogram, default=0
-            ),
-            "retained_injected_pixel_count": (
-                retained_injected_pixel_count
-            ),
-            "unretained_injected_pixel_count_clipped": (
-                clipped_unretained_injected_pixel_count
-            ),
-            "post_observation_preseal_outside_retained_eafd_pixel_count": (
-                post_observation_preseal_outside_pixel_count
-            ),
-            "post_observation_postseal_outside_retained_eafd_pixel_count": (
-                post_observation_postseal_outside_pixel_count
-            ),
-        },
-        "placement_geometry": {
-            "policy": {
-                "surface_asset_locality_policy_id": config["synthesis"]
-                ["retention_targets"]["surface_asset_locality_policy_id"],
-                "surface_atlas_center_policy_id": (
-                    "recipient_specimen_bbox_center_parity_aware_v2"
+            "local_luminance_auxiliary": {
+                "policy": dict(
+                    config["harmonization"]["local_luminance_auxiliary"]
                 ),
-                "surface_atlas_roi_policy_id": (
-                    "overscanned_smallest_covering_bucket_for_recipient_specimen_bbox_v1"
+                "resolved_mode_counts": dict(
+                    sorted(luminance_mode_counts.items())
                 ),
-                "asset_count_by_profile": copy.deepcopy(
-                    config["synthesis"]["retention_targets"]
-                    ["asset_count_by_profile"]
+                "selected_for_reinforcement_count": (
+                    luminance_selected_reinforcement_count
                 ),
-                "placement_transform_policy_id": (
-                    placement_transform_policy["policy_id"]
+                "effect_applied_count": luminance_effect_applied_count,
+                "active_pixel_count": luminance_active_pixels,
+                "support_pixel_count": luminance_support_pixels,
+                "realized_added_delta_lstar_max": luminance_added_delta_max,
+                "realized_added_delta_lstar_mean_over_support": (
+                    luminance_added_delta_sum / luminance_support_pixels
+                    if luminance_support_pixels
+                    else 0.0
                 ),
-                "local_c_factor_patch_geometry_policy_id": (
-                    placement_transform_policy[
-                        "local_c_factor_patch_geometry"
-                    ]["policy_id"]
-                ),
-                "c_with_surface_minimum_roi_size_pixels": (
-                    placement_transform_policy[
-                        "local_c_factor_patch_geometry"
-                    ]["c_with_surface_minimum_roi_size_pixels"]
+                "headroom_limited_pixel_count": (
+                    luminance_headroom_limited_pixels
                 ),
             },
-            "accepted_placement_count_by_profile": {
-                profile: {
-                    str(count): accepted_placement_count_by_profile[
-                        (profile, count)
-                    ]
-                    for count in sorted(
-                        candidate_count
-                        for candidate_profile, candidate_count in (
-                            accepted_placement_count_by_profile
-                        )
-                        if candidate_profile == profile
-                    )
-                }
-                for profile in sorted(retention_target_profile_counts)
-            },
-            "accepted_surface_roi_size_counts": {
-                str(size): count
-                for size, count in sorted(
-                    accepted_surface_roi_size_counts.items()
-                )
-            },
-            "accepted_surface_slot_count": accepted_surface_slot_count,
-            "accepted_surface_effective_linear_magnification": (
-                {
-                    "scope": "legacy_local_surface_assets_only",
-                    **_surface_magnification_summary(
-                        accepted_surface_effective_linear_magnifications,
-                        configured_cap=float(
-                            config["synthesis"]["retention_targets"][
-                                "surface_asset_maximum_effective_linear_magnification"
-                            ]
-                        ),
-                    ),
-                }
-            ),
-            "accepted_surface_atlas_center_error_pixels": (
-                _distribution_summary(accepted_surface_atlas_center_errors)
-            ),
-            "accepted_surface_atlas_roi_to_specimen_diameter_ratio": (
-                _distribution_summary(
-                    accepted_surface_atlas_roi_to_specimen_ratios
-                )
-            ),
-            "accepted_surface_atlas_recipient_surface_uncovered_pixel_count": (
-                _distribution_summary(
-                    accepted_surface_atlas_uncovered_pixel_counts
-                )
-            ),
-            "accepted_surface_atlas_recipient_surface_uncovered_fraction": (
-                _distribution_summary(
-                    accepted_surface_atlas_uncovered_fractions
-                )
-            ),
-        },
-        "local_luminance_auxiliary": {
-            "policy": dict(
-                config["harmonization"]["local_luminance_auxiliary"]
-            ),
-            "resolved_mode_counts": dict(
-                sorted(luminance_mode_counts.items())
-            ),
-            "selected_for_reinforcement_count": (
-                luminance_selected_reinforcement_count
-            ),
-            "effect_applied_count": luminance_effect_applied_count,
-            "active_pixel_count": luminance_active_pixels,
-            "support_pixel_count": luminance_support_pixels,
-            "realized_added_delta_lstar_max": luminance_added_delta_max,
-            "realized_added_delta_lstar_mean_over_support": (
-                luminance_added_delta_sum / luminance_support_pixels
-                if luminance_support_pixels
-                else 0.0
-            ),
-            "headroom_limited_pixel_count": (
-                luminance_headroom_limited_pixels
-            ),
-        },
-        "device": str(compositor.device),
-        "batch_size": batch_size,
-        "harmonization": dict(config["harmonization"]),
-    }
-    if writer is None:  # pragma: no cover - range validation guarantees output
-        raise RuntimeError("no synthetic records were generated")
-    final_path = writer.close(summary)
-    summary["output_root"] = final_path.as_posix()
-    return summary
+            "device": str(compositor.device),
+            "batch_size": batch_size,
+            "harmonization": dict(config["harmonization"]),
+        }
+        if writer is None:  # pragma: no cover - range validation guarantees output
+            raise RuntimeError("no synthetic records were generated")
+        final_path = writer.close(summary)
+        summary["output_root"] = final_path.as_posix()
+        return summary
+    except BaseException as error:
+        writer.abort(error=error, context={
+            "stage": "record_or_summary", "batch_indices": indices,
+        })
+        raise
