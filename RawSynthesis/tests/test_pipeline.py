@@ -744,6 +744,92 @@ class LabelConsistencyRetryTests(unittest.TestCase):
         )
         return result
 
+    class _OverlapSampler:
+        def __init__(self) -> None:
+            self.calls: list[tuple[int, int, str | None]] = []
+            self.synthesis = load_config()["synthesis"]
+            # Even when regular recovery starts immediately, overlap must
+            # leave the ordinary candidate stream unchanged until exhaustion.
+            self.synthesis["label_consistency"]["retry_recovery"][
+                "start_attempt"
+            ] = 0
+
+        def sample(
+            self,
+            index: int,
+            *,
+            attempt: int = 0,
+            synthesis_mode_override: str | None = None,
+        ) -> SampleRecipe:
+            self.calls.append((index, attempt, synthesis_mode_override))
+            recipe = LabelConsistencyRetryTests._decomposed_relation_recipe(
+                "overlap"
+            )
+            return replace(
+                recipe,
+                synthetic_id=f"syn_{index}",
+                synthetic_index=index,
+                attempt=attempt,
+                recipe_seed=attempt + 1,
+                observation={"brightness": 0.97, "observation_noise_seed": 81},
+                placements=(
+                    replace(
+                        recipe.placements[0],
+                        asset_id=f"surface-{attempt}",
+                        donor_sample_id=f"surface-donor-{attempt}",
+                        residual_strength=0.83,
+                    ),
+                    replace(
+                        recipe.placements[1],
+                        rotation_degrees=23.0,
+                        residual_strength=0.72,
+                    ),
+                ),
+            )
+
+    @classmethod
+    def _overlap_retry_result(
+        cls, recipe: SampleRecipe, *, ordinary_relation_passes: bool = False
+    ) -> dict:
+        surface = np.zeros((100, 100), dtype=bool)
+        surface[20:80, 20:40] = True
+        c_mask = np.zeros_like(surface)
+        if ordinary_relation_passes:
+            c_mask[30:40, 36:46] = True
+        else:
+            # Model exactly the translation the compositor realizes. All
+            # other C geometry and the surface stay fixed between proposals.
+            local_c = recipe.placements[1]
+            canvas = _lossless_rotation_canvas_size(local_c.roi_size)
+            original_origin = _centered_canvas_axis_placement(
+                0.5, 100, canvas
+            )[0]
+            dx = _centered_canvas_axis_placement(
+                local_c.center_x_fraction, 100, canvas
+            )[0] - original_origin
+            dy = _centered_canvas_axis_placement(
+                local_c.center_y_fraction, 100, canvas
+            )[0] - original_origin
+            c_mask[60 + dy : 70 + dy, 70 + dx : 80 + dx] = True
+        output = cls._final_mask_relation_result(
+            recipe, c_mask=c_mask, surface_mask=surface
+        )
+        output["scoring"].update(
+            {
+                "factor_scores": {"C": 0.3, "F": 0.3, "G": 0.0, "D": 0.0},
+                "factor_levels": {"C": "L", "F": "L", "G": None, "D": None},
+                "eafd_score": 0.3,
+            }
+        )
+        return output
+
+    @staticmethod
+    def _single_result_batch(result: dict) -> dict:
+        return {
+            key: value[None] if isinstance(value, np.ndarray) else (value,)
+            for key, value in result.items()
+        }
+
     def test_decomposed_overlap_accepts_actual_final_masks(self) -> None:
         surface = np.zeros((100, 100), dtype=bool)
         surface[20:80, 20:50] = True
@@ -938,6 +1024,278 @@ class LabelConsistencyRetryTests(unittest.TestCase):
                 )
         self.assertEqual(proposals, repeated_proposals)
         self.assertEqual(search, repeated_search)
+
+    def test_overlap_boundary_translation_preserves_recipe_and_c_geometry(
+        self,
+    ) -> None:
+        recipe = self._OverlapSampler().sample(0)
+        original = self._overlap_retry_result(recipe)
+        before = copy.deepcopy(original)
+        self.assertFalse(_inject_result_is_accepted(recipe, original))
+
+        proposals, search = _propose_actual_surface_boundary_c_translations(
+            recipe, original, config=load_config()
+        )
+
+        self.assertGreater(len(proposals), 0)
+        self.assertLessEqual(len(proposals), 8)
+        self.assertEqual(search["relation_mode"], "overlap")
+        for proposed, diagnostic in proposals:
+            with self.subTest(rank=diagnostic["proposal_rank"]):
+                self.assertEqual(proposed.placements[0], recipe.placements[0])
+                self.assertEqual(
+                    replace(
+                        proposed.placements[1],
+                        center_x_fraction=recipe.placements[1].center_x_fraction,
+                        center_y_fraction=recipe.placements[1].center_y_fraction,
+                    ),
+                    recipe.placements[1],
+                )
+                self.assertEqual(
+                    replace(proposed, placements=recipe.placements), recipe
+                )
+                translated = self._overlap_retry_result(proposed)
+                relation = translated["retained_decomposed_c_surface_relation"]
+                self.assertTrue(relation["accepted"], relation["failure_reasons"])
+                self.assertTrue(_inject_result_is_accepted(proposed, translated))
+                self.assertEqual(relation["major_component_gap_failure_count"], 0)
+                self.assertEqual(
+                    relation["c_pixel_count"],
+                    original["retained_decomposed_c_surface_relation"][
+                        "c_pixel_count"
+                    ],
+                )
+                np.testing.assert_array_equal(
+                    translated["scoring"]["retained_factor_masks"][1:],
+                    original["scoring"]["retained_factor_masks"][1:],
+                )
+                predicted = diagnostic["predicted_actual_mask_relation"]
+                self.assertAlmostEqual(
+                    relation["c_overlap_fraction"], predicted["c_overlap_fraction"]
+                )
+                self.assertAlmostEqual(
+                    relation["c_near_surface_fraction"],
+                    predicted["c_near_surface_fraction"],
+                )
+        np.testing.assert_array_equal(
+            original["injected_factor_visible"], before["injected_factor_visible"]
+        )
+        np.testing.assert_array_equal(
+            original["scoring"]["retained_factor_masks"],
+            before["scoring"]["retained_factor_masks"],
+        )
+
+    def test_overlap_recovery_does_not_preempt_ordinary_accepted_recipe(
+        self,
+    ) -> None:
+        sampler = self._OverlapSampler()
+        composed: list[SampleRecipe] = []
+
+        def compose(recipes, **_kwargs):
+            recipe = recipes[0]
+            composed.append(recipe)
+            return self._single_result_batch(
+                self._overlap_retry_result(
+                    recipe, ordinary_relation_passes=recipe.attempt == 1
+                )
+            )
+
+        with (
+            patch("eafd_raw_synthesis.pipeline._compose_batch", compose),
+            patch(
+                "eafd_raw_synthesis.pipeline."
+                "_propose_actual_surface_boundary_c_translations"
+            ) as propose,
+        ):
+            recipes, results = _resolve_label_consistent_batch(
+                [0],
+                sampler=sampler,
+                backgrounds=object(),
+                compositor=SimpleNamespace(config=load_config()),
+                max_inject_attempts=3,
+            )
+
+        propose.assert_not_called()
+        self.assertEqual(sampler.calls, [(0, 0, None), (0, 1, "inject")])
+        self.assertEqual([recipe.attempt for recipe in composed], [0, 1])
+        self.assertEqual(recipes, [composed[1]])
+        self.assertNotIn("exhausted_overlap_recovery", results[0])
+        self.assertEqual(
+            [entry["proposal_phase"] for entry in results[0][
+                "label_consistency_attempt_history"
+            ]],
+            ["sampled", "sampled"],
+        )
+
+    def test_exhausted_overlap_replays_earlier_relation_only_candidate(
+        self,
+    ) -> None:
+        sampler = self._OverlapSampler()
+        composed: list[SampleRecipe] = []
+
+        def compose(recipes, **_kwargs):
+            recipe = recipes[0]
+            composed.append(recipe)
+            output = self._overlap_retry_result(recipe)
+            if recipe.attempt == 1:
+                output["local_luminance_auxiliary"] = self._postseal_metadata(
+                    accepted=False,
+                    reasons=("postseal_factor_delta_e_support_below_floor",),
+                )
+            return self._single_result_batch(output)
+
+        with patch("eafd_raw_synthesis.pipeline._compose_batch", compose):
+            recipes, results = _resolve_label_consistent_batch(
+                [0],
+                sampler=sampler,
+                backgrounds=object(),
+                compositor=SimpleNamespace(config=load_config()),
+                max_inject_attempts=2,
+            )
+
+        self.assertEqual(sampler.calls, [(0, 0, None), (0, 1, "inject")])
+        self.assertEqual([recipe.attempt for recipe in composed], [0, 1, 0, 0])
+        self.assertEqual(composed[2], composed[0])
+        self.assertEqual(recipes[0], composed[-1])
+        self.assertEqual(recipes[0].synthesis_mode, "inject")
+        self.assertEqual(recipes[0].placements[0], composed[0].placements[0])
+        self.assertTrue(_inject_result_is_accepted(recipes[0], results[0]))
+        history = results[0]["label_consistency_attempt_history"]
+        self.assertEqual(
+            [entry["proposal_phase"] for entry in history],
+            [
+                "sampled", "sampled", "exhausted_overlap_candidate_replay",
+                "actual_retained_surface_boundary_guided",
+            ],
+        )
+        self.assertEqual(
+            [entry["composition_accepted"] for entry in history],
+            [False, False, False, True],
+        )
+        self.assertFalse(history[1]["postseal_appearance_support_valid"])
+        self.assertEqual(
+            results[0]["exhausted_overlap_recovery"][
+                "ordinary_recipe_attempts_evaluated"
+            ],
+            2,
+        )
+        self.assertEqual(
+            results[0]["exhausted_overlap_recovery"]["source_recipe_attempt"], 0
+        )
+
+    def test_exhausted_overlap_rechecks_guided_appearance_and_fails_closed(
+        self,
+    ) -> None:
+        for failed_gate in ("preobservation", "postseal"):
+            with self.subTest(failed_gate=failed_gate):
+                sampler = self._OverlapSampler()
+                composed: list[SampleRecipe] = []
+                guided_relations: list[dict] = []
+
+                def compose(recipes, **_kwargs):
+                    recipe = recipes[0]
+                    composed.append(recipe)
+                    output = self._overlap_retry_result(recipe)
+                    moved = (
+                        recipe.placements[1].center_x_fraction != 0.5
+                        or recipe.placements[1].center_y_fraction != 0.5
+                    )
+                    if moved:
+                        guided_relations.append(
+                            output["retained_decomposed_c_surface_relation"]
+                        )
+                        if failed_gate == "preobservation":
+                            output["preobservation_appearance_support"] = (
+                                self._appearance_support(
+                                    accepted=False,
+                                    reasons=("factor_delta_e_support_below_floor",),
+                                )
+                            )
+                        else:
+                            output["local_luminance_auxiliary"] = (
+                                self._postseal_metadata(
+                                    accepted=False,
+                                    reasons=(
+                                        "postseal_factor_delta_e_support_below_floor",
+                                    ),
+                                )
+                            )
+                    return self._single_result_batch(output)
+
+                with (
+                    patch("eafd_raw_synthesis.pipeline._compose_batch", compose),
+                    self.assertRaisesRegex(
+                        InputContractError, "INJECT_RETRY_EXHAUSTED"
+                    ) as raised,
+                ):
+                    _resolve_label_consistent_batch(
+                        [0],
+                        sampler=sampler,
+                        backgrounds=object(),
+                        compositor=SimpleNamespace(config=load_config()),
+                        max_inject_attempts=1,
+                    )
+
+                self.assertEqual(sampler.calls, [(0, 0, None)])
+                self.assertGreater(len(guided_relations), 0)
+                self.assertLessEqual(len(guided_relations), 8)
+                self.assertTrue(all(item["accepted"] for item in guided_relations))
+                self.assertTrue(all(item.synthesis_mode == "inject" for item in composed))
+                self.assertEqual(
+                    raised.exception.diagnostics["composition_evaluations"],
+                    len(composed),
+                )
+                self.assertEqual(
+                    raised.exception.diagnostics[
+                        "actual_surface_boundary_c_translation_evaluations"
+                    ],
+                    len(guided_relations),
+                )
+
+    def test_exhausted_overlap_bounds_replays_and_rechecks_appearance(
+        self,
+    ) -> None:
+        sampler = self._OverlapSampler()
+        composed: list[SampleRecipe] = []
+
+        def compose(recipes, **_kwargs):
+            recipe = recipes[0]
+            composed.append(recipe)
+            output = self._overlap_retry_result(recipe)
+            if len(composed) > 10:
+                # A recipe cached as quality-valid must still be rejected
+                # if replay no longer satisfies the ordinary appearance gate.
+                output["preobservation_appearance_support"] = (
+                    self._appearance_support(
+                        accepted=False,
+                        reasons=("factor_delta_e_support_below_floor",),
+                    )
+                )
+            return self._single_result_batch(output)
+
+        with (
+            patch("eafd_raw_synthesis.pipeline._compose_batch", compose),
+            patch(
+                "eafd_raw_synthesis.pipeline."
+                "_propose_actual_surface_boundary_c_translations"
+            ) as propose,
+            self.assertRaisesRegex(InputContractError, "INJECT_RETRY_EXHAUSTED"),
+        ):
+            _resolve_label_consistent_batch(
+                [0],
+                sampler=sampler,
+                backgrounds=object(),
+                compositor=SimpleNamespace(config=load_config()),
+                max_inject_attempts=10,
+            )
+
+        propose.assert_not_called()
+        self.assertEqual(
+            [recipe.attempt for recipe in composed],
+            [*range(10), *range(8)],
+        )
+        self.assertEqual(len(sampler.calls), 10)
+        self.assertEqual(composed[10:], composed[:8])
 
     def test_relation_only_failure_uses_same_attempt_boundary_proposal(
         self,

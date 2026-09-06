@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import traceback
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
@@ -24,7 +25,11 @@ class AsyncRunWriter:
         workers: int,
         image_format: str,
         mask_polarity: str,
+        run_context: dict[str, Any] | None = None,
     ) -> None:
+        self.run_context = (
+            json.loads(json.dumps(run_context)) if run_context is not None else None
+        )
         self.destination = Path(output_root).resolve()
         if self.destination.exists():
             raise RawSynthesisError(
@@ -36,6 +41,8 @@ class AsyncRunWriter:
         self.temporary.mkdir(parents=True, exist_ok=False)
         (self.temporary / "images").mkdir()
         (self.temporary / "masks").mkdir()
+        if self.run_context is not None:
+            write_json_atomic(self.temporary / "run_context.json", self.run_context)
         self.image_format = image_format.lower()
         self.mask_polarity = mask_polarity
         self.executor = ThreadPoolExecutor(max_workers=max(1, int(workers)))
@@ -45,6 +52,7 @@ class AsyncRunWriter:
             "w", encoding="utf-8"
         )
         self.count = 0
+        self._aborted = False
 
     def _write_files(
         self,
@@ -215,30 +223,87 @@ class AsyncRunWriter:
             write_json_atomic(self.temporary / "run_summary.json", final_summary)
             self.temporary.replace(self.destination)
             return self.destination
-        except Exception:
-            self.abort()
+        except Exception as error:
+            self.abort(error=error)
             raise
 
-    def abort(self) -> None:
+    def abort(
+        self,
+        *,
+        error: BaseException | None = None,
+        context: dict[str, Any] | None = None,
+    ) -> None:
         """Close resources and preserve an incomplete run for diagnosis."""
+        if self._aborted:
+            return
+        self._aborted = True
+        cleanup_errors: list[BaseException] = []
         # Earlier versions closed the manifest without draining the bounded
         # async queue.  A later synthesis failure could therefore make the
         # recoverable manifest lag up to ``maximum_pending - 1`` completely
         # written samples.  Preserve the longest successful in-order prefix;
         # never append a record after the first failed file future.
-        self.executor.shutdown(wait=True, cancel_futures=False)
+        try:
+            self.executor.shutdown(wait=True, cancel_futures=False)
+        except Exception as cleanup_error:
+            cleanup_errors.append(cleanup_error)
         while self.pending:
             try:
                 self._drain_one()
-            except Exception:
+            except Exception as cleanup_error:
+                cleanup_errors.append(cleanup_error)
                 for future, _record in self.pending:
                     future.cancel()
                 self.pending.clear()
                 break
+        manifest_synced = self.manifest_handle.closed
         if not self.manifest_handle.closed:
-            self.manifest_handle.flush()
-            os.fsync(self.manifest_handle.fileno())
-            self.manifest_handle.close()
+            try:
+                self.manifest_handle.flush()
+                os.fsync(self.manifest_handle.fileno())
+                manifest_synced = True
+            except Exception as cleanup_error:
+                cleanup_errors.append(cleanup_error)
+            finally:
+                try:
+                    self.manifest_handle.close()
+                except Exception as cleanup_error:
+                    cleanup_errors.append(cleanup_error)
+        if error is None and cleanup_errors:
+            error = cleanup_errors[0]
+        # Diagnostic persistence is best effort: a full disk or malformed extra
+        # payload must never replace the original generation/write exception.
+        try:
+            failure: dict[str, Any] = {
+                "schema_version": "eafd.synthesis_run_failure.v1",
+                "written_sample_count": self.count,
+                "manifest_synced": manifest_synced,
+                "run_context": self.run_context,
+                "context": context or {},
+                "error": None,
+                "cleanup_errors": [
+                    {"type": type(item).__name__, "message": str(item)}
+                    for item in cleanup_errors
+                ],
+            }
+            if error is not None:
+                failure["error"] = {
+                    "type": type(error).__name__,
+                    "message": str(error),
+                    "traceback": "".join(
+                        traceback.format_exception(type(error), error, error.__traceback__)
+                    ),
+                }
+                diagnostics = getattr(error, "diagnostics", None)
+                if diagnostics is not None:
+                    failure["error"]["diagnostics"] = diagnostics
+            write_json_atomic(self.temporary / "failure.json", failure)
+        except Exception:
+            pass
         failed = self.temporary.with_name(f"{self.temporary.name}.failed")
-        if self.temporary.exists() and not failed.exists():
-            self.temporary.replace(failed)
+        try:
+            if self.temporary.exists() and not failed.exists():
+                self.temporary.replace(failed)
+        except Exception:
+            if error is None:
+                raise

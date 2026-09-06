@@ -191,6 +191,25 @@ those completed records orphaned. Each manifest row also records the configured
 retry limit and both recipe fingerprints, so a failed run can be diagnosed
 from its partial manifest without guessing which defaults were active.
 
+For `overlap`, a final bounded recovery runs only after all ordinary recipe
+attempts fail. It retains at most eight recipes that passed every non-relation
+gate, replays them, and proposes up to eight C translations per replay against
+the actual retained surface. The same overlap minimum/maximum, near-band,
+major-component, visibility, and retention checks apply after full recomposition.
+Donors, C shape, rotation, strength, observation, and the target remain fixed.
+Previously accepted indices never enter this fallback. Provenance records
+`exhausted_overlap_recovery`; `accepted_attempt` identifies the source recipe,
+while `recipe_attempts_evaluated` counts the complete ordinary search and
+`composition_evaluations` also counts replays and guided recompositions.
+
+Before the first composition, `run_context.json` saves resolved configuration,
+input fingerprints, the requested index range, and execution/source provenance.
+Composition and writer failures preserve `failure.json` with the original
+exception, retry diagnostics, current batch, and committed manifest count.
+The `.failed` directory preserves the completed prefix; it is not a completed
+dataset. A failure inside a batch may leave that entire batch unwritten, so
+the last committed manifest index determines where continuation starts.
+
 An atlas is placed as close as the integer pixel lattice permits to the
 recipient specimen bounding-box center.
 The realized center, rather than the unquantized request, must be within 0.75
@@ -441,6 +460,15 @@ The same immutable config, background manifest, bank, and seed must be used for
 all chunks if generation is split. Use disjoint `--start-index` ranges, ensure
 `start_index + count` never exceeds capacity, and give each chunk a separate
 empty output directory.
+
+There is no automatic in-place resume or merge command. Before reusing a failed
+prefix, verify contiguous indices, unique relative paths, all output hashes,
+the background and donor manifests, and both recipe fingerprints against the
+resolved continuation configuration. Continue with `--start-index` one past
+the last verified record and a separate output directory. Keep each chunk's
+manifest and execution provenance; a patched continuation must be identified
+separately. Do not concatenate manifests without validating disjoint ranges
+and paths, or reuse a chunk's `run_summary.json` as an aggregate summary.
 
 ## Optional Ambiguous donors
 
