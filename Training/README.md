@@ -9,7 +9,7 @@
 - EAFD 이진 마스크는 최종 네 요인 이진 마스크의 **정확한 OR 합집합**입니다. 독립적인 다섯 번째 요인으로 학습하지 않습니다.
 - ConvNeXt V2-Base의 사전학습 stem과 네 stage를 encoder로 사용합니다. 분류용 global average pooling과 classifier는 분할 경로에서 사용하지 않고 stage별 공간 특징을 skip decoder로 전달합니다. 선택적인 얕은 detail branch와 C refinement는 추가 학습되는 분할 구성 요소입니다.
 - 이 버전은 **segmentation만 구현**합니다. C 이미지 등급 head, H/M/L 자동 판정 및 물리적으로 보정된 초기동해 확률은 구현하지 않았습니다. sigmoid 값은 분할 모델의 출력값이지 실험적으로 검증된 동해 확률이나 기존 주석 점수가 아닙니다.
-- 추론 결과는 `*_C.png`, `*_F.png`, `*_G.png`, `*_D.png`, `*_EAFD.png`처럼 **H/M/L이 없는 raw mask**입니다. 예측 디렉토리에 별도로 저장하며 기존 `*_C_H.png` 등의 H/M/L 주석으로 가장하지 않습니다.
+- 추론 결과는 `*_C.png`, `*_F.png`, `*_G.png`, `*_D.png`, `*_EAFD.png`처럼 **H/M/L이 없는 raw mask**입니다. 학습용 예측 디렉토리에 별도로 저장하며 기존 `*_C_H.png` 등의 검증된 주석으로 가장하지 않습니다.
 
 기존 합성 manifest의 C 점수는 `C_source_max_after_geometry_gate_v1` 출처 점수입니다. C 면적률이나 예측 sigmoid 값으로 대체해서는 안 됩니다. F/G/D의 전체 시편 등급도 잘린 타일의 등급으로 그대로 상속하지 않습니다. 기존 0.25/0.5/0.75 규칙은 입력 주석 계약 검증에 사용되며, 모델의 분할 threshold와 별개입니다.
 
