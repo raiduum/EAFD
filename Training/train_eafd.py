@@ -31,7 +31,7 @@ from torch.nn import functional as F
 from torch.utils.data import Dataset, DataLoader, Sampler
 
 FACTORS = ("C", "F", "G", "D")
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 INDEX_SCHEMA = "eafd.training_index.v1"
 CHECKPOINT_SCHEMA = "eafd.segmentation_checkpoint.v1"
 
@@ -851,6 +851,7 @@ class EAFDModel(nn.Module):
                 raise RuntimeError("ENCODER_GRADIENT_CHECKPOINTING_NOT_ENABLED")
         self.detail_branch = bool(detail_branch)
         self.c_refinement = bool(c_refinement)
+        self._c_only_training = False
         if self.detail_branch:
             self.detail_full = _ConvNormAct(3, detail_channels)
             self.detail_half = _ConvNormAct(detail_channels, detail_channels, stride=2)
@@ -901,7 +902,29 @@ class EAFDModel(nn.Module):
             features.append(x)
         return features
 
-    def forward(self, rgb: torch.Tensor) -> torch.Tensor:
+    def set_c_only_training(self, enabled: bool = True) -> None:
+        """Freeze the *entire* shared base, not just the F/G/D output heads.
+
+        Keep the base in evaluation mode even after train() or validation. This
+        disables drop-path and preserves its F/G/D function during C refinement.
+        This execution policy is saved in the run args, not in inference weights.
+        """
+        if enabled and not self.c_refinement:
+            raise ValueError('C_ONLY_TRAINING_REQUIRES_C_REFINEMENT')
+        self._c_only_training = bool(enabled)
+        for name, parameter in self.named_parameters():
+            parameter.requires_grad_(not enabled or name.startswith('c_refiner.'))
+        self.train(self.training)
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        if self._c_only_training:
+            for name, child in self.named_children():
+                if name != 'c_refiner':
+                    child.eval()
+        return self
+
+    def _forward_base(self, rgb: torch.Tensor):
         features = self.forward_encoder(rgb)
         height, width = rgb.shape[-2:]
         full = half = None
@@ -914,10 +937,79 @@ class EAFDModel(nn.Module):
         x = self.decoder[3](x, (height // 2, width // 2), half)
         x = self.decoder[4](x, (height, width), full)
         logits = self.factor_head(x)
+        return x, logits
+
+    def forward(self, rgb: torch.Tensor) -> torch.Tensor:
+        # no_grad avoids storing Base activations in C-only experiments. The
+        # residual still receives full-resolution RGB and decoder features.
+        with torch.no_grad() if self._c_only_training else contextlib.nullcontext():
+            x, logits = self._forward_base(rgb)
         if self.c_refinement:
             delta = self.c_refiner(torch.cat((x, rgb, logits[:, :1]), dim=1))
             logits = torch.cat((logits[:, :1] + delta, logits[:, 1:]), dim=1)
         return logits
+
+
+def _soft_c_skeleton(values: torch.Tensor, valid: torch.Tensor,
+                     iterations: int) -> torch.Tensor:
+    """Differentiable 2D morphological skeleton approximation inside an ROI.
+
+    This independently implemented pooling construction follows the soft
+    skeleton idea in Shit et al., CVPR 2021, Algorithms 1--2:
+    https://arxiv.org/abs/2003.07311 . It is a training surrogate, NOT a hard
+    thinning operation or a guarantee about predicted crack connectivity.
+    Invalid/image-border neighbours are neutral for erosion; opening and each
+    accumulated layer remain inside the ROI. Unknown padding therefore cannot
+    create a foreground/background boundary used by this auxiliary term.
+    """
+    valid = valid.bool()
+    layer = torch.where(valid, values.float(), 0.)
+
+    def erode(value):
+        neutral = torch.where(valid, value, 1.)
+        padded = F.pad(neutral, (1, 1, 1, 1), value=1.)
+        minimum = -F.max_pool2d(-padded, kernel_size=3, stride=1)
+        return torch.where(valid, minimum, 0.)
+
+    def residue(value):
+        opened = F.max_pool2d(erode(value), kernel_size=3, stride=1, padding=1)
+        return F.relu(value - opened) * valid
+
+    skeleton = residue(layer)
+    for _ in range(iterations):
+        layer = erode(layer)
+        ridge = residue(layer)
+        # Soft union keeps each pixel within [0, 1], without editing labels.
+        skeleton = skeleton + (1. - skeleton) * ridge
+    return skeleton * valid
+
+
+def _c_topology_loss(probability: torch.Tensor, target: torch.Tensor,
+                     valid: torch.Tensor, iterations: int) -> torch.Tensor:
+    """Mean foreground soft-clDice loss for eligible C-positive images only.
+
+    Empty-C images are handled by the ordinary BCE/Dice terms, not rewarded as
+    perfect skeleton matches. A crop whose C fills its whole valid support may
+    have no extractable skeleton within the iteration budget; it is excluded
+    from this auxiliary term while remaining supervised by BCE/Dice.
+    """
+    dimensions = (1, 2, 3)
+    eligible = (target * valid).sum(dim=dimensions) > 0
+    if not bool(eligible.any()):
+        return probability.sum() * 0.
+    probability, target, valid = probability[eligible], target[eligible], valid[eligible]
+    predicted_skeleton = _soft_c_skeleton(probability, valid, iterations)
+    with torch.no_grad():
+        target_skeleton = _soft_c_skeleton(target, valid, iterations)
+    target_mass = target_skeleton.sum(dim=dimensions)
+    usable = (target_mass > 0).to(probability.dtype)
+    epsilon = 1e-6
+    precision = ((predicted_skeleton * target).sum(dim=dimensions) + epsilon) / (
+        predicted_skeleton.sum(dim=dimensions) + epsilon)
+    sensitivity = ((target_skeleton * probability).sum(dim=dimensions) + epsilon) / (
+        target_mass + epsilon)
+    score = 2. * precision * sensitivity / (precision + sensitivity).clamp_min(epsilon)
+    return ((1. - score).clamp(0., 1.) * usable).sum() / usable.sum().clamp_min(1.)
 
 
 class SegmentationLoss(nn.Module):
@@ -926,12 +1018,16 @@ class SegmentationLoss(nn.Module):
     A negative factor remains supervised through BCE. Padding/ROI masking is
     applied before arithmetic, so even all-invalid batches return finite zero
     with a valid gradient path. Factors are averaged separately, not pooled
-    into one foreground mask dominated by the large F/G/D regions.
+    into one foreground mask dominated by the large F/G/D regions. Optional
+    C-only soft-clDice is an additional, independently weighted objective; it
+    changes neither the main targets nor the F/G/D loss/gradient. Its default
+    zero weight preserves the previous BCE+Dice calculation exactly.
     """
 
     def __init__(self, bce_weight: float = 1, dice_weight: float = 1,
                  factor_weights: Sequence[float] = (1, 1, 1, 1),
-                 pos_weights: Sequence[float] = (1, 1, 1, 1), dice_smooth: float = 1):
+                 pos_weights: Sequence[float] = (1, 1, 1, 1), dice_smooth: float = 1,
+                 c_topology_weight: float = 0., c_skeleton_iterations: int = 10):
         super().__init__()
         if (not all(math.isfinite(float(v)) and v >= 0 for v in (bce_weight, dice_weight))
                 or bce_weight + dice_weight <= 0):
@@ -945,9 +1041,16 @@ class SegmentationLoss(nn.Module):
         if (len(pos_weights) != 4
                 or not all(math.isfinite(float(v)) and v > 0 for v in pos_weights)):
             raise ValueError("POS_WEIGHTS_REQUIRE_FOUR_POSITIVE_FINITE_VALUES")
+        if not math.isfinite(c_topology_weight) or c_topology_weight < 0:
+            raise ValueError("C_TOPOLOGY_WEIGHT_REQUIRES_NONNEGATIVE_FINITE_VALUE")
+        if (isinstance(c_skeleton_iterations, bool) or not isinstance(c_skeleton_iterations, int)
+                or not 1 <= c_skeleton_iterations <= 64):
+            raise ValueError("C_SKELETON_ITERATIONS_REQUIRE_INTEGER_IN_1_TO_64")
         self.bce_weight = float(bce_weight)
         self.dice_weight = float(dice_weight)
         self.dice_smooth = float(dice_smooth)
+        self.c_topology_weight = float(c_topology_weight)
+        self.c_skeleton_iterations = c_skeleton_iterations
         self.register_buffer("factor_weights", torch.tensor(factor_weights, dtype=torch.float32))
         self.register_buffer("pos_weights", torch.tensor(pos_weights, dtype=torch.float32).view(1, 4, 1, 1))
 
@@ -984,7 +1087,12 @@ class SegmentationLoss(nn.Module):
         per_factor_dice = 1 - (2 * intersection + self.dice_smooth) / (denominator + self.dice_smooth)
         active_weights = self.factor_weights * (counts > 0)
         per_factor = self.bce_weight * per_factor_bce + self.dice_weight * per_factor_dice
-        return (per_factor * active_weights).sum() / active_weights.sum().clamp_min(1e-12)
+        base_loss = (per_factor * active_weights).sum() / active_weights.sum().clamp_min(1e-12)
+        if self.c_topology_weight == 0:
+            return base_loss
+        topology = _c_topology_loss(probability[:, :1], truth[:, :1], keep[:, :1],
+                                    self.c_skeleton_iterations)
+        return base_loss + self.c_topology_weight * topology
 # MODEL_END
 
 
@@ -1293,12 +1401,117 @@ def atomic_checkpoint(path, payload):
             os.unlink(temporary)
 
 
-def load_checkpoint(path):
+def load_checkpoint(path, *, with_hash=False):
     # Full optimizer/RNG state contains Python objects. Only load trusted files.
-    checkpoint = torch.load(Path(path), map_location='cpu', weights_only=False)
+    # Hash and deserialize the same open inode: an atomic latest.pt replacement
+    # must not record the new file's digest against the old file's loaded weights.
+    with Path(path).open('rb') as handle:
+        before = os.fstat(handle.fileno())
+        digest = None
+        if with_hash:
+            hasher = hashlib.sha256()
+            for chunk in iter(lambda: handle.read(1024 * 1024), b''):
+                hasher.update(chunk)
+            digest = hasher.hexdigest()
+            handle.seek(0)
+        checkpoint = torch.load(handle, map_location='cpu', weights_only=False)
+        after = os.fstat(handle.fileno())
+        if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+            raise ValueError('CHECKPOINT_CHANGED_DURING_LOAD: use a finalized or immutable checkpoint')
     if not isinstance(checkpoint, dict) or checkpoint.get('schema') != CHECKPOINT_SCHEMA:
         raise ValueError('Not a supported EAFD training checkpoint')
-    return checkpoint
+    return (checkpoint, digest) if with_hash else checkpoint
+
+
+def inherit_checkpoint_config(args, checkpoint):
+    """Inherit exact architecture for warm-start/resume, checking explicit flags.
+
+    Only c-refine may add a previously absent residual. In particular, adding
+    the shared RGB detail branch changes decoder tensor shapes and is NOT a
+    permitted partial load. A fresh joint run can still enable that branch.
+    """
+    config = dict(checkpoint['model_config'])
+    config.update(pretrained=False, encoder_checkpoint=None)
+    if args.train_mode == 'c-refine':
+        config['c_refinement'] = True
+    mapping = {'encoder': 'encoder_name', 'pretrained': 'pretrained',
+               'encoder_checkpoint': 'encoder_checkpoint', 'decoder_channels': 'decoder_channels',
+               'detail_branch': 'detail_branch', 'c_refinement': 'c_refinement',
+               'detail_channels': 'detail_channels', 'drop_path': 'drop_path',
+               'gradient_checkpointing': 'gradient_checkpointing'}
+    explicit = getattr(args, '_explicit_model_fields', ())
+    for name, key in mapping.items():
+        requested, inherited = getattr(args, name), config[key]
+        if isinstance(requested, (tuple, list)):
+            requested = list(requested)
+        if isinstance(inherited, (tuple, list)):
+            inherited = list(inherited)
+        if name in explicit and requested != inherited:
+            raise ValueError(f'CHECKPOINT_ARCHITECTURE_CONFLICT: --{name.replace("_", "-")} '
+                             f'must match inherited value {inherited!r}')
+        setattr(args, name, inherited)
+    return model_config(args)
+
+
+def load_initial_weights(model, checkpoint, allow_new_c_refiner=False):
+    """Copy complete trusted EAFD weights, never optimizer/RNG/epoch state.
+
+    A zero-initialized new C residual starts with the exact baseline prediction.
+    Reject every other missing, unexpected or shape-mismatched parameter/buffer.
+    """
+    state = checkpoint.get('model')
+    if not isinstance(state, dict) or not all(isinstance(v, torch.Tensor) for v in state.values()):
+        raise ValueError('INITIAL_CHECKPOINT_REQUIRES_COMPLETE_MODEL_TENSORS')
+    expected = model.state_dict()
+    missing = set(expected) - set(state)
+    unexpected = set(state) - set(expected)
+    mismatched = [k for k in set(expected) & set(state) if expected[k].shape != state[k].shape]
+    allowed = {k for k in expected if k.startswith('c_refiner.')}
+    new_refiner = bool(allow_new_c_refiner and allowed and missing == allowed
+                       and not checkpoint.get('model_config', {}).get('c_refinement', False)
+                       and not any(k.startswith('c_refiner.') for k in state))
+    if unexpected or mismatched or (missing and not new_refiner):
+        raise ValueError(f'INITIAL_MODEL_CONTRACT_MISMATCH: missing={sorted(missing)}, '
+                         f'unexpected={sorted(unexpected)}, shape={sorted(mismatched)}')
+    if new_refiner:
+        nn.init.zeros_(model.c_refiner[-1].weight)
+        nn.init.zeros_(model.c_refiner[-1].bias)
+        combined = model.state_dict()
+        combined.update(state)
+        model.load_state_dict(combined, strict=True)
+    else:
+        model.load_state_dict(state, strict=True)
+    return {'new_zero_initialized_c_refiner': new_refiner,
+            'inherited_tensor_count': len(state), 'new_tensor_keys': sorted(missing)}
+
+
+def select_validation_score(validation, selection_metric):
+    """Keep the original segmentation metrics; select a checkpoint separately."""
+    if selection_metric == 'c-iou':
+        c = validation['factors']['C']
+        if c['positive_images'] <= 0:
+            raise ValueError('C_IOU_SELECTION_REQUIRES_C_POSITIVE_VALIDATION_IMAGES')
+        validation['macro_positive_image_factor_dice'] = validation['selection_score']
+        validation['selection_score'] = c['iou']
+        validation['selection_definition'] = 'C pooled exact-pixel IoU, including C-absent false positives'
+    return validation['selection_score']
+
+
+def checkpoint_dataset_fingerprint(checkpoint, path):
+    fingerprint = checkpoint.get('dataset_fingerprint')
+    if fingerprint:
+        return fingerprint
+    # Version 1.0 checkpoints recorded this only in their adjacent run.json.
+    run_path = Path(path).resolve().parent / 'run.json'
+    if run_path.is_file():
+        with run_path.open() as handle:
+            run = json.load(handle)
+        if run.get('signature') == checkpoint.get('signature'):
+            fingerprint = run.get('dataset', {}).get('fingerprint')
+            if fingerprint:
+                return fingerprint
+    raise ValueError('INITIAL_DATASET_PROVENANCE_MISSING: keep the matching legacy run.json '
+                     'next to the checkpoint; no unchecked split changes are allowed')
 
 
 def save_training(path, model, optimizer, scheduler, scaler, cursor, config, signature,
@@ -1315,6 +1528,8 @@ def save_training(path, model, optimizer, scheduler, scaler, cursor, config, sig
                    'optimizer': optimizer.state_dict(), 'scheduler': scheduler.state_dict(),
                    'scaler': scaler.state_dict(), 'cursor': cursor, 'rng_by_rank': all_rng,
                    'signature': signature, 'best_score': best_score,
+                   'initialization': getattr(args, 'initialization', None),
+                   'dataset_fingerprint': getattr(args, 'dataset_fingerprint', None),
                    'args': {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
                    'versions': runtime_versions(), 'source_sha256': file_sha256(Path(__file__))}
         atomic_checkpoint(path, payload)
@@ -1336,11 +1551,13 @@ def training_signature(args, meta, config, world, device):
              'hflip', 'vflip', 'rotate90', 'brightness', 'contrast', 'saturation',
              'crop_c_probability', 'train_steps_per_epoch', 'resolved_precision',
              'deterministic', 'tf32', 'cudnn_benchmark', 'thresholds', 'tile_stride',
-             'val_every', 'limit_val', 'val_batch_size')
+             'val_every', 'limit_val', 'val_batch_size', 'train_mode', 'selection_metric',
+             'c_topology_weight', 'c_skeleton_iterations')
     # Source file identity is intentionally strict: resume a run with the same code.
     return stable_hash({'dataset': meta['fingerprint'], 'model': config, 'world_size': world,
                         'device_type': device.type, 'versions': runtime_versions(),
                         'source': file_sha256(Path(__file__)),
+                        'initialization': getattr(args, 'initialization', None),
                         'training': {k: getattr(args, k) for k in names}})
 
 
@@ -1393,10 +1610,37 @@ def train(args):
         raise ValueError('Train and validation dataset fingerprints disagree')
     if not records or not val_records:
         raise ValueError('Both train and validation must be nonempty')
-    config = model_config(args)
-    signature = training_signature(args, meta, config, world, device)
     resume_path = args.output_dir / 'latest.pt' if args.resume == 'latest' else args.resume
     saved = load_checkpoint(resume_path) if resume_path else None
+    initial, initial_sha256 = load_checkpoint(args.init_from, with_hash=True) if args.init_from else (None, None)
+    args.dataset_fingerprint = meta['fingerprint']
+    args.initialization = saved.get('initialization') if saved else None
+    if initial:
+        if checkpoint_dataset_fingerprint(initial, args.init_from) != meta['fingerprint']:
+            raise ValueError('INITIAL_DATASET_SPLIT_MISMATCH: reuse the baseline index and split')
+        config = inherit_checkpoint_config(args, initial)
+        args.initialization = {'checkpoint': str(args.init_from.resolve()),
+                               'sha256': initial_sha256,
+                               'source_signature': initial.get('signature'),
+                               'source_cursor': initial.get('cursor'),
+                               'dataset_fingerprint': meta['fingerprint'],
+                               'policy': 'complete_base_weights_new_optimizer_scheduler_rng_cursor'}
+    elif saved and (args.initialization or args.train_mode == 'c-refine'):
+        config = inherit_checkpoint_config(args, saved)
+    else:
+        config = model_config(args)
+    if args.train_mode == 'c-refine':
+        if not (initial or saved) or not config['c_refinement']:
+            raise ValueError('C_REFINE_REQUIRES_INIT_FROM_OR_ITS_OWN_RESUME')
+        if args.factor_weights not in ([1.] * 4, [1., 0., 0., 0.]):
+            raise ValueError('C_REFINE_USES_C_ONLY_FACTOR_WEIGHTS: omit --factor-weights or use 1 0 0 0')
+        args.factor_weights = [1., 0., 0., 0.]
+    if args.selection_metric == 'auto':
+        args.selection_metric = 'c-iou' if args.train_mode == 'c-refine' else 'macro-positive-dice'
+    selected_val = val_records[:args.limit_val] if args.limit_val else val_records
+    if args.selection_metric == 'c-iou' and not any(r['factor_pixel_counts']['C'] > 0 for r in selected_val):
+        raise ValueError('C_IOU_SELECTION_REQUIRES_C_POSITIVE_VALIDATION_IMAGES')
+    signature = training_signature(args, meta, config, world, device)
     if saved and saved['signature'] != signature:
         raise ValueError('RESUME_CONTRACT_MISMATCH: keep data split, code, model, world size, device type, '
                          'training hyperparameters and library versions unchanged; '
@@ -1407,15 +1651,24 @@ def train(args):
             raise ValueError('Output directory is not empty; use a new directory or --resume latest')
         atomic_json(args.output_dir / 'run.json', {'version': VERSION, 'signature': signature,
                     'model': config, 'dataset': meta, 'world_size': world,
+                    'initialization': args.initialization,
                     'args': {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}})
     if world > 1:
         torch.distributed.barrier()
     load_config = dict(config)
-    if saved:
+    if saved or initial:
         load_config.update(pretrained=False, encoder_checkpoint=None)
     model = EAFDModel(**load_config).to(device)
     if saved:
         model.load_state_dict(saved['model'], strict=True)
+    elif initial:
+        initialized = load_initial_weights(model, initial, allow_new_c_refiner=args.train_mode == 'c-refine')
+        if rank == 0:
+            print(json.dumps({'event': 'warm_start', **initialized, 'initialization': args.initialization}), flush=True)
+    if args.train_mode == 'c-refine':
+        model.set_c_only_training()
+    # Release source optimizer state: this experiment intentionally starts fresh.
+    del initial
     if world > 1:
         model = torch.nn.parallel.DistributedDataParallel(model,
                     device_ids=[device.index] if device.type == 'cuda' else None)
@@ -1424,6 +1677,7 @@ def train(args):
                'lr': args.encoder_lr},
               {'params': [p for p in model.parameters() if p.requires_grad and id(p) not in encoder_ids],
                'lr': args.lr}]
+    groups = [group for group in groups if group['params']]
     if args.optimizer == 'adamw':
         optimizer = torch.optim.AdamW(groups, weight_decay=args.weight_decay,
                                       betas=tuple(args.betas), eps=args.eps)
@@ -1455,7 +1709,9 @@ def train(args):
     scaler = torch.amp.GradScaler('cuda', enabled=device.type == 'cuda' and args.resolved_precision == 'fp16')
     criterion = SegmentationLoss(bce_weight=args.bce_weight, dice_weight=args.dice_weight,
                                  factor_weights=tuple(args.factor_weights), pos_weights=tuple(args.pos_weights),
-                                 dice_smooth=args.dice_smooth).to(device)
+                                 dice_smooth=args.dice_smooth,
+                                 c_topology_weight=args.c_topology_weight,
+                                 c_skeleton_iterations=args.c_skeleton_iterations).to(device)
     cursor = {'epoch': 0, 'next_batch': 0, 'global_step': 0}
     best_score = -1.
     if saved:
@@ -1489,6 +1745,9 @@ def train(args):
                           'train_images': len(records), 'val_images': len(val_records),
                           'epoch_batches_per_rank': batches, 'parameter_count': sum(p.numel() for p in model.parameters()),
                           'effective_batch': args.batch_size * args.grad_accum * world,
+                          'train_mode': args.train_mode,
+                          'trainable_parameters': sum(p.numel() for p in model.parameters() if p.requires_grad),
+                          'selection_metric': args.selection_metric,
                           'resume_cursor': cursor}, ensure_ascii=False), flush=True)
     started = time.monotonic()
 
@@ -1554,8 +1813,8 @@ def train(args):
                     stop = bool(reduce_array([int(stop)], device, world)[0])
                 if args.log_every and cursor['global_step'] % args.log_every == 0 and rank == 0:
                     print(json.dumps({'event': 'train', **cursor, 'loss_rank0': accumulated_loss,
-                                      'encoder_lr': optimizer.param_groups[0]['lr'],
-                                      'decoder_lr': optimizer.param_groups[1]['lr'],
+                                      'encoder_lr': (0. if args.train_mode == 'c-refine' else optimizer.param_groups[0]['lr']),
+                                      'decoder_lr': optimizer.param_groups[-1]['lr'],
                                       'elapsed_seconds': round(time.monotonic() - started, 1)}, ensure_ascii=False), flush=True)
                 due = args.save_every_steps > 0 and advanced and cursor['global_step'] % args.save_every_steps == 0
                 if due or stop:
@@ -1577,6 +1836,7 @@ def train(args):
                 if validation is None or stopped:
                     pause_checkpoint('validation')
                     return
+                select_validation_score(validation, args.selection_metric)
                 improved = validation['selection_score'] > best_score
                 if improved:
                     best_score = validation['selection_score']
@@ -1680,6 +1940,286 @@ def predict(args):
         print(json.dumps({'event': 'predicted', 'image': str(path)}, ensure_ascii=False), flush=True)
 
 
+# AUDIT_C_BEGIN: read-only source-mask and optional checkpoint diagnostics.
+def _audit_c_dependencies():
+    try:
+        from scipy import ndimage
+        from skimage.morphology import skeletonize
+    except ImportError as error:
+        raise RuntimeError('audit-c requires scipy and scikit-image; install Training/requirements.txt') from error
+    return ndimage, skeletonize
+
+
+def audit_c_select_records(records, samples=24, negative_samples=8, seed=42):
+    """Reproducible C-size rank strata, not a prevalence-representative sample."""
+    if (samples < 0 or negative_samples < 0 or not 1 <= samples + negative_samples <= 256):
+        raise ValueError('audit-c requires 1..256 total requested samples, with nonnegative counts')
+    positive = sorted((r for r in records if r['factor_pixel_counts']['C'] > 0),
+                      key=lambda r: (r['factor_pixel_counts']['C'], r['id']))
+    negative = sorted((r for r in records if r['factor_pixel_counts']['C'] == 0),
+                      key=lambda r: (stable_hash([seed, 'C-negative', r['id']]), r['id']))
+    result = []
+    count = min(samples, len(positive))
+    if count:
+        for group, ranks in enumerate(np.array_split(np.arange(len(positive)), count)):
+            rank = min((int(v) for v in ranks),
+                       key=lambda v: (stable_hash([seed, 'C-positive', positive[v]['id']]), v))
+            result.append({'record': positive[rank], 'selection': {
+                'stratum': 'C-positive_size_rank', 'rank': rank, 'rank_base': 0,
+                'size_rank_quantile_bin': [group / count, (group + 1) / count]}})
+    result.extend({'record': r, 'selection': {'stratum': 'C-absent_random'}}
+                  for r in negative[:negative_samples])
+    return result
+
+
+def audit_c_geometry(mask):
+    """Native-pixel morphology; width proxies are orientation-dependent, not physical widths."""
+    ndimage, skeletonize = _audit_c_dependencies()
+    # SampleStore deliberately returns read-only arrays; older skimage versions
+    # require a writable buffer even though source labels must remain immutable.
+    mask = np.array(mask, dtype=bool, copy=True, order='C')
+    if mask.ndim != 2:
+        raise ValueError('C geometry requires a 2D binary mask')
+    area = int(mask.sum())
+    skeleton = skeletonize(mask)
+    length = int(skeleton.sum())
+    labels, components = ndimage.label(mask, structure=np.ones((3, 3), dtype=bool))
+    component_sizes = np.bincount(labels.ravel())[1:]
+    # Zero padding makes distance-to-background well defined for boundary-touching masks.
+    distances = ndimage.distance_transform_edt(np.pad(mask, 1))[1:-1, 1:-1]
+    widths = 2 * distances[skeleton] - 1
+    eroded = ndimage.binary_erosion(mask, structure=np.ones((3, 3), dtype=bool))
+    return {
+        'foreground_pixels': area, 'skeleton_pixels': length,
+        'area_per_skeleton_pixel_width_approx_px': area / length if length else None,
+        'centerline_2edt_minus1_width_approx_px': {
+            f'p{q}': float(np.percentile(widths, q)) if length else None
+            for q in (10, 25, 50, 75, 90)},
+        'centerline_width_approx_le1px_fraction': float(np.mean(widths <= 1 + 1e-8)) if length else None,
+        'centerline_width_approx_le2px_fraction': float(np.mean(widths <= 2 + 1e-8)) if length else None,
+        'foreground_removed_by_3x3_erosion_fraction': float(1 - eroded.sum() / area) if area else None,
+        'components_8connected': int(components),
+        'components_le5px': int((component_sizes <= 5).sum()),
+        'largest_component_fraction': float(component_sizes.max() / area) if area else None,
+        'interpretation': 'Digital-grid width approximations only; thin/disconnected does not mean incorrect label.'}
+
+
+def _audit_c_strict_overlap(prediction, target, roi):
+    """Unrelaxed binary metrics, shared by all channels without skeleton computation."""
+    prediction, target, roi = (np.asarray(v, dtype=bool) for v in (prediction, target, roi))
+    if prediction.ndim != 2 or prediction.shape != target.shape or prediction.shape != roi.shape:
+        raise ValueError('Audit prediction, target and ROI must have matching 2D shapes')
+    prediction, target = prediction & roi, target & roi
+    p, t = int(prediction.sum()), int(target.sum())
+    intersection = int((prediction & target).sum())
+    union = p + t - intersection
+    return {'prediction_pixels': p, 'target_pixels': t, 'true_positive_pixels': intersection,
+              'false_positive_pixels': p - intersection, 'false_negative_pixels': t - intersection,
+              'iou': intersection / union if union else None,
+              'dice': 2 * intersection / (p + t) if p + t else None,
+              'precision': intersection / p if p else None,
+              'recall': intersection / t if t else None,
+              'negative_target_has_false_positive': bool(p) if not t else None}
+
+
+def audit_c_pair_metrics(prediction, target, roi):
+    """Strict overlap stays separate from tolerance and skeleton diagnostics."""
+    ndimage, skeletonize = _audit_c_dependencies()
+    strict = _audit_c_strict_overlap(prediction, target, roi)
+    prediction = np.asarray(prediction, dtype=bool) & np.asarray(roi, dtype=bool)
+    target = np.asarray(target, dtype=bool) & np.asarray(roi, dtype=bool)
+    p, t = strict['prediction_pixels'], strict['target_pixels']
+    # Explicit empty-mask handling avoids scipy's implicit virtual-background distances.
+    to_target = ndimage.distance_transform_edt(~target) if t else np.full(target.shape, np.inf)
+    to_prediction = ndimage.distance_transform_edt(~prediction) if p else np.full(target.shape, np.inf)
+    tolerant = {}
+    for radius in (1, 2):
+        precision = float((prediction & (to_target <= radius)).sum() / p) if p else None
+        recall = float((target & (to_prediction <= radius)).sum() / t) if t else None
+        harmonic = (2 * precision * recall / (precision + recall)
+                    if precision is not None and recall is not None and precision + recall else
+                    (0.0 if p + t else None))
+        tolerant[str(radius)] = {'precision': precision, 'recall': recall, 'f1': harmonic}
+    sp, st = skeletonize(prediction), skeletonize(target)
+    lp, lt = int(sp.sum()), int(st.sum())
+    topology_precision = float((sp & target).sum() / lp) if lp else None
+    topology_recall = float((st & prediction).sum() / lt) if lt else None
+    denominator = (topology_precision or 0) + (topology_recall or 0)
+    cldice = (2 * topology_precision * topology_recall / denominator
+              if lp and lt and denominator else (0.0 if p + t else None))
+    return {'strict': strict,
+            'tolerance_diagnostic_only': {'radius_units': 'native_image_pixels',
+                'distance': 'Euclidean; symmetric precision/recall matching, no one-to-one matching',
+                'radii': tolerant},
+            'skeleton_diagnostic_only': {'prediction_skeleton_pixels': lp, 'target_skeleton_pixels': lt,
+                'topology_precision': topology_precision, 'topology_recall': topology_recall,
+                'cldice': cldice},
+            'empty_convention': 'Both empty: overlap/clDice undefined (null); one empty: overlap/clDice zero.'}
+
+
+def _audit_c_gallery_image(rgb, target, prediction=None):
+    """Visual review only: GT red; prediction cyan; errors FP red/FN blue/TP green."""
+    from PIL import ImageDraw
+    def overlay(mask, color):
+        result = rgb.copy()
+        result[mask] = np.rint(.35 * result[mask] + .65 * np.asarray(color)).astype(np.uint8)
+        return result
+    panels = [('RGB', rgb), ('GT C (red)', overlay(target, (255, 40, 40)))]
+    if prediction is not None:
+        error = rgb.copy()
+        error[target & prediction] = (30, 220, 60)
+        error[prediction & ~target] = (255, 40, 40)
+        error[target & ~prediction] = (40, 90, 255)
+        panels.extend([('Predicted C (cyan)', overlay(prediction, (0, 225, 255))),
+                       ('TP green | FP red | FN blue', error)])
+    height, width = rgb.shape[:2]
+    canvas = Image.new('RGB', (width * len(panels), height + 28), 'white')
+    draw = ImageDraw.Draw(canvas)
+    for index, (title, pixels) in enumerate(panels):
+        canvas.paste(Image.fromarray(pixels), (index * width, 28))
+        draw.text((index * width + 4, 6), title, fill='black')
+    return canvas
+
+
+def audit_c(args):
+    """Bounded read-only audit: outputs never overwrite source masks or previous reports."""
+    import html
+    _audit_c_dependencies()
+    if int(os.environ.get('WORLD_SIZE', '1')) != 1:
+        raise ValueError('audit-c supports one process only')
+    if args.cache_mode == 'disk':
+        raise ValueError('audit-c permits only none/ram caches to confine all writes to its output directory')
+    if (not args.c_thresholds or len(args.c_thresholds) > 20
+            or any(not math.isfinite(v) or not 0 < v < 1 for v in args.c_thresholds)):
+        raise ValueError('Require 1..20 finite C sweep thresholds in (0,1)')
+    records, meta = load_index(args.index_dir, args.split)
+    selected = audit_c_select_records(records, args.samples, args.negative_samples, args.seed)
+    if not selected:
+        raise ValueError('No eligible C-positive/C-absent records for requested audit sample counts')
+    data_dir = Path(args.data_dir or meta['data_dir']).resolve()
+    index_dir, output_dir = Path(args.index_dir).resolve(), Path(args.output_dir).resolve()
+    if any(output_dir.is_relative_to(root) for root in (data_dir, index_dir)):
+        raise ValueError('audit-c output must be outside the source data and training index directories')
+    if output_dir.exists() and (not output_dir.is_dir() or any(output_dir.iterdir())):
+        raise ValueError('audit-c output must be new or empty; previous audit output is never overwritten')
+    store = make_store(args, meta)
+    sources = {path.resolve() for selected_item in selected
+               for path, _ in store._sources(selected_item['record'])}
+    sources.update(index_dir / name for name in ('dataset.json', 'records.jsonl', 'splits.json'))
+    if args.checkpoint:
+        sources.add(Path(args.checkpoint).resolve())
+    if any(output_dir == path or output_dir.is_relative_to(path.parent)
+           for path in sources if path.suffix.lower() == '.png' and not path.is_relative_to(data_dir)
+           and not path.is_relative_to(index_dir)):
+        raise ValueError('audit-c output must be outside external source ROI directories')
+    hashes_before = {str(path): file_sha256(path) for path in sorted(sources)}
+    model, saved, device = None, None, torch.device('cpu')
+    if args.checkpoint:
+        device, rank, world = setup_runtime(args)
+        model, saved = checkpoint_model(args, device)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    # Exclusive subdirectory creation also rejects another writer racing for this output.
+    (output_dir / 'samples').mkdir()
+    (output_dir / 'gallery').mkdir()
+    report = {'schema': 'eafd.c_mask_audit.v1', 'dataset_fingerprint': meta['fingerprint'],
+              'split': args.split, 'seed': args.seed, 'native_pixel_geometry': True,
+              'sampling': {'policy': 'C-positive size-rank-stratified plus deterministic C-absent sample',
+                  'representative_of_dataset_prevalence': False,
+                  'C_absent_includes_surface_only': True,
+                  'available_C_positive': sum(r['factor_pixel_counts']['C'] > 0 for r in records),
+                  'available_C_absent': sum(r['factor_pixel_counts']['C'] == 0 for r in records),
+                  'requested_C_positive': args.samples, 'requested_C_absent': args.negative_samples,
+                  'selected_total': len(selected)},
+              'checkpoint': str(Path(args.checkpoint).resolve()) if args.checkpoint else None,
+              'checkpoint_sha256': hashes_before[str(Path(args.checkpoint).resolve())] if args.checkpoint else None,
+              'checkpoint_cursor': saved.get('cursor') if saved else None,
+              'device': str(device), 'thresholds': dict(zip(FACTORS, args.thresholds)),
+              'c_threshold_sweep': sorted(set(args.c_thresholds)),
+              'tile_size': args.tile_size, 'tile_stride': args.tile_stride,
+              'interpretation': ('Exploratory, non-representative visual annotation/model audit only. '
+                                'Tolerance and clDice do not replace strict overlap. No H/M/L, '
+                                'physical validation, automatic label correction, or mask widening.'),
+              'samples': []}
+    cards = []
+    for index, item in enumerate(selected):
+        record = item['record']
+        rgb, target, roi = store.load(record)
+        sample = {'id': record['id'], 'selection': item['selection'],
+                  'image_path': str(_data_path(data_dir, record['image_path'])),
+                  'C_mask_path': str(_data_path(data_dir, record['mask_paths']['C']))
+                  if 'C' in record['mask_paths'] else None,
+                  'donor_ids': record.get('donor_ids', []),
+                  'donor_asset_ids': record.get('donor_asset_ids', []),
+                  'background_sample_id': record.get('background_sample_id'),
+                  'specimen_pixels': int(roi.sum()), 'C_area_ratio_ROI': float(target[0].sum() / roi.sum()),
+                  'target_geometry': audit_c_geometry(target[0]),
+                  'source_sha256_before': {str(path.resolve()): hashes_before[str(path.resolve())]
+                                          for path, _ in store._sources(record)}}
+        prediction = None
+        if model is not None:
+            with torch.inference_mode():
+                probabilities = predict_probabilities(model, rgb, args.tile_size, args.tile_stride,
+                    args.val_batch_size, device, args.resolved_precision)
+            predictions = (probabilities >= np.asarray(args.thresholds)[:, None, None]) & roi[None]
+            prediction = predictions[0]
+            sample['strict_factors'] = {factor: _audit_c_strict_overlap(pred, truth, roi)
+                for factor, pred, truth in zip((*FACTORS, 'EAFD'),
+                    (*predictions, predictions.any(0)), (*target, target.any(0)))}
+            sample['C_at_primary_threshold'] = audit_c_pair_metrics(prediction, target[0], roi)
+            sample['C_threshold_sweep'] = {
+                str(threshold): audit_c_pair_metrics((probabilities[0] >= threshold) & roi, target[0], roi)
+                for threshold in sorted(set(args.c_thresholds))}
+            sample['predicted_C_geometry'] = audit_c_geometry(prediction)
+        stem = f'{index:03d}_{stable_hash(record["id"])[:12]}'
+        sample['gallery'] = f'gallery/{stem}.png'
+        _audit_c_gallery_image(rgb, target[0], prediction).save(output_dir / sample['gallery'])
+        atomic_json(output_dir / 'samples' / f'{stem}.json', sample)
+        report['samples'].append(sample)
+        cards.append(f'<section><h2>{html.escape(record["id"])}</h2>'
+                     f'<p>{html.escape(str(item["selection"]))}</p>'
+                     f'<p>Donor IDs: {html.escape(str(sample["donor_ids"]))}</p>'
+                     f'<p><a href="samples/{stem}.json">Metrics and provenance</a> | '
+                     f'<a href="{sample["gallery"]}">Open native-resolution panels</a></p>'
+                     f'<img src="{sample["gallery"]}" alt="C source/prediction review"></section>')
+        print(json.dumps({'event': 'audit_c_sample', 'completed': index + 1,
+                          'total': len(selected), 'id': record['id']}), flush=True)
+    hashes_after = {path: file_sha256(Path(path)) for path in hashes_before}
+    if hashes_after != hashes_before:
+        raise DataContractError('Source files changed during audit; report not finalized. Re-run on immutable sources.')
+    report['source_integrity'] = {'unchanged': True, 'checked_files': len(hashes_before),
+                                'sha256_before': hashes_before, 'sha256_after': hashes_after}
+    atomic_json(output_dir / 'report.json', report)
+    document = ('<!doctype html><html lang="en"><meta charset="utf-8"><title>EAFD C audit</title>'
+                '<style>body{font:16px system-ui;margin:24px;max-width:1800px}section{margin:32px 0}'
+                'img{max-width:100%;height:auto;border:1px solid #aaa}p{overflow-wrap:anywhere}</style>'
+                '<h1>EAFD C mask audit</h1><p>' + html.escape(report['interpretation']) + '</p>'
+                '<p>Size-stratified sample, not a prevalence estimate. Pixels are native image pixels, '
+                'not physical crack widths. Click each image for full-resolution comparison.</p>'
+                '<p><a href="report.json">Complete JSON report and source integrity checks</a></p>'
+                + ''.join(cards) + '</html>')
+    with (output_dir / 'index.html').open('x', encoding='utf-8') as handle:
+        handle.write(document)
+    print(json.dumps({'event': 'audit_c_complete', 'output_dir': str(output_dir),
+                      'source_files_unchanged': True}), flush=True)
+
+
+def add_audit_c_parser(sub):
+    parser = sub.add_parser('audit-c', help='Read-only C source geometry and optional checkpoint audit')
+    add_cache_arguments(parser)
+    add_runtime_arguments(parser)
+    parser.set_defaults(device='cpu', precision='fp32', cache_mode='none', verify_hashes=True)
+    parser.add_argument('--index-dir', type=Path, required=True)
+    parser.add_argument('--output-dir', type=Path, required=True, help='New/empty directory outside source data/index')
+    parser.add_argument('--split', choices=('train', 'val', 'all'), default='val')
+    parser.add_argument('--samples', type=int, default=24, help='C-positive size-rank-stratified samples')
+    parser.add_argument('--negative-samples', type=int, default=8, help='C-absent samples, including surface-only images')
+    parser.add_argument('--checkpoint', type=Path, help='Optional trusted checkpoint; omitted means source-only audit')
+    parser.add_argument('--c-thresholds', nargs='+', type=float, default=[.3, .4, .5, .6, .7],
+                        help='Exploratory C threshold sweep; does not change training or labels')
+    return parser
+# AUDIT_C_END
+
+
 def add_cache_arguments(parser):
     parser.add_argument('--data-dir', type=Path, help='Override original image/mask root; prepare requires this')
     parser.add_argument('--cache-mode', choices=('none', 'ram', 'disk'), default='ram')
@@ -1713,6 +2253,18 @@ def add_runtime_arguments(parser):
     parser.add_argument('--val-log-every', type=int, default=100, help='Validation progress interval in full images, rank 0')
 
 
+class _RecordModelValue(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        namespace._explicit_model_fields = (*getattr(namespace, '_explicit_model_fields', ()), self.dest)
+
+
+class _RecordModelBoolean(argparse.BooleanOptionalAction):
+    def __call__(self, parser, namespace, values, option_string=None):
+        super().__call__(parser, namespace, values, option_string)
+        namespace._explicit_model_fields = (*getattr(namespace, '_explicit_model_fields', ()), self.dest)
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument('--version', action='version', version=VERSION)
@@ -1735,15 +2287,20 @@ def build_parser():
     add_runtime_arguments(train_parser)
     train_parser.add_argument('--index-dir', type=Path, required=True)
     train_parser.add_argument('--output-dir', type=Path, required=True)
-    train_parser.add_argument('--encoder', default='convnextv2_base.fcmae_ft_in22k_in1k_384')
-    train_parser.add_argument('--pretrained', action=argparse.BooleanOptionalAction, default=True)
-    train_parser.add_argument('--encoder-checkpoint', type=Path, help='Trusted local timm-compatible encoder weights')
-    train_parser.add_argument('--decoder-channels', type=int, nargs=5, default=[256, 128, 64, 32, 16])
-    train_parser.add_argument('--detail-branch', action=argparse.BooleanOptionalAction, default=False)
-    train_parser.add_argument('--c-refinement', action=argparse.BooleanOptionalAction, default=False)
-    train_parser.add_argument('--detail-channels', type=int, default=16)
-    train_parser.add_argument('--drop-path', type=float, default=.1)
-    train_parser.add_argument('--gradient-checkpointing', action=argparse.BooleanOptionalAction, default=False)
+    train_parser.add_argument('--encoder', default='convnextv2_base.fcmae_ft_in22k_in1k_384', action=_RecordModelValue)
+    train_parser.add_argument('--pretrained', action=_RecordModelBoolean, default=True)
+    train_parser.add_argument('--encoder-checkpoint', type=Path, action=_RecordModelValue,
+                              help='Trusted local encoder weights, NOT a complete EAFD checkpoint')
+    train_parser.add_argument('--decoder-channels', type=int, nargs=5, default=[256, 128, 64, 32, 16], action=_RecordModelValue)
+    train_parser.add_argument('--detail-branch', action=_RecordModelBoolean, default=False)
+    train_parser.add_argument('--c-refinement', action=_RecordModelBoolean, default=False)
+    train_parser.add_argument('--detail-channels', type=int, default=16, action=_RecordModelValue)
+    train_parser.add_argument('--drop-path', type=float, default=.1, action=_RecordModelValue)
+    train_parser.add_argument('--gradient-checkpointing', action=_RecordModelBoolean, default=False)
+    train_parser.add_argument('--train-mode', choices=('joint', 'c-refine'), default='joint',
+                              help='c-refine inherits a complete baseline and freezes it; only C residual is trained')
+    train_parser.add_argument('--selection-metric', choices=('auto', 'macro-positive-dice', 'c-iou'), default='auto',
+                              help='auto: macro positive Dice for joint, strict pooled C IoU for c-refine')
     train_parser.add_argument('--epochs', type=int, default=50)
     train_parser.add_argument('--batch-size', type=int, default=4, help='Training tile microbatch PER GPU/rank')
     train_parser.add_argument('--grad-accum', type=int, default=4)
@@ -1763,6 +2320,10 @@ def build_parser():
     train_parser.add_argument('--factor-weights', type=float, nargs=4, default=[1.] * 4, metavar=('C', 'F', 'G', 'D'))
     train_parser.add_argument('--pos-weights', type=float, nargs=4, default=[1.] * 4, metavar=('C', 'F', 'G', 'D'))
     train_parser.add_argument('--dice-smooth', type=float, default=1.)
+    train_parser.add_argument('--c-topology-weight', type=float, default=0.,
+                              help='C-only soft centerline Dice auxiliary; 0 preserves original BCE+Dice')
+    train_parser.add_argument('--c-skeleton-iterations', type=int, default=10,
+                              help='Soft skeleton depth, 1..64; no mask dilation or relabeling')
     train_parser.add_argument('--grad-clip', type=float, default=1., help='Gradient norm cap; 0 disables')
     train_parser.add_argument('--augment', action=argparse.BooleanOptionalAction, default=True)
     train_parser.add_argument('--hflip', type=float, default=.5)
@@ -1772,7 +2333,10 @@ def build_parser():
     train_parser.add_argument('--contrast', type=float, default=.1)
     train_parser.add_argument('--saturation', type=float, default=.05)
     train_parser.add_argument('--crop-c-probability', type=float, default=.25)
-    train_parser.add_argument('--resume', help='Trusted checkpoint path, or latest in output-dir')
+    restart = train_parser.add_mutually_exclusive_group()
+    restart.add_argument('--resume', help='Exact continuation of this experiment; trusted path or latest')
+    restart.add_argument('--init-from', type=Path,
+                         help='Start a NEW experiment from a trusted full EAFD checkpoint, inheriting its architecture and split')
     train_parser.add_argument('--save-every-steps', type=int, default=500)
     train_parser.add_argument('--val-every', type=int, default=1)
     train_parser.add_argument('--log-every', type=int, default=20)
@@ -1794,6 +2358,7 @@ def build_parser():
     predict_parser.add_argument('--roi-dir', type=Path)
     predict_parser.add_argument('--output-dir', type=Path, required=True)
     predict_parser.add_argument('--save-probabilities', action=argparse.BooleanOptionalAction, default=False)
+    add_audit_c_parser(sub)
     return parser
 
 
@@ -1824,6 +2389,12 @@ def validate_args(args):
     if args.command == 'prepare' and not args.data_dir:
         raise ValueError('prepare requires --data-dir')
     if args.command == 'train':
+        if args.c_topology_weight < 0 or not 1 <= args.c_skeleton_iterations <= 64:
+            raise ValueError('C topology weight must be nonnegative; skeleton iterations must be 1..64')
+        if args.train_mode == 'c-refine' and not (args.init_from or args.resume):
+            raise ValueError('c-refine requires --init-from (new experiment) or --resume (its continuation)')
+        if args.init_from and args.encoder_checkpoint:
+            raise ValueError('--init-from and --encoder-checkpoint are different initialization modes')
         if args.lr <= 0 or args.encoder_lr <= 0 or args.bce_weight + args.dice_weight <= 0:
             raise ValueError('Positive learning rates and at least one nonzero loss term are required')
         if any(v <= 0 for v in (*args.decoder_channels, *args.pos_weights)):
@@ -1838,7 +2409,8 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     validate_args(args)
     try:
-        {'prepare': prepare_dataset, 'train': train, 'evaluate': evaluate, 'predict': predict}[args.command](args)
+        {'prepare': prepare_dataset, 'train': train, 'evaluate': evaluate,
+         'predict': predict, 'audit-c': audit_c}[args.command](args)
     finally:
         if torch.distributed.is_available() and torch.distributed.is_initialized():
             torch.distributed.destroy_process_group()
