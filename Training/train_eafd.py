@@ -1629,7 +1629,7 @@ def add_runtime_arguments(parser):
     parser.add_argument('--gpu-ids', help='CUDA_VISIBLE_DEVICES, e.g. 0,1; use torchrun --nproc_per_node=2 for two GPUs')
     parser.add_argument('--cpu-threads', type=int, default=4)
     parser.add_argument('--interop-threads', type=int, default=1)
-    parser.add_argument('--worker-threads', type=int, default=1)
+    parser.add_argument('--worker-threads', type=int, default=2)
     parser.add_argument('--num-workers', type=int, default=4, help='DataLoader workers PER distributed rank')
     parser.add_argument('--pin-memory', action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument('--persistent-workers', action=argparse.BooleanOptionalAction, default=True)
