@@ -1680,7 +1680,7 @@ def build_parser():
     train_parser.add_argument('--drop-path', type=float, default=.1)
     train_parser.add_argument('--gradient-checkpointing', action=argparse.BooleanOptionalAction, default=False)
     train_parser.add_argument('--epochs', type=int, default=50)
-    train_parser.add_argument('--batch-size', type=int, default=4, help='Training tile microbatch PER GPU/rank')
+    train_parser.add_argument('--batch-size', type=int, default=8, help='Training tile microbatch PER GPU/rank')
     train_parser.add_argument('--grad-accum', type=int, default=4)
     train_parser.add_argument('--tiles-per-image', type=int, default=1, help='Stochastic native-resolution crops per image per epoch')
     train_parser.add_argument('--optimizer', choices=('adamw', 'sgd'), default='adamw')
