@@ -156,6 +156,12 @@ class DataTests(unittest.TestCase):
         with self.assertRaisesRegex(eafd.DataContractError, "explicit emitted"):
             self.fixture.prepare()
 
+    def test_duplicate_rgb_hash_under_another_id_cannot_cross_splits(self):
+        self.fixture.rows[1]["image_sha256"] = self.fixture.rows[0]["image_sha256"]
+        self.fixture.write()
+        with self.assertRaisesRegex(eafd.DataContractError, "Duplicate image SHA256"):
+            self.fixture.prepare(verify_hashes=False)
+
     def test_score_threshold_boundaries(self):
         for score, level in ((.249999, None), (.25, "L"), (.499999, "L"), (.5, "M"), (.75, "H")):
             self.assertEqual(eafd._score_level(score), level)

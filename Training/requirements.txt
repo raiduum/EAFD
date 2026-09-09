@@ -7,3 +7,6 @@ numpy>=1.26,<3.0
 Pillow>=10.4,<13.0
 
 # Tests only (not needed for training): pytest>=8,<9
+# Geometry diagnostics in the optional audit-c command (lazily imported).
+scipy>=1.11,<2.0
+scikit-image>=0.22,<1.0
