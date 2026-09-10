@@ -31,7 +31,7 @@ from torch.nn import functional as F
 from torch.utils.data import Dataset, DataLoader, Sampler
 
 FACTORS = ("C", "F", "G", "D")
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 INDEX_SCHEMA = "eafd.training_index.v1"
 CHECKPOINT_SCHEMA = "eafd.segmentation_checkpoint.v1"
 
@@ -735,6 +735,96 @@ class _DecoderStep(nn.Module):
         return self.block(x)
 
 
+class _CHighResBranch(nn.Module):
+    """Independent native-resolution C encoder/decoder, with frozen-base context.
+
+    RGB is encoded at strides 1, 2 and 4 rather than enlarged or super-resolved.
+    All four ConvNeXt stage maps are projected and fused at quarter resolution;
+    independent half/full-resolution RGB skips then recover the C mask. There
+    is no input from the old C logit, no old-positive gate, and no residual
+    addition to the old C prediction. Context maps are detached by the caller's
+    frozen-base policy in C-only training, not by this reusable module itself.
+    """
+
+    @staticmethod
+    def validate_settings(channels, context_channels, initial_probability):
+        try:
+            channels = tuple(channels)
+        except TypeError as error:
+            raise ValueError('C_HIGHRES_CHANNELS_REQUIRE_THREE_POSITIVE_INTEGERS') from error
+        if (len(channels) != 3 or any(isinstance(c, bool) or not isinstance(c, int) or c <= 0
+                                     for c in channels)):
+            raise ValueError('C_HIGHRES_CHANNELS_REQUIRE_THREE_POSITIVE_INTEGERS')
+        if (isinstance(context_channels, bool) or not isinstance(context_channels, int)
+                or context_channels <= 0):
+            raise ValueError('C_CONTEXT_CHANNELS_REQUIRE_POSITIVE_INTEGER')
+        if (isinstance(initial_probability, bool) or not isinstance(initial_probability, (int, float))
+                or not math.isfinite(initial_probability) or not 0 < initial_probability < 1):
+            raise ValueError('C_INITIAL_PROBABILITY_MUST_BE_FINITE_AND_STRICTLY_BETWEEN_ZERO_ONE')
+        return channels, context_channels, float(initial_probability)
+
+    def __init__(self, encoder_channels: Sequence[int],
+                 channels: Sequence[int] = (32, 64, 128), context_channels: int = 32,
+                 initial_probability: float = .01, gradient_checkpointing: bool = False):
+        super().__init__()
+        channels, context_channels, initial_probability = self.validate_settings(
+            channels, context_channels, initial_probability)
+        encoder_channels = tuple(encoder_channels)
+        if (len(encoder_channels) != 4 or any(isinstance(c, bool) or not isinstance(c, int) or c <= 0
+                                            for c in encoder_channels)):
+            raise ValueError('C_HIGHRES_REQUIRES_FOUR_ENCODER_CHANNEL_COUNTS')
+        self.channels = channels
+        self.encoder_channels = encoder_channels
+        self.context_channels = context_channels
+        self.gradient_checkpointing = bool(gradient_checkpointing)
+        full_channels, half_channels, quarter_channels = channels
+        self.rgb_full = _ConvNormAct(3, full_channels)
+        self.rgb_half = _ConvNormAct(full_channels, half_channels, stride=2)
+        self.rgb_quarter = _ConvNormAct(half_channels, quarter_channels, stride=2)
+        # Avoid spatial normalization on individual stage maps: the deepest
+        # map may legitimately be 1x1 for a batch-one 32-pixel smoke-test tile.
+        self.context_projections = nn.ModuleList([
+            nn.Conv2d(c, context_channels, kernel_size=1, bias=False) for c in encoder_channels
+        ])
+        self.context_fusion = _ConvNormAct(quarter_channels + 4 * context_channels, quarter_channels)
+        self.decoder_half = _DecoderStep(quarter_channels, half_channels, half_channels)
+        self.decoder_full = _DecoderStep(half_channels, full_channels, full_channels)
+        self.head = nn.Conv2d(full_channels, 1, kernel_size=1)
+        # A sparse foreground prior is only an initialization, not a threshold,
+        # gate or calibrated damage probability. Small nonzero head weights
+        # allow gradients through the whole new path from the first update.
+        nn.init.normal_(self.head.weight, mean=0., std=1e-3)
+        nn.init.constant_(self.head.bias, math.log(initial_probability) - math.log1p(-initial_probability))
+
+    def _run(self, block, *args):
+        if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
+            # Non-reentrant checkpointing also trains projections/first RGB
+            # blocks whose inputs do not require gradients (the base is frozen).
+            from torch.utils.checkpoint import checkpoint
+            return checkpoint(block, *args, use_reentrant=False)
+        return block(*args)
+
+    def forward(self, rgb: torch.Tensor, features: Sequence[torch.Tensor]) -> torch.Tensor:
+        # EAFDModel validates pixel range and native dimensions before its one
+        # encoder pass. Guard the exact multiscale feature contract here too.
+        if len(features) != 4:
+            raise RuntimeError('C_HIGHRES_REQUIRES_ALL_FOUR_ENCODER_FEATURES')
+        height, width = rgb.shape[-2:]
+        for feature, channels, stride in zip(features, self.encoder_channels, (4, 8, 16, 32)):
+            if feature.shape != (rgb.shape[0], channels, height // stride, width // stride):
+                raise RuntimeError('C_HIGHRES_CONTEXT_FEATURE_SHAPE_MISMATCH')
+        full = self._run(self.rgb_full, rgb)
+        half = self._run(self.rgb_half, full)
+        quarter = self._run(self.rgb_quarter, half)
+        context = [F.interpolate(self._run(projection, feature), size=quarter.shape[-2:],
+                                 mode='bilinear', align_corners=False)
+                   for projection, feature in zip(self.context_projections, features)]
+        fused = self._run(self.context_fusion, torch.cat((quarter, *context), dim=1))
+        decoded = self._run(self.decoder_half, fused, half.shape[-2:], half)
+        decoded = self._run(self.decoder_full, decoded, full.shape[-2:], full)
+        return self.head(decoded)
+
+
 def _load_encoder_checkpoint(encoder: nn.Module, path: Path) -> dict[str, Any]:
     """Load dense timm/official ConvNeXt V2 encoder tensors, strictly.
 
@@ -784,6 +874,9 @@ class EAFDModel(nn.Module):
     C, F, G, D order, NOT softmax classes or calibrated frost probabilities.
     The optional detail/refinement paths are learned convolutions, not mask
     dilation, topology repair, grade prediction, or physical-causality rules.
+    C-highres is a separate native-RGB multiscale encoder/decoder, not an image
+    enlargement or the small legacy residual refiner. Its C head starts fresh;
+    only the unchanged base F/G/D function is preserved in C-only training.
     """
 
     def __init__(self,
@@ -792,8 +885,16 @@ class EAFDModel(nn.Module):
                  decoder_channels: Sequence[int] = (256, 128, 64, 32, 16),
                  detail_branch: bool = False, c_refinement: bool = False,
                  detail_channels: int = 16, drop_path: float = 0.1,
-                 gradient_checkpointing: bool = False):
+                 gradient_checkpointing: bool = False, c_highres: bool = False,
+                 c_highres_channels: Sequence[int] = (32, 64, 128),
+                 c_context_channels: int = 32, c_initial_probability: float = .01):
         super().__init__()
+        if not isinstance(c_highres, bool):
+            raise ValueError('C_HIGHRES_MUST_BE_BOOLEAN')
+        if c_highres and c_refinement:
+            raise ValueError('C_HIGHRES_AND_C_REFINEMENT_ARE_MUTUALLY_EXCLUSIVE')
+        c_highres_channels, c_context_channels, c_initial_probability = _CHighResBranch.validate_settings(
+            c_highres_channels, c_context_channels, c_initial_probability)
         try:
             import timm
         except ImportError as error:
@@ -851,6 +952,7 @@ class EAFDModel(nn.Module):
                 raise RuntimeError("ENCODER_GRADIENT_CHECKPOINTING_NOT_ENABLED")
         self.detail_branch = bool(detail_branch)
         self.c_refinement = bool(c_refinement)
+        self.c_highres = c_highres
         self._c_only_training = False
         if self.detail_branch:
             self.detail_full = _ConvNormAct(3, detail_channels)
@@ -870,12 +972,18 @@ class EAFDModel(nn.Module):
                 _ConvNormAct(decoder_channels[-1] + 3 + 1, detail_channels),
                 nn.Conv2d(detail_channels, 1, kernel_size=3, padding=1),
             )
+        if self.c_highres:
+            self.c_highres_branch = _CHighResBranch(
+                channels, channels=c_highres_channels, context_channels=c_context_channels,
+                initial_probability=c_initial_probability, gradient_checkpointing=gradient_checkpointing)
         self.model_config = {
             "encoder_name": encoder_name, "pretrained": bool(pretrained),
             "encoder_checkpoint": str(encoder_checkpoint) if encoder_checkpoint is not None else None,
             "decoder_channels": list(decoder_channels), "detail_branch": self.detail_branch,
             "c_refinement": self.c_refinement, "detail_channels": detail_channels,
             "drop_path": drop_path, "gradient_checkpointing": bool(gradient_checkpointing),
+            "c_highres": self.c_highres, "c_highres_channels": list(c_highres_channels),
+            "c_context_channels": c_context_channels, "c_initial_probability": c_initial_probability,
         }
 
     @staticmethod
@@ -906,21 +1014,25 @@ class EAFDModel(nn.Module):
         """Freeze the *entire* shared base, not just the F/G/D output heads.
 
         Keep the base in evaluation mode even after train() or validation. This
-        disables drop-path and preserves its F/G/D function during C refinement.
+        disables drop-path and preserves its F/G/D function during either C-only
+        training mode. Highres trains its entire new encoder/context/decoder;
+        legacy refinement trains only the residual.
         This execution policy is saved in the run args, not in inference weights.
         """
-        if enabled and not self.c_refinement:
-            raise ValueError('C_ONLY_TRAINING_REQUIRES_C_REFINEMENT')
+        if enabled and not (self.c_refinement or self.c_highres):
+            raise ValueError('C_ONLY_TRAINING_REQUIRES_C_REFINEMENT_OR_C_HIGHRES')
         self._c_only_training = bool(enabled)
+        active = 'c_highres_branch.' if self.c_highres else 'c_refiner.'
         for name, parameter in self.named_parameters():
-            parameter.requires_grad_(not enabled or name.startswith('c_refiner.'))
+            parameter.requires_grad_(not enabled or name.startswith(active))
         self.train(self.training)
 
     def train(self, mode: bool = True):
         super().train(mode)
         if self._c_only_training:
+            active = 'c_highres_branch' if self.c_highres else 'c_refiner'
             for name, child in self.named_children():
-                if name != 'c_refiner':
+                if name != active:
                     child.eval()
         return self
 
@@ -937,13 +1049,17 @@ class EAFDModel(nn.Module):
         x = self.decoder[3](x, (height // 2, width // 2), half)
         x = self.decoder[4](x, (height, width), full)
         logits = self.factor_head(x)
-        return x, logits
+        return x, logits, features
 
     def forward(self, rgb: torch.Tensor) -> torch.Tensor:
         # no_grad avoids storing Base activations in C-only experiments. The
-        # residual still receives full-resolution RGB and decoder features.
+        # C-only branches still receive native RGB. Reuse the same encoder
+        # features for C-highres context; never run the Base encoder twice.
         with torch.no_grad() if self._c_only_training else contextlib.nullcontext():
-            x, logits = self._forward_base(rgb)
+            x, logits, features = self._forward_base(rgb)
+        if self.c_highres:
+            c_logits = self.c_highres_branch(rgb, features)
+            logits = torch.cat((c_logits, logits[:, 1:]), dim=1)
         if self.c_refinement:
             delta = self.c_refiner(torch.cat((x, rgb, logits[:, :1]), dim=1))
             logits = torch.cat((logits[:, :1] + delta, logits[:, 1:]), dim=1)
@@ -1360,6 +1476,9 @@ def model_config(args):
                 encoder_checkpoint=str(args.encoder_checkpoint) if args.encoder_checkpoint else None,
                 decoder_channels=tuple(args.decoder_channels), detail_branch=args.detail_branch,
                 c_refinement=args.c_refinement, detail_channels=args.detail_channels,
+                c_highres=args.c_highres, c_highres_channels=tuple(args.c_highres_channels),
+                c_context_channels=args.c_context_channels,
+                c_initial_probability=args.c_initial_probability,
                 drop_path=args.drop_path, gradient_checkpointing=args.gradient_checkpointing)
 
 
@@ -1426,19 +1545,44 @@ def load_checkpoint(path, *, with_hash=False):
 def inherit_checkpoint_config(args, checkpoint):
     """Inherit exact architecture for warm-start/resume, checking explicit flags.
 
-    Only c-refine may add a previously absent residual. In particular, adding
-    the shared RGB detail branch changes decoder tensor shapes and is NOT a
-    permitted partial load. A fresh joint run can still enable that branch.
+    C-only modes may add their entire previously absent C path, never replace
+    a partially compatible base. A new high-resolution path starts C afresh;
+    it is not an exact continuation of the old residual experiment. Adding
+    the shared RGB detail branch is still forbidden (base decoder shapes change).
     """
     config = dict(checkpoint['model_config'])
     config.update(pretrained=False, encoder_checkpoint=None)
+    # v1.0/v1.1 checkpoints predate the independent high-resolution C path.
+    for key, value in dict(c_highres=False, c_highres_channels=[32, 64, 128],
+                           c_context_channels=32, c_initial_probability=.01).items():
+        config.setdefault(key, value)
+    new_highres = args.train_mode == 'c-highres' and not config['c_highres']
+    if args.train_mode == 'c-highres':
+        if config['c_refinement']:
+            raise ValueError('C_HIGHRES_REQUIRES_BASELINE_WITHOUT_C_REFINEMENT: '
+                             'initialize from the original joint baseline, not the residual run')
+        if new_highres and args.resume:
+            raise ValueError('C_HIGHRES_RESUME_REQUIRES_ITS_OWN_CHECKPOINT: use --init-from for a new branch')
+        config['c_highres'] = True
+        if new_highres:
+            for key in ('c_highres_channels', 'c_context_channels', 'c_initial_probability'):
+                config[key] = getattr(args, key)
+            # Checkpointing is an execution policy, not a change to base tensors.
+            # It can be selected for the NEW C branch, then is locked on resume.
+            if 'gradient_checkpointing' in getattr(args, '_explicit_model_fields', ()):
+                config['gradient_checkpointing'] = args.gradient_checkpointing
     if args.train_mode == 'c-refine':
+        if config['c_highres']:
+            raise ValueError('C_REFINEMENT_AND_HIGHRES_ARE_MUTUALLY_EXCLUSIVE')
         config['c_refinement'] = True
     mapping = {'encoder': 'encoder_name', 'pretrained': 'pretrained',
                'encoder_checkpoint': 'encoder_checkpoint', 'decoder_channels': 'decoder_channels',
                'detail_branch': 'detail_branch', 'c_refinement': 'c_refinement',
                'detail_channels': 'detail_channels', 'drop_path': 'drop_path',
-               'gradient_checkpointing': 'gradient_checkpointing'}
+               'gradient_checkpointing': 'gradient_checkpointing',
+               'c_highres': 'c_highres', 'c_highres_channels': 'c_highres_channels',
+               'c_context_channels': 'c_context_channels',
+               'c_initial_probability': 'c_initial_probability'}
     explicit = getattr(args, '_explicit_model_fields', ())
     for name, key in mapping.items():
         requested, inherited = getattr(args, name), config[key]
@@ -1453,11 +1597,13 @@ def inherit_checkpoint_config(args, checkpoint):
     return model_config(args)
 
 
-def load_initial_weights(model, checkpoint, allow_new_c_refiner=False):
+def load_initial_weights(model, checkpoint, allow_new_c_refiner=False, allow_new_c_highres=False):
     """Copy complete trusted EAFD weights, never optimizer/RNG/epoch state.
 
     A zero-initialized new C residual starts with the exact baseline prediction.
-    Reject every other missing, unexpected or shape-mismatched parameter/buffer.
+    An independent high-resolution C path is newly learned (NOT zero-residual
+    initialized); only F/G/D remain equal to the base. Reject every other
+    missing, unexpected or shape-mismatched parameter/buffer.
     """
     state = checkpoint.get('model')
     if not isinstance(state, dict) or not all(isinstance(v, torch.Tensor) for v in state.values()):
@@ -1470,18 +1616,26 @@ def load_initial_weights(model, checkpoint, allow_new_c_refiner=False):
     new_refiner = bool(allow_new_c_refiner and allowed and missing == allowed
                        and not checkpoint.get('model_config', {}).get('c_refinement', False)
                        and not any(k.startswith('c_refiner.') for k in state))
-    if unexpected or mismatched or (missing and not new_refiner):
+    allowed_highres = {k for k in expected if k.startswith('c_highres_branch.')}
+    new_highres = bool(allow_new_c_highres and allowed_highres and missing == allowed_highres
+                       and not checkpoint.get('model_config', {}).get('c_highres', False)
+                       and not checkpoint.get('model_config', {}).get('c_refinement', False)
+                       and not any(k.startswith(('c_highres_branch.', 'c_refiner.')) for k in state))
+    if unexpected or mismatched or (missing and not (new_refiner or new_highres)):
         raise ValueError(f'INITIAL_MODEL_CONTRACT_MISMATCH: missing={sorted(missing)}, '
                          f'unexpected={sorted(unexpected)}, shape={sorted(mismatched)}')
     if new_refiner:
         nn.init.zeros_(model.c_refiner[-1].weight)
         nn.init.zeros_(model.c_refiner[-1].bias)
+    if new_refiner or new_highres:
         combined = model.state_dict()
         combined.update(state)
         model.load_state_dict(combined, strict=True)
     else:
         model.load_state_dict(state, strict=True)
     return {'new_zero_initialized_c_refiner': new_refiner,
+            'new_independent_c_highres': new_highres,
+            'c_prediction_inherited': not new_highres,
             'inherited_tensor_count': len(state), 'new_tensor_keys': sorted(missing)}
 
 
@@ -1625,18 +1779,20 @@ def train(args):
                                'source_cursor': initial.get('cursor'),
                                'dataset_fingerprint': meta['fingerprint'],
                                'policy': 'complete_base_weights_new_optimizer_scheduler_rng_cursor'}
-    elif saved and (args.initialization or args.train_mode == 'c-refine'):
+    elif saved and (args.initialization or args.train_mode in ('c-refine', 'c-highres')):
         config = inherit_checkpoint_config(args, saved)
     else:
         config = model_config(args)
-    if args.train_mode == 'c-refine':
-        if not (initial or saved) or not config['c_refinement']:
-            raise ValueError('C_REFINE_REQUIRES_INIT_FROM_OR_ITS_OWN_RESUME')
+    c_only = args.train_mode in ('c-refine', 'c-highres')
+    if c_only:
+        path_key = 'c_refinement' if args.train_mode == 'c-refine' else 'c_highres'
+        if not (initial or saved) or not config[path_key]:
+            raise ValueError('C_ONLY_REQUIRES_INIT_FROM_OR_ITS_OWN_RESUME')
         if args.factor_weights not in ([1.] * 4, [1., 0., 0., 0.]):
-            raise ValueError('C_REFINE_USES_C_ONLY_FACTOR_WEIGHTS: omit --factor-weights or use 1 0 0 0')
+            raise ValueError('C_ONLY_FACTOR_WEIGHTS: omit --factor-weights or use 1 0 0 0')
         args.factor_weights = [1., 0., 0., 0.]
     if args.selection_metric == 'auto':
-        args.selection_metric = 'c-iou' if args.train_mode == 'c-refine' else 'macro-positive-dice'
+        args.selection_metric = 'c-iou' if c_only else 'macro-positive-dice'
     selected_val = val_records[:args.limit_val] if args.limit_val else val_records
     if args.selection_metric == 'c-iou' and not any(r['factor_pixel_counts']['C'] > 0 for r in selected_val):
         raise ValueError('C_IOU_SELECTION_REQUIRES_C_POSITIVE_VALIDATION_IMAGES')
@@ -1662,10 +1818,12 @@ def train(args):
     if saved:
         model.load_state_dict(saved['model'], strict=True)
     elif initial:
-        initialized = load_initial_weights(model, initial, allow_new_c_refiner=args.train_mode == 'c-refine')
+        initialized = load_initial_weights(model, initial,
+                         allow_new_c_refiner=args.train_mode == 'c-refine',
+                         allow_new_c_highres=args.train_mode == 'c-highres')
         if rank == 0:
             print(json.dumps({'event': 'warm_start', **initialized, 'initialization': args.initialization}), flush=True)
-    if args.train_mode == 'c-refine':
+    if c_only:
         model.set_c_only_training()
     # Release source optimizer state: this experiment intentionally starts fresh.
     del initial
@@ -1813,7 +1971,7 @@ def train(args):
                     stop = bool(reduce_array([int(stop)], device, world)[0])
                 if args.log_every and cursor['global_step'] % args.log_every == 0 and rank == 0:
                     print(json.dumps({'event': 'train', **cursor, 'loss_rank0': accumulated_loss,
-                                      'encoder_lr': (0. if args.train_mode == 'c-refine' else optimizer.param_groups[0]['lr']),
+                                      'encoder_lr': (0. if c_only else optimizer.param_groups[0]['lr']),
                                       'decoder_lr': optimizer.param_groups[-1]['lr'],
                                       'elapsed_seconds': round(time.monotonic() - started, 1)}, ensure_ascii=False), flush=True)
                 due = args.save_every_steps > 0 and advanced and cursor['global_step'] % args.save_every_steps == 0
@@ -2294,13 +2452,22 @@ def build_parser():
     train_parser.add_argument('--decoder-channels', type=int, nargs=5, default=[256, 128, 64, 32, 16], action=_RecordModelValue)
     train_parser.add_argument('--detail-branch', action=_RecordModelBoolean, default=False)
     train_parser.add_argument('--c-refinement', action=_RecordModelBoolean, default=False)
+    train_parser.add_argument('--c-highres', action=_RecordModelBoolean, default=False,
+                              help='Independent native-resolution C encoder/decoder, not a residual or super-resolution')
+    train_parser.add_argument('--c-highres-channels', type=int, nargs=3, default=[32, 64, 128],
+                              action=_RecordModelValue, metavar=('FULL', 'HALF', 'QUARTER'),
+                              help='C RGB encoder widths at strides 1, 2, 4; affects memory/compute')
+    train_parser.add_argument('--c-context-channels', type=int, default=32, action=_RecordModelValue,
+                              help='Projection width per ConvNeXt context stage in the C path')
+    train_parser.add_argument('--c-initial-probability', type=float, default=.01, action=_RecordModelValue,
+                              help='New C head bias sigmoid prior, NOT a calibrated damage probability')
     train_parser.add_argument('--detail-channels', type=int, default=16, action=_RecordModelValue)
     train_parser.add_argument('--drop-path', type=float, default=.1, action=_RecordModelValue)
     train_parser.add_argument('--gradient-checkpointing', action=_RecordModelBoolean, default=False)
-    train_parser.add_argument('--train-mode', choices=('joint', 'c-refine'), default='joint',
-                              help='c-refine inherits a complete baseline and freezes it; only C residual is trained')
+    train_parser.add_argument('--train-mode', choices=('joint', 'c-refine', 'c-highres'), default='joint',
+                              help='C-only modes freeze a complete baseline: residual correction or independent high-resolution C')
     train_parser.add_argument('--selection-metric', choices=('auto', 'macro-positive-dice', 'c-iou'), default='auto',
-                              help='auto: macro positive Dice for joint, strict pooled C IoU for c-refine')
+                              help='auto: macro positive Dice for joint, strict pooled C IoU for C-only modes')
     train_parser.add_argument('--epochs', type=int, default=50)
     train_parser.add_argument('--batch-size', type=int, default=12, help='Training tile microbatch PER GPU/rank')
     train_parser.add_argument('--grad-accum', type=int, default=4)
@@ -2369,7 +2536,7 @@ def validate_args(args):
             raise ValueError(f'{name} must contain finite numbers')
     for name in ('tile_size', 'tile_stride', 'batch_size', 'val_batch_size', 'grad_accum', 'epochs',
                  'tiles_per_image', 'cpu_threads', 'interop_threads', 'worker_threads', 'prefetch_factor',
-                 'val_every', 'prepare_workers', 'detail_channels', 'dice_smooth', 'eps'):
+                 'val_every', 'prepare_workers', 'detail_channels', 'c_context_channels', 'dice_smooth', 'eps'):
         if hasattr(args, name) and getattr(args, name) <= 0:
             raise ValueError(f'--{name.replace("_", "-")} must be positive')
     for name in ('num_workers', 'ram_cache_mb', 'train_count', 'val_count', 'limit', 'limit_val',
@@ -2391,8 +2558,13 @@ def validate_args(args):
     if args.command == 'train':
         if args.c_topology_weight < 0 or not 1 <= args.c_skeleton_iterations <= 64:
             raise ValueError('C topology weight must be nonnegative; skeleton iterations must be 1..64')
-        if args.train_mode == 'c-refine' and not (args.init_from or args.resume):
-            raise ValueError('c-refine requires --init-from (new experiment) or --resume (its continuation)')
+        if args.train_mode in ('c-refine', 'c-highres') and not (args.init_from or args.resume):
+            raise ValueError(f'{args.train_mode} requires --init-from (new experiment) or --resume (its continuation)')
+        if ((args.c_highres or args.train_mode == 'c-highres')
+                and (args.c_refinement or args.train_mode == 'c-refine')):
+            raise ValueError('C_REFINEMENT_AND_HIGHRES_ARE_MUTUALLY_EXCLUSIVE')
+        if any(v <= 0 for v in args.c_highres_channels) or not 0 < args.c_initial_probability < 1:
+            raise ValueError('C highres widths must be positive and initial probability must be in (0,1)')
         if args.init_from and args.encoder_checkpoint:
             raise ValueError('--init-from and --encoder-checkpoint are different initialization modes')
         if args.lr <= 0 or args.encoder_lr <= 0 or args.bce_weight + args.dice_weight <= 0:

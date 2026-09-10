@@ -188,6 +188,8 @@ python /home/sms/workspace/EAFD/Training/train_eafd.py predict \
 
 ## C 개선 워크플로: 기존 baseline을 보존하는 별도 실험
 
+이 절의 `c-refine`은 기존 C logit에 작은 residual을 더하는 보정 실험입니다. 별도의 고해상도 C encoder/decoder를 새로 학습하려면 아래 **독립 고해상도 C 학습 (`c-highres`)** 절을 사용하십시오. 두 모드는 같은 실험을 이어가는 옵션이 아닙니다.
+
 이 절은 **완성된 baseline의 F/G/D 기능을 유지하면서 C 분할만 개선하는 새 실험**입니다. 기존 합성 RGB·요인 마스크·manifest·시편 ROI·train/validation 인덱스를 그대로 사용합니다. `prepare` 재실행, C 마스크 확장·재생성, 합성 데이터 재생성은 필요하지 않습니다. 인덱스는 원본 이미지/마스크 경로를 기억할 뿐 원본을 대체하지 않으므로 해당 파일도 계속 있어야 합니다.
 
 진행 중인 baseline 작업은 중단하거나 수정하지 않습니다. **그 작업이 사용하는 실행 코드·환경·checkpoint 폴더를 교체하지 말고**, C 개선 코드는 별도 checkout에서 사용하십시오. 아래 예시는 baseline이 끝나 `best.pt`가 더 이상 갱신되지 않는 상태를 전제로 합니다. 기존 baseline을 다시 재개할 때는 그때 사용한 원래 코드와 설정을 유지해야 하며, 새 코드로 바꾸어 `--resume`하면 코드 식별 계약이 달라질 수 있습니다.
@@ -302,7 +304,120 @@ python "$eafd_c_script" evaluate \
 
 baseline과 보조 loss 0 실험도 checkpoint 및 평가 출력 경로만 각 실험에 맞춰 같은 조건으로 평가합니다. **전체 validation의 strict C IoU·Dice·precision/recall·C 부재 오검출**, F/G/D 보존, EAFD 합집합을 함께 확인하십시오. 24+8 audit 표본에서 좋아 보인다는 것만으로 전체 성능 향상을 결론내리지 않습니다. `evaluate`의 기본 요약 `selection_score`는 기존 macro positive Dice이므로, C 실험끼리 비교할 때는 `factors.C.iou`를 확인합니다. threshold sweep으로 후속 설정을 고르면 validation에서만 선택하고 독립 실사 test 전에는 고정합니다.
 
-## C 개선 구현의 실행 검증
+## 독립 고해상도 C 학습 (`c-highres`)
+
+### 1. 무엇이 달라지고 무엇이 유지되는가
+
+`c-highres`는 작은 residual 보정만으로 C 학습이 정체되는 경우 비교할 **별도의 C 분할 구조**입니다. 원본 RGB의 512×512 타일을 stride 1/2/4의 학습 가능한 C 전용 encoder에 넣고, 동결한 ConvNeXt V2-Base의 네 stage 특징을 문맥 정보로 결합하여 **독립 C decoder**에서 원해상도 C logit을 예측합니다. 기존 C logit에 보정값을 더하는 구조가 아닙니다.
+
+| 항목 | 기존 `c-refine` | 새 `c-highres` |
+|---|---|---|
+| C 학습 경로 | RGB·공유 decoder 특징·초기 C logit을 받는 residual refiner | stride 1/2/4 C encoder + 네 Base stage 문맥 결합 + 독립 C decoder |
+| 처음 경로를 추가할 때의 C 결과 | 새 residual이 0이면 baseline C와 같음 | C 경로를 새로 초기화하므로 baseline C와 같다는 보장 없음 |
+| F/G/D | 공유 본체를 동결하고 기존 출력 유지 | 공유 본체를 동결하고 기존 출력 유지 |
+| 기존 시험의 5,393개 파라미터 | 당시 `detail_channels=16` residual 설정의 수치 | 이 수치를 적용하면 안 됨; 새 구조의 실제 파라미터·메모리 확인 필요 |
+
+기존 `--detail-branch`는 공유 decoder에 연결되는 보조 분기입니다. 새 C encoder/decoder와 다른 옵션이며, `c-highres`를 쓰기 위해 baseline에 없던 `--detail-branch`를 켜지 않습니다. baseline의 공유 구조는 그대로 상속합니다. 기본 새 C 채널은 `32 64 128`, 문맥 채널은 `32`, C head bias의 초기 prior 설정은 `0.01`입니다. 이 값은 초기화 설정이지 물리적으로 보정된 동해 확률·C 면적 비율·H/M/L 점수가 아닙니다. 초반 C 결과는 baseline보다 낮을 수도 있으며, 학습 후 고정 validation으로 비교해야 합니다.
+
+공유 Base·decoder·F/G/D 경로는 동결하고 평가 모드로 유지하며 C 전용 경로만 학습합니다. **동일 입력·같은 실행 조건에서는 F/G/D 함수와 출력의 보존**이 목표입니다. 구현 검증에서는 공유 tensor와 F/G/D 출력의 비트 일치도 확인하고, 장치·정밀도·라이브러리를 바꾼 결과까지 비트 동일하다고 해석하지 않습니다. C는 새로 예측하므로 EAFD 합집합도 달라질 수 있습니다. EAFD는 여전히 최종 C/F/G/D의 정확한 OR입니다.
+
+학습형 초해상도(SR), 원본 확대·보간으로 만든 가짜 세부 특징, C 정답 마스크 팽창을 추가하는 방식이 아닙니다. 기존 원해상도 RGB·C/F/G/D 마스크·manifest·ROI·고정 인덱스를 그대로 사용하므로 **다시 `prepare`할 필요가 없습니다.** 새 구조가 원래 C 주석의 의미적 정확성까지 보장하는 것은 아니므로 source C 라벨 품질의 불확실성과 별도 실사 검증 필요성은 남습니다.
+
+### 2. 기존 baseline에서 새 C 경로 추가
+
+처음 고해상도 C 경로를 추가할 때의 입력은 **C residual/highres가 없는 원래 baseline**의 완성된 EAFD `best.pt`입니다. `model_config.c_refinement=True`인 기존 `c-refine` checkpoint를 `--init-from`으로 넘기는 것은 지원하지 않으며 오류로 거부합니다. 이미 학습한 `c-refine` 결과를 일부 잘라 넣거나 checkpoint 설정을 편집하지 마십시오. 현재 C 실험을 진행 상태까지 정확히 이어갈 때는 그 실험의 `latest.pt`에 `--resume`을 사용합니다.
+
+이미 `c-highres`로 학습한 checkpoint를 **동일한 highres 구조의 `--init-from`**으로 사용하는 것은 가능합니다. 이 경우 C 경로를 포함한 모델 가중치를 상속하고, optimizer·scheduler·RNG·cursor를 초기화하는 **또 다른 새 실험**입니다. 기존 highres 학습을 그대로 이어가는 `--resume`과 구분하고, 새 출력 폴더를 사용하십시오. 이 절의 첫 실행 예시는 기존 highres 결과를 재사용하는 경우가 아니라 원래 baseline에서 새 C 경로를 만드는 경우입니다.
+
+| 구분 | 경로/옵션 |
+|---|---|
+| 필수 기존 인덱스 | `/home/sms/workspace/data/Raw_data/training_indexes/frozen_100k_v1` |
+| 필수 baseline 초기 가중치 | `/home/sms/workspace/data/Raw_data/training_runs/convnextv2_base_v1/best.pt` |
+| 구버전 출처 확인 기록 | 위 `best.pt` 옆의 원래 `run.json`; 데이터 fingerprint가 checkpoint에 없을 때 필요 |
+| 필수 새 본 학습 출력 | `/home/sms/workspace/data/Raw_data/training_runs/convnextv2_c_highres_v3` |
+| 선택 데이터 경로 | `--data-dir`: 원본 RGB/마스크 루트가 이동했을 때만 지정 |
+| 선택 캐시 경로 | 기본 RAM 모드에는 불필요; disk를 선택할 때만 `--cache-dir` 필요 |
+
+baseline 가중치와 구조·고정 split 출처는 상속하지만, **처음 추가하는 C 경로는 새로 초기화**합니다. `--init-from`의 optimizer·scheduler·scaler·RNG·cursor도 항상 새 실험으로 시작하며, 기존 highres checkpoint를 초기값으로 쓰는 경우에만 C 경로 가중치까지 상속합니다. `--encoder-checkpoint`로 대체하거나 `--init-from`과 `--resume`을 함께 지정하지 않습니다.
+
+아래 실행 경로는 서버에 등록된 실제 EAFD 저장소 경로이며, **해당 서버 코드에 PR 변경 사항을 적용한 후** 사용합니다. PR 생성·머지는 서버 코드의 자동 배포가 아닙니다. 기존 학습이 진행 중이거나 구버전 checkpoint를 정확히 재개할 계획이면 **기존 checkout의 코드·환경·출력 폴더를 보존**하고, 새 코드는 별도 checkout에 설치한 뒤 첫 줄을 그 실제 설치 경로로 바꾸십시오. 이후 명령은 같은 Bash 세션에서 이어서 사용합니다.
+
+```bash
+eafd_chighres_script=/home/sms/workspace/EAFD/Training/train_eafd.py
+eafd_chighres_args=(
+  --index-dir /home/sms/workspace/data/Raw_data/training_indexes/frozen_100k_v1
+  --train-mode c-highres --selection-metric auto
+  --c-highres-channels 32 64 128 --c-context-channels 32 --c-initial-probability 0.01
+  --device cuda --precision fp16 --gradient-checkpointing
+  --tile-size 512 --tile-stride 256
+  --optimizer adamw --lr 1e-4 --seed 42
+  --c-topology-weight 0.1 --c-skeleton-iterations 10 --crop-c-probability 0.5
+  --cache-mode ram --ram-cache-mb 256 --save-every-steps 250
+)
+```
+
+이 예시는 **사용자가 서버 사양에 맞춰 설정한 배치·CPU·worker 값을 낮추거나 덮어쓰지 않도록 관련 옵션을 생략**합니다. 현재 코드의 기본값은 학습 batch 12, accumulation 4, CPU threads 16, DataLoader workers 16, validation tile batch 4이며 본 학습·평가에서 그대로 사용합니다. 단일 GPU의 일반적인 유효 배치는 `12×4=48`타일이고 마지막 불완전 구간은 다를 수 있습니다. 사용자가 별도 CLI 값을 선택했다면 해당 옵션을 추가하여 그대로 사용하고 재개 시에도 유지하십시오. 메모리와 처리량은 실행 환경에 따라 달라지며 worker별 캐시 한도는 전체 메모리 상한이 아닙니다. 새 C 경로를 처음 추가할 때는 baseline에서 꺼져 있던 `--gradient-checkpointing`을 켤 수 있지만, 이후 같은 C 실험을 재개할 때는 그 설정을 유지해야 합니다.
+
+### 3. 짧은 기능 검증 후 별도 본 학습
+
+먼저 **별도 smoke 출력 폴더**에서 1 epoch를 최대 2 microbatch로 제한하여 loss·역전파·저장과 작은 validation 실행이 되는지 확인합니다. 학습 batch·CPU threads·workers·validation batch는 본 학습과 같은 기존 값을 유지하고, 이 기능 시험에서만 accumulation을 1로 지정하므로 optimizer 갱신 조건은 본 학습과 다릅니다. `--limit-val 32`는 원래 고정 validation의 앞 32장만 사용하는 기능 검증으로, C IoU 선택에 필요한 C 양성이 들어 있어야 합니다. 양성이 없다는 오류가 나면 표본 수를 늘려야 하며 라벨이나 split을 수정해서는 안 됩니다.
+
+```bash
+python "$eafd_chighres_script" train "${eafd_chighres_args[@]}" \
+  --init-from /home/sms/workspace/data/Raw_data/training_runs/convnextv2_base_v1/best.pt \
+  --output-dir /home/sms/workspace/data/Raw_data/training_runs/convnextv2_c_highres_v3_smoke \
+  --epochs 1 --warmup-epochs 0 --grad-accum 1 \
+  --train-steps-per-epoch 2 --limit-val 32
+```
+
+smoke 성공은 실행 가능한지 확인한 것이지 C 개선이나 전체 10,000장 validation 성능 확인이 아닙니다. smoke의 `best.pt`/`latest.pt`를 본 학습에 재개하거나 최종 모델로 비교하지 않습니다. 기능 검증 후 기존 하드웨어 설정을 유지하고, **원래 baseline에서 다시 초기화**하여 새 본 학습 폴더에서 시작합니다.
+
+```bash
+python "$eafd_chighres_script" train "${eafd_chighres_args[@]}" \
+  --init-from /home/sms/workspace/data/Raw_data/training_runs/convnextv2_base_v1/best.pt \
+  --output-dir /home/sms/workspace/data/Raw_data/training_runs/convnextv2_c_highres_v3 \
+  --epochs 30 --warmup-epochs 2
+```
+
+30 epochs/warmup 2는 비교·튜닝을 위한 시작 예시이지 수렴 기간이나 성능 향상 보장이 아닙니다. 현재 자동 early stopping/patience 옵션은 없습니다. 실행 중 임의로 epoch/LR을 바꾸어 같은 실험을 재개하기보다, checkpoint를 보존하고 필요하면 별도 조건의 새 실험으로 비교합니다. `--max-steps`는 optimizer step 상한으로 일시 정지하는 옵션이며 early stopping과 다릅니다.
+
+`auto` 선택 기준은 C 전용 모드에서 **strict pooled C IoU**입니다. C 부재 이미지의 오검출도 포함하고, 전체 factor/EAFD 지표는 함께 남깁니다. 보조 topology loss의 soft-clDice나 1~2픽셀 tolerance 점수로 strict 평가를 대체하지 않습니다. 보조 loss의 영향을 분리하려면 같은 baseline·seed·데이터·구조·crop 조건으로 `--c-topology-weight 0`인 별도 실험을 비교하십시오.
+
+### 4. 정확한 재개와 전체 평가
+
+본 학습과 같은 코드·라이브러리·모드·인덱스·구조·학습/validation 설정을 유지하고 `--init-from`만 제외한 채 아래처럼 재개합니다. `c-refine`이나 baseline의 checkpoint를 이 명령에 혼용하지 마십시오.
+
+```bash
+python "$eafd_chighres_script" train "${eafd_chighres_args[@]}" \
+  --output-dir /home/sms/workspace/data/Raw_data/training_runs/convnextv2_c_highres_v3 \
+  --epochs 30 --warmup-epochs 2 --resume latest
+```
+
+작은 subset으로 학습·검증한 checkpoint를 설정만 바꾸어 전체 validation을 사용한 학습의 재개로 취급하지 않습니다. `--max-steps`로 멈췄다면 상한을 늘리거나 `--max-steps 0`으로 해제하고, checkpoint에 기록된 나머지 계약은 유지합니다.
+
+```bash
+python "$eafd_chighres_script" evaluate \
+  --index-dir /home/sms/workspace/data/Raw_data/training_indexes/frozen_100k_v1 \
+  --checkpoint /home/sms/workspace/data/Raw_data/training_runs/convnextv2_c_highres_v3/best.pt \
+  --split val --device cuda --precision fp16 \
+  --tile-size 512 --tile-stride 256 --thresholds 0.5 0.5 0.5 0.5 \
+  --cache-mode ram --ram-cache-mb 256 \
+  --output /home/sms/workspace/data/Raw_data/training_runs/convnextv2_c_highres_v3/validation_full.json
+```
+
+이 명령은 `--limit-val`을 지정하지 않아 해당 인덱스의 validation 전체를 평가합니다. 실제 split이 10,000장인지 인덱스 기록과 결과의 `images`로 확인하십시오. baseline 및 이전 `c-refine`도 같은 전체 split·타일·threshold·장치/정밀도로 평가하여 **`factors.C.iou`와 Dice·precision/recall·C 부재 오검출, F/G/D 보존, EAFD 합집합**을 비교합니다. 동일한 `audit-c` 표본을 추가로 관찰할 수 있지만 표본 검수를 전체 성능 평가로 대체하지 않습니다. C 라벨과 실제 균열의 일치 여부, 미지 실사 일반화와 물리적 동해 확증은 별도 검증 과제로 남습니다.
+
+### 5. 독립 고해상도 C 구현의 실행 검증
+
+- 전체 unittest 82개가 통과했습니다. 기존 69개와 신규 13개로, 단일 프로세스 및 2-rank 실행의 optimizer/scaler/state 재개 일치와 gradient checkpointing ON/OFF 동등성을 포함합니다.
+- RTX 3090, PyTorch `2.5.1+cu121`에서 실제 epoch-48 Base `best.pt`를 초기값으로 사용해 **원해상도 512×512, batch 12, CPU threads 16, fp16, gradient checkpointing ON** 조건의 forward/backward 및 optimizer 2회 갱신을 확인했습니다. loss와 새 C 경로의 42개 학습 파라미터 tensor gradient가 모두 유한했습니다. 이 설정의 C 경로 학습 파라미터는 976,513개입니다.
+- 검사 전후 공유 본체의 410개 tensor가 bitwise 동일했고, 동일 입력의 fp32 F/G/D logits도 bitwise 동일했습니다. 입력 tensor와 원래 checkpoint의 SHA256도 변하지 않았습니다. 이는 검사한 실행 조건에서의 보존 확인이지 모든 장치·정밀도 조합의 동일성 보장은 아닙니다.
+- 위 별도 CUDA 검사에서 PyTorch allocator의 peak allocated는 5,804 MiB, peak reserved는 6,290 MiB였습니다. 전체 GPU 사용량이나 DataLoader·전체 validation을 포함한 본 학습 최대 메모리를 나타내지 않으며 OOM이 없다는 보장도 아닙니다.
+- 별도 격리 CLI 기능 시험으로 `--init-from` → 1 step 일시 정지 → `--resume` → 2번째 step → 원해상도 overlapping tile validation 32장 → `best.pt`/`latest.pt` 및 완료 상태 저장까지 확인했습니다. 이 CLI 시험만 batch 2/CPU threads 2/workers 0의 개별 옵션을 사용했으며, 본 학습 권장 설정이나 기본값 변경이 아닙니다.
+- **코드의 기존 기본값(batch 12, accumulation 4, CPU threads 16, workers 16, validation batch 4)은 변경하지 않았습니다.** 검증은 서버의 임시 격리 코드 복사본과 별도 출력에서 수행했으며 운영 EAFD 코드·원본/마스크·기존 인덱스·source 모델은 그대로 보존했습니다.
+- 위 검사는 실행·재개·동결 계약의 기능 확인입니다. 새 C 경로를 2 step 갱신한 결과나 작은 validation subset으로 **C 성능 개선, 전체 10,000장 validation 성능, 미지 실사 일반화 또는 물리적 동해 진단 정확도를 확인한 것은 아닙니다.**
+
+## 기존 C residual 보정 구현의 실행 검증
 
 - 오프라인 테스트 69개: 기존 37개에 C 검수 7개, topology loss 14개, C 초기화/동결/계약 10개, C 전용 2-rank CPU Gloo 통합 1개를 추가했습니다. 보조 loss OFF일 때 기존 loss/gradient 유지, ON일 때 C만의 보조 gradient, 원본 정답 불변을 검사합니다.
 - C 전용 실험을 중단·재개했을 때 연속 실행과 모델·optimizer·scheduler·검증 결과가 일치했습니다. 동일 입력에서 F/G/D 출력 및 공유 본체 tensor가 보존되고 C만 갱신되는 것을 검사했습니다. 이는 CPU 검사 결과이며 CUDA의 비트 동일성까지 보장하지 않습니다.
