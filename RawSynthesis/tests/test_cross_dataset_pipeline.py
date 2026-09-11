@@ -25,9 +25,8 @@ except ImportError:  # pragma: no cover
 
 def _config() -> dict:
     config = load_config()
-    # v10 surface donors are coherent whole-specimen atlases.  Keep their
-    # production 512 px representation even though these contract fixtures
-    # synthesize tiny 64 px outputs.
+    # v12 surface donors retain native appearance alongside their shared
+    # 512 px semantic/support frame, even when these fixtures output 64 px.
     config["assets"]["normalized_size"] = 512
     config["assets"]["maximum_assets_per_factor_per_source"] = 4
     config["synthesis"].update(
@@ -250,6 +249,14 @@ class CrossDatasetPipelineTests(unittest.TestCase):
                 "eafd.background_manifest.v1",
             )
             self.assertEqual(len(summary["donor_banks"]), 1)
+            self.assertEqual(
+                summary["donor_banks"][0]["bank_schema_version"],
+                "eafd.factor_asset_bank.v12",
+            )
+            self.assertEqual(
+                summary["donor_banks"][0]["surface_atlas_geometry"]["native_appearance"]["policy_id"],
+                "source_specimen_bbox_native_relative_log_appearance_v1",
+            )
             self.assertEqual(record["schema_version"], "eafd.synthetic_record.v11")
             self.assertEqual(record["background_sample_id"], "20_0_1")
             self.assertTrue(record["source_declared_clean"])

@@ -336,7 +336,7 @@ class AssetExtractionTests(unittest.TestCase):
             manifest = index_raw_folder(root, config=config)
             bank = build_asset_bank(manifest, output_root=root / "bank", config=config)
 
-            self.assertEqual(bank["schema_version"], "eafd.factor_asset_bank.v11")
+            self.assertEqual(bank["schema_version"], "eafd.factor_asset_bank.v12")
             self.assertGreater(bank["summary"]["asset_count"], 0)
             self.assertEqual(
                 {asset["primary_factor"] for asset in bank["assets"]}, {"F"}

@@ -2306,7 +2306,7 @@ class PipelineSmokeTests(unittest.TestCase):
             )
             self.assertEqual(raw_manifest["schema_version"], "eafd.raw_manifest.v3")
             self.assertEqual(
-                asset_manifest["schema_version"], "eafd.factor_asset_bank.v11"
+                asset_manifest["schema_version"], "eafd.factor_asset_bank.v12"
             )
             summary = generate_dataset(
                 raw_manifest,

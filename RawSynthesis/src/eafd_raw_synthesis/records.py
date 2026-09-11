@@ -184,6 +184,23 @@ class AssetRecord:
         "e3b0c44298fc1c149afbf4c8996fb924"
         "27ae41e4649b934ca495991b7852b855"
     )
+    # v12 separately attests native relative appearance, without altering C
+    # geometry. Factor patches retain the not-applicable empty defaults.
+    native_appearance_policy_id: str = "not_applicable"
+    native_appearance_shape_hw: tuple[int, int] = (0, 0)
+    native_appearance_support_pixel_count: int = 0
+    native_relative_log_luminance_sha256: str = (
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    )
+    native_relative_log_chroma_sha256: str = (
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    )
+    native_appearance_support_sha256: str = (
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    )
+    native_appearance_sha256: str = (
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    )
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -193,6 +210,7 @@ class AssetRecord:
         data["native_c_geometry_shape_hw"] = list(
             self.native_c_geometry_shape_hw
         )
+        data["native_appearance_shape_hw"] = list(self.native_appearance_shape_hw)
         for key in (
             "source_dataset_fingerprint",
             "source_bank_id",
@@ -217,11 +235,27 @@ class AssetRecord:
                 "ASSET_V11_NATIVE_C_ATTESTATION_MISSING: "
                 + ",".join(missing)
             )
+        required_v12_native_appearance_fields = {
+            "native_appearance_policy_id", "native_appearance_shape_hw",
+            "native_appearance_support_pixel_count",
+            "native_relative_log_luminance_sha256",
+            "native_relative_log_chroma_sha256",
+            "native_appearance_support_sha256", "native_appearance_sha256",
+        }
+        missing = sorted(required_v12_native_appearance_fields - set(data))
+        if missing:
+            raise KeyError(
+                "ASSET_V12_NATIVE_APPEARANCE_ATTESTATION_MISSING: "
+                + ",".join(missing)
+            )
         values = dict(data)
         values["source_bbox_xyxy"] = tuple(values["source_bbox_xyxy"])
         values["transfer_crop_xyxy"] = tuple(values["transfer_crop_xyxy"])
         values["semantic_factors"] = tuple(values["semantic_factors"])
         values["native_c_geometry_shape_hw"] = tuple(
             values["native_c_geometry_shape_hw"]
+        )
+        values["native_appearance_shape_hw"] = tuple(
+            values["native_appearance_shape_hw"]
         )
         return cls(**values)
