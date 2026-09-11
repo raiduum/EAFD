@@ -90,7 +90,11 @@ def _validate_donor_asset_manifest(
     if asset_manifest.get("schema_version") != ASSET_BANK_SCHEMA_VERSION:
         raise InputContractError(
             "DONOR_BANK_REBUILD_REQUIRED: the cross-dataset contract requires "
-            f"{ASSET_BANK_SCHEMA_VERSION}"
+            f"{ASSET_BANK_SCHEMA_VERSION}; "
+            f"found={asset_manifest.get('schema_version')!r}. "
+            "Run prepare-donors with the original annotated donor directory "
+            "and a new --work-dir, then use its asset_bank. "
+            "An unchanged valid Normal background manifest can be reused."
         )
     if asset_manifest.get("factor_order") != list(FACTORS):
         raise InputContractError(
@@ -790,6 +794,7 @@ def _load_donor_banks(
         provenance.append(
             {
                 "bank_fingerprint": fingerprint,
+                "bank_schema_version": manifest["schema_version"],
                 "asset_manifest_sha256": manifest_sha256,
                 "donor_dataset_fingerprint": manifest[
                     "raw_dataset_fingerprint"
@@ -800,6 +805,9 @@ def _load_donor_banks(
                 "asset_config_fingerprint": manifest[
                     "asset_config_fingerprint"
                 ],
+                "appearance_encoding": copy.deepcopy(
+                    manifest["appearance_encoding"]
+                ),
                 "surface_atlas_geometry": manifest[
                     "surface_atlas_geometry"
                 ],

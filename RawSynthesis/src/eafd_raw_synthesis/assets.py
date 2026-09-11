@@ -28,7 +28,7 @@ from .surface_geometry import (
 from .utils import read_json, sha256_file, stable_digest, write_json_atomic
 
 
-ASSET_BANK_SCHEMA_VERSION = "eafd.factor_asset_bank.v11"
+ASSET_BANK_SCHEMA_VERSION = "eafd.factor_asset_bank.v12"
 _SEMANTIC_COMPANION_POLICY = "intersecting_component_iou_v1"
 _WHOLE_SPECIMEN_SURFACE_ATLAS_POLICY = "whole_specimen_surface_atlas_v1"
 SURFACE_ATLAS_NATIVE_C_GEOMETRY_POLICY_ID = (
@@ -38,6 +38,9 @@ SURFACE_ATLAS_NATIVE_C_RESIZE_COVERAGE_THRESHOLD = 0.33
 SURFACE_ATLAS_NATIVE_C_ROTATION_COVERAGE_THRESHOLD = 0.50
 SURFACE_ATLAS_NATIVE_C_APPEARANCE_SUPPORT_TOLERANCE_PIXELS = 1
 SURFACE_ATLAS_NATIVE_C_MAXIMUM_SUPPORT_CLIP_FRACTION = 0.01
+SURFACE_ATLAS_NATIVE_APPEARANCE_POLICY_ID = (
+    "source_specimen_bbox_native_relative_log_appearance_v1"
+)
 _SURFACE_REFERENCE_GRID_MAX_SIZE = 128
 _SURFACE_REFERENCE_SIGMA_FRACTION = 1.0 / 16.0
 SURFACE_ATLAS_MANIFEST_POLICY: dict[str, Any] = {
@@ -50,6 +53,22 @@ SURFACE_ATLAS_MANIFEST_POLICY: dict[str, Any] = {
     "appearance_support": "semantic_union_hard_zero_v1",
     "surface_boundary_policy": "overscanned_source_domain_recipient_clip_v1",
     "alpha_policy": "semantic_inner_distance_feather_no_floor_v1",
+    "native_appearance": {
+        "policy_id": SURFACE_ATLAS_NATIVE_APPEARANCE_POLICY_ID,
+        "coordinate_frame": "source_specimen_bbox_native_v1",
+        "luminance_field": "native_relative_log_luminance",
+        "chroma_field": "native_relative_log_chroma",
+        "support_field": "native_appearance_support",
+        "appearance_dtype": "float16",
+        "support_dtype": "uint8_binary",
+        "support": "semantic_union_intersect_source_specimen_hard_zero_v1",
+        "normalized_appearance_role": "preview_and_support_envelope_only_v1",
+        "continuous_resize": "native_direct_to_nominal_bilinear_antialias_downscale_v1",
+        "continuous_align_corners": False,
+        "continuous_downscale_antialias": True,
+        "digest_encoding": "c_order_little_endian_f16_u8_sha256_v1",
+        "rgb_source": "none_relative_log_fields_only_v1",
+    },
     "c_geometry": {
         "policy_id": SURFACE_ATLAS_NATIVE_C_GEOMETRY_POLICY_ID,
         "coordinate_frame": "source_specimen_bbox_native_v1",
@@ -103,6 +122,70 @@ def asset_bank_fingerprint(manifest: dict[str, Any]) -> str:
             f"DONOR_BANK_FINGERPRINT_FIELD_MISSING: {exc.args[0]}"
         ) from exc
     return stable_digest(payload)
+
+
+def native_atlas_appearance_attestation(
+    luminance: np.ndarray,
+    chroma: np.ndarray,
+    support: np.ndarray,
+) -> dict[str, Any]:
+    """Validate and attest native atlas fields without changing their values.
+
+    Float16 arrays hash as little-endian ``<f2`` and support as ``uint8``,
+    always in C order. The combined digest binds the policy, shape, support
+    count and all three per-plane hashes, independent of NPZ compression or
+    host byte order. This helper is also the loader's verification contract.
+    """
+    luminance = np.asarray(luminance)
+    chroma = np.asarray(chroma)
+    support = np.asarray(support)
+    if (
+        luminance.ndim != 2
+        or min(luminance.shape, default=0) <= 0
+        or chroma.shape != (*luminance.shape, 3)
+        or support.shape != luminance.shape
+    ):
+        raise InputContractError("ASSET_NATIVE_APPEARANCE_SHAPE_INVALID")
+    if (
+        luminance.dtype.kind != "f" or luminance.dtype.itemsize != 2
+        or chroma.dtype.kind != "f" or chroma.dtype.itemsize != 2
+        or support.dtype != np.dtype(np.uint8)
+    ):
+        raise InputContractError("ASSET_NATIVE_APPEARANCE_DTYPE_INVALID")
+    if not (np.isfinite(luminance).all() and np.isfinite(chroma).all()):
+        raise InputContractError("ASSET_NATIVE_APPEARANCE_NONFINITE")
+    if not np.all((support == 0) | (support == 1)):
+        raise InputContractError("ASSET_NATIVE_APPEARANCE_SUPPORT_NOT_BINARY")
+    outside = support == 0
+    if np.any(luminance[outside] != 0) or np.any(chroma[outside] != 0):
+        raise InputContractError("ASSET_NATIVE_APPEARANCE_OUTSIDE_SUPPORT")
+    hashes = {
+        "luminance_sha256": hashlib.sha256(
+            np.ascontiguousarray(luminance, dtype="<f2").tobytes()
+        ).hexdigest(),
+        "chroma_sha256": hashlib.sha256(
+            np.ascontiguousarray(chroma, dtype="<f2").tobytes()
+        ).hexdigest(),
+        "support_sha256": hashlib.sha256(
+            np.ascontiguousarray(support, dtype=np.uint8).tobytes()
+        ).hexdigest(),
+    }
+    shape_hw = [int(value) for value in luminance.shape]
+    support_pixel_count = int(np.count_nonzero(support))
+    return {
+        "native_appearance_policy_id": SURFACE_ATLAS_NATIVE_APPEARANCE_POLICY_ID,
+        "native_appearance_shape_hw": tuple(shape_hw),
+        "native_appearance_support_pixel_count": support_pixel_count,
+        "native_relative_log_luminance_sha256": hashes["luminance_sha256"],
+        "native_relative_log_chroma_sha256": hashes["chroma_sha256"],
+        "native_appearance_support_sha256": hashes["support_sha256"],
+        "native_appearance_sha256": stable_digest({
+            "policy_id": SURFACE_ATLAS_NATIVE_APPEARANCE_POLICY_ID,
+            "shape_hw": shape_hw,
+            "support_pixel_count": support_pixel_count,
+            **hashes,
+        }),
+    }
 
 
 def load_source_rgb(path: str | Path) -> np.ndarray:
@@ -702,7 +785,7 @@ def _whole_specimen_atlas_arrays(
     dict[str, np.ndarray],
     tuple[int, int, int, int],
 ] | None:
-    """Encode one source specimen as a normalized four-plane surface atlas.
+    """Encode native relative appearance with a normalized semantic atlas.
 
     The specimen ROI bounding box is letterboxed into one global coordinate
     frame.  All emitted semantic planes use that exact transform, so F/G/D
@@ -714,7 +797,9 @@ def _whole_specimen_atlas_arrays(
     so the recipient ROI—not a donor circle or rounded-square edge—is the sole
     visible outer clip.  The normalized alpha is recomputed after resampling
     as a true distance taper; unlike the legacy patch path it has no fixed
-    positive boundary floor.
+    positive boundary floor. Relative appearance is also stored in the
+    native specimen-bbox frame so rendering can avoid the normalized preview
+    bottleneck without introducing photographic RGB or changing any mask.
     """
 
     bbox = _specimen_bbox(specimen_roi)
@@ -760,6 +845,24 @@ def _whole_specimen_atlas_arrays(
     arrays["native_c_geometry_mask"] = np.ascontiguousarray(
         semantic_masks[FACTORS.index("C")],
         dtype=np.uint8,
+    )
+    # The appearance itself must bypass the normalized atlas too. Preserve
+    # relative fields, not donor RGB/background, in exactly the same native
+    # specimen-bbox frame as C. Explicit hard-zeroing happens before float16
+    # storage; aliases below all share these three physical payload planes.
+    arrays["native_relative_log_luminance"] = np.ascontiguousarray(
+        np.where(support, log_luminance_ratio, 0.0), dtype=np.float16,
+    )
+    arrays["native_relative_log_chroma"] = np.ascontiguousarray(
+        np.where(support[:, :, None], log_chroma_ratio, 0.0), dtype=np.float16,
+    )
+    arrays["native_appearance_support"] = np.ascontiguousarray(
+        support, dtype=np.uint8,
+    )
+    native_atlas_appearance_attestation(
+        arrays["native_relative_log_luminance"],
+        arrays["native_relative_log_chroma"],
+        arrays["native_appearance_support"],
     )
     content_box = tuple(
         int(value) for value in arrays["content_box_xyxy"].tolist()
@@ -984,6 +1087,11 @@ def build_asset_bank(
                         dtype=np.uint8,
                     ).tobytes()
                 ).hexdigest()
+                native_appearance_metadata = native_atlas_appearance_attestation(
+                    atlas_arrays["native_relative_log_luminance"],
+                    atlas_arrays["native_relative_log_chroma"],
+                    atlas_arrays["native_appearance_support"],
+                )
                 atlas_geometry_sha256 = stable_digest(
                     {
                         "policy_id": _WHOLE_SPECIMEN_SURFACE_ATLAS_POLICY,
@@ -1033,6 +1141,12 @@ def build_asset_bank(
                         "transfer_policy": (
                             _WHOLE_SPECIMEN_SURFACE_ATLAS_POLICY
                         ),
+                        "native_appearance_policy": (
+                            SURFACE_ATLAS_NATIVE_APPEARANCE_POLICY_ID
+                        ),
+                        "native_appearance_sha256": native_appearance_metadata[
+                            "native_appearance_sha256"
+                        ],
                     }
                 )
                 atlas_relative_path = (
@@ -1199,6 +1313,7 @@ def build_asset_bank(
                             native_c_geometry_sha256=(
                                 native_c_geometry_sha256
                             ),
+                            **native_appearance_metadata,
                         )
                     )
 

@@ -162,7 +162,7 @@ class WholeSpecimenSurfaceAtlasAssetTests(unittest.TestCase):
 
             self.assertEqual(
                 bank["schema_version"],
-                "eafd.factor_asset_bank.v11",
+                "eafd.factor_asset_bank.v12",
             )
             atlas_records = [
                 record
@@ -460,7 +460,7 @@ class WholeSpecimenSurfaceAtlasAssetTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(
                 InputContractError,
-                "ASSET_SURFACE_ATLAS_V11_PAYLOAD_MISSING",
+                "ASSET_SURFACE_ATLAS_V12_PAYLOAD_MISSING",
             ):
                 store.get(tampered_record["asset_id"])
 

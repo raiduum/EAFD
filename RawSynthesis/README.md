@@ -1,10 +1,12 @@
 # EAFD Raw Synthesis
 
 `eafd-raw-synth` creates deterministic synthetic RGB images and four-factor
-Early-Age Frost Damage (EAFD) masks. Version 0.11.5 uses one whole-specimen
+Early-Age Frost Damage (EAFD) masks. Version 0.12.0 uses one whole-specimen
 `surface_atlas` for every surface recipe. CF/CFG pair that atlas with a local
-C patch, while CFGD retains one coherent atlas. Surface-atlas C geometry stays
-at the source specimen-bounding-box resolution until generation. Split CF/CFG
+C patch, while CFGD retains one coherent atlas. Surface-atlas appearance and C
+geometry stay at the source specimen-bounding-box resolution until generation.
+Appearance now bypasses the intermediate normalized 512-pixel atlas; C/F/G/D
+label geometry and the existing augmentation settings are unchanged. Split CF/CFG
 also enforce a final retained-mask C-to-surface relationship before publication.
 The supported factors are only:
 
@@ -15,7 +17,7 @@ The supported factors are only:
 - `EAFD`: the exact union `C | F | G | D`
 
 Legacy fifth-factor names, annotation-confidence suffixes, and the old local
-surface-patch geometry are not part of the v0.11 contract.
+surface-patch geometry are not part of the current contract.
 
 ## Input contract
 
@@ -70,9 +72,9 @@ factor masks; the aggregate score changes the level, not the union geometry.
 When D is retained and F would otherwise be absent, F is promoted to L so the
 physical `D ⊆ F` postcondition remains true.
 
-## Version 0.11 donor representation
+## Version 0.12 donor representation
 
-`prepare-donors` creates an `eafd.factor_asset_bank.v11` bank.
+`prepare-donors` creates an `eafd.factor_asset_bank.v12` bank.
 
 For each eligible surface-bearing Frozen source, preparation writes one
 whole-specimen `surface_atlas` NPZ in source specimen-bounding-box coordinates.
@@ -86,6 +88,30 @@ and SHA-256 digest. They do not create independently cropped or warped copies.
 Consequently, the source's spatial relationships are retained in one common
 placement frame without forcing thin C geometry through the 512-pixel atlas
 label grid.
+
+Version 0.12 additionally stores source-bbox-native relative log luminance,
+relative log chroma, and binary semantic support in that NPZ. The continuous
+appearance fields are float16; their shape, support count, individual digests,
+and combined digest are attested in each atlas record. The policy ID is
+`source_specimen_bbox_native_relative_log_appearance_v1`. Generation resamples
+these appearance fields directly to the nominal placement canvas using
+bilinear interpolation, `align_corners=False`, and downsampling antialiasing;
+it does not first reduce them to the normalized 512-pixel atlas and enlarge
+them again. The low-frequency illumination reference remains the same.
+
+The normalized semantic/alpha planes, separately attested native C label,
+and local C-patch representation remain in their existing coordinate and
+sampling contracts. Native appearance does not expand a mask, change an
+F/G/D area denominator, or add another factor. It preserves available source
+detail before the unavoidable final resize/rotation; it is not super-resolution
+and cannot recover detail absent from the source.
+
+Native payloads increase bank disk usage; estimate available space before a
+full rebuild and retain the old bank for comparison. Runtime caches share one
+physical atlas across its F/G/D aliases. In addition to the existing item
+limit, the native-appearance cache has a 256 MiB resident-array budget and LRU
+eviction. One larger asset may remain resident, and live batch references can
+temporarily exceed that budget; it is not a cap on total CPU or GPU memory.
 
 Local factor patches remain only for C. They are used by `C_ONLY` and as the
 second, topmost placement in split CF/CFG recipes. F/G/D are always transferred
@@ -106,7 +132,7 @@ Their exact placement contracts are:
   local C patch; CFGD uses one coherent C/F/G/D atlas;
 - `SURFACE_ONLY`: exactly one atlas with surface damage and no retained C.
 
-The profile probabilities remain `0.05 / 0.35 / 0.60`; v0.11 does not rebalance
+The profile probabilities remain `0.05 / 0.35 / 0.60`; v0.12 does not rebalance
 H/M/L levels. The score model and H/M/L thresholds determine the retained
 level exactly as before, so the default distribution intentionally remains
 weighted toward strong, H-level training examples.
@@ -119,7 +145,7 @@ configured residual-strength interval `[0.75, 1.25]`. Only after a candidate
 has failed the unchanged visibility checks do retries sample the existing
 upper stratum `[1.15, 1.25]`; the maximum strength stays unchanged.
 
-Within each surface profile, v0.11 first selects an exact semantic pattern.
+Within each surface profile, the sampler first selects an exact semantic pattern.
 The conditional defaults are:
 
 ```text
@@ -229,8 +255,10 @@ repeating an impossible candidate through the inject retry budget.
 Rotation uses a same-parity, diagonal-padded square canvas. Padding prevents
 corner clipping at non-zero angles, while matching the nominal canvas parity
 keeps pixel centers coincident and preserves the exact zero-degree coordinate
-mapping. RGB appearance, alpha, and F/G/D receive the common normalized-atlas
-transform. Surface-atlas C instead receives the same placement and rotation
+mapping. Alpha and F/G/D receive the common normalized-atlas transform.
+Version 0.12 RGB appearance enters that placement frame directly from its
+native source bbox before the shared rotation. Surface-atlas C receives the
+same placement and rotation
 parameters directly from its native binary source mask, without first
 rasterizing its authoritative label onto the 512-pixel plane. A measured
 coverage threshold of 0.33 is used for native-mask downscaling. It is clipped
@@ -274,13 +302,15 @@ final retained exact EAFD union are restored from the clean background before
 observation augmentation and sealed again afterward.
 
 Every prepared atlas and C patch hard-zeros luminance, chroma, and alpha
-outside its canonical semantic union. The loader attests that invariant, and
+outside its canonical semantic union. A v12 atlas also hard-zeros its native
+luminance/chroma outside the native semantic support. The loader attests these
+invariants, and
 the same hard zero is re-applied after rotation. Interpolation therefore cannot
 turn an unannotated donor neighborhood into a faint synthetic appearance
 signal.
 
 The native-resolution surface-atlas C mask is never an appearance source. It
-only replaces C label geometry after the normalized appearance transform, and
+only replaces C label geometry after the appearance transform, and
 is accepted only inside the attested C support tolerance and the recipient
 specimen ROI. Any material disagreement fails closed rather than expanding C
 into unannotated or background pixels.
@@ -317,7 +347,8 @@ independent label shortcut.
 
 ## Install
 
-Python 3.10 or newer is required. From the repository root:
+Python 3.10 or newer is required. From the `RawSynthesis` directory (the
+directory containing this README and `pyproject.toml`):
 
 ```bash
 python -m venv .venv
@@ -331,34 +362,46 @@ global override before the subcommand, for example
 `eafd-raw-synth --device mps generate ...`. CPU is supported with
 `--device cpu`, but is considerably slower.
 
-## Prepare Frozen donors for v0.11
+## Upgrade scope: appearance only, not a training-data rewrite
 
-A fresh Frozen donor preparation is mandatory once after upgrading to v0.11.
-Every v10 or earlier donor bank is rejected because v11 adds the attested
-native-resolution C geometry payload. Generation also applies the new exact
-semantic-pattern contract. Once the v11 bank has been built, it can be reused
-for later generation runs unless the Frozen RGB/masks, annotation manifest,
-preparation policy, or code contract changes.
+이번 v0.12 변경은 **합성할 surface atlas 외관 신호의 중간 해상도 손실을
+줄이는 변경**입니다. Frozen 원본을 학습셋에 직접 추가하거나 원본 마스크를
+재분석하는 기능이 아닙니다. 전역 blur/색상/명도 증강, 확률적 국소 명도 보조
+신호, 요인 조합 확률, 마스크 기하·점수 기준 및 학습 옵션은 그대로 유지합니다.
+학습 CPU/worker/GPU batch 설정도 이 업그레이드에서 변경하지 않습니다.
 
-Upgrading from 0.11.4 to 0.11.5 does not change the v11 donor-bank or Normal
-background-manifest schemas, so valid existing prepared assets do not need to
-be prepared again. Reinstall the updated package and rerun `generate` into a
-new or empty output directory. The guided adjacent proposal changes the
-synthesis namespace, so v0.11.4 partial output must not be mixed with v0.11.5
-records.
+필수 작업은 새 donor bank 준비와 별도 출력의 작은 합성 비교입니다. 기존
+Normal background index는 재사용합니다. 기존 v11 bank, 10만 장 합성 데이터,
+학습 인덱스·checkpoint·진행 중인 학습은 자동 갱신하지 않습니다. 현재 학습이나
+구버전 재개가 필요하다면 기존 코드·환경·데이터를 보존하고 새 버전은 별도
+환경/checkout에서 실행하십시오. PR 생성·머지는 서버에 자동 배포되지 않습니다.
+
+## Prepare Frozen donors for v0.12
+
+A fresh Frozen donor preparation is mandatory once after upgrading to v0.12.
+**All v11 and earlier banks are rejected with `DONOR_BANK_REBUILD_REQUIRED`.**
+There is no fallback to normalized v11 appearance and no automatic migration
+of an existing bank. The v12 native appearance fields must be extracted again
+from the original RGB files, masks, and annotation manifest.
+
+Use a **new `--work-dir`**, not the path of an existing bank. Once the v12 bank
+has been built, it can be reused for later generation runs unless the Frozen
+RGB/masks, annotation manifest, preparation policy, or code contract changes.
+The new `eafd_work_v120/Frozen` path below is an output directory created by
+this command; it is not a previously required input directory.
 
 ```bash
 eafd-raw-synth prepare-donors \
-  --raw-dir /data/Raw_data/Frozen \
-  --annotation-manifest /data/Raw_data/Frozen/EAFD_all_mask_manifest.json \
-  --work-dir /data/Raw_data/eafd_work_v110/Frozen
+  --raw-dir /home/sms/workspace/data/Raw_data/Frozen \
+  --annotation-manifest /home/sms/workspace/data/Raw_data/Frozen/EAFD_all_mask_manifest.json \
+  --work-dir /home/sms/workspace/data/Raw_data/eafd_work_v120/Frozen
 ```
 
-This does not modify `Frozen`. It writes the validated raw manifest and the v11
+This does not modify `Frozen`. It writes the validated raw manifest and the v12
 asset bank under:
 
 ```text
-/data/Raw_data/eafd_work_v110/Frozen/
+/home/sms/workspace/data/Raw_data/eafd_work_v120/Frozen/
 ├── raw_manifest.json
 └── asset_bank/
     ├── asset_manifest.json
@@ -373,23 +416,56 @@ or missing sealed ROI is rejected instead of being recomputed differently.
 ## Prepare or reuse Normal backgrounds
 
 An existing `eafd.background_manifest.v1` Normal bundle remains reusable in
-v0.11. No new Normal preparation is required when its source RGB tree and
+v0.12. No new Normal preparation is required when its source RGB tree and
 sealed ROI artifacts still occupy the same relative layout. Its existing work
 directory name does not need to change; pass that manifest's actual path in
-the generation command. The examples below use a v110 path only for a newly
-prepared Normal bundle.
+the generation command. A directory name such as v050/v110 does not itself
+invalidate a background bundle; its schema, source files, sealed ROI and
+relative layout must still pass validation.
 
 If no valid background manifest exists, create one:
 
 ```bash
 eafd-raw-synth prepare-backgrounds \
-  --raw-dir /data/Raw_data/Normal \
-  --work-dir /data/Raw_data/eafd_work_v110/Normal
+  --raw-dir /home/sms/workspace/data/Raw_data/Normal \
+  --work-dir /home/sms/workspace/data/Raw_data/eafd_work_v120/Normal
 ```
 
-This command also leaves the Normal source directory unchanged.
+This command also leaves the Normal source directory unchanged. Only if this
+new preparation was necessary should you use its newly created
+`eafd_work_v120/Normal/background_manifest.json` in place of the existing
+background manifest in the following commands.
 
-## Generate a 1,000-image validation set
+## Compare a small set before generating 1,000 images
+
+먼저 **100장 정도의 별도 검수용 출력**으로 확인하고, 결과가 적절하면 새 출력
+폴더에서 1,000장으로 확대하십시오. 기존 10만 장 폴더에 덮어쓰거나 새 결과를
+섞지 않습니다. 아래 background 경로는 기존 v050 Normal bundle을 재사용하는
+예이며, `--asset-bank`만 방금 준비한 v120 Frozen bank를 가리킵니다.
+
+```bash
+eafd-raw-synth generate \
+  --background-manifest /home/sms/workspace/data/Raw_data/eafd_work_v050/Normal/background_manifest.json \
+  --asset-bank /home/sms/workspace/data/Raw_data/eafd_work_v120/Frozen/asset_bank \
+  --output /home/sms/workspace/data/Raw_data/synthetic_output/normal_frozen_v120_pilot100 \
+  --start-index 0 \
+  --count 100
+```
+
+Compare crack/surface detail, retained-mask alignment, false seams, exact EAFD
+union sealing, visibility-gate/retry results, and realized factor profiles.
+Keep the same source data, Normal manifest, configuration, seed, blur and
+luminance settings when assessing the appearance change. A new bank changes
+its fingerprint and the sampling namespace, however, so **the same seed and
+synthetic index do not guarantee the same donor, placement or accepted retry
+across v11 and v12**. A strictly paired renderer comparison must fix the recipe
+and transforms explicitly; these CLI commands do not provide that paired mode.
+Sharper-looking samples alone do not establish a C segmentation improvement;
+that requires a separate controlled training/evaluation comparison.
+
+If the pilot passes review, create the larger synthesis QA set below. This
+inspection set is not a substitute for the model's fixed validation split or
+an independent real-image test set.
 
 With the default configuration, synthesis uses `inject: 0.95` and
 `no_injection: 0.05`. Thus approximately 5% of the deterministic schedule is
@@ -398,9 +474,9 @@ not recommended for the initial training distribution.
 
 ```bash
 eafd-raw-synth generate \
-  --background-manifest /data/Raw_data/eafd_work_v110/Normal/background_manifest.json \
-  --asset-bank /data/Raw_data/eafd_work_v110/Frozen/asset_bank \
-  --output /data/Raw_data/synthetic_output/normal_frozen_v110_1000 \
+  --background-manifest /home/sms/workspace/data/Raw_data/eafd_work_v050/Normal/background_manifest.json \
+  --asset-bank /home/sms/workspace/data/Raw_data/eafd_work_v120/Frozen/asset_bank \
+  --output /home/sms/workspace/data/Raw_data/synthetic_output/normal_frozen_v120_1000 \
   --start-index 0 \
   --count 1000
 ```
@@ -416,18 +492,22 @@ The default `samples_per_background` is 10. If the available Normal count makes
 capacity smaller than 1,000, raise it in a version-4 YAML override and pass the
 same file with `--config` before `generate`.
 
-The public default YAML exposes only controls that affect the v0.11 atlas or
+The public default YAML exposes only controls that affect the current atlas or
 local-C pipeline. Legacy local F/G/D patch-selection, multi-slot scale,
 periphery, composite-patch, and tight-crop fields are intentionally omitted.
 The resolver retains only the still-required historical compatibility values;
 attempting to override one is a configuration error. The obsolete center-proxy
 C/surface coupling fields were removed in 0.11.3 and must also be removed from
 older copied configurations. Configuration schema version 4 remains current;
-the v0.11 defaults add `retention_targets.semantic_pattern_probabilities`.
+`retention_targets.semantic_pattern_probabilities` retains its existing values.
+If an earlier production run used a custom YAML, keep its unrelated settings
+and pass that same compatible file as `eafd-raw-synth --config <actual.yaml>`
+**before** `prepare-donors` and `generate`. Do not drop a custom configuration
+or change GPU batch/worker options merely because appearance storage changed.
 
 ## Scale to 100,000 images
 
-First review the 1,000-image validation set and its `run_summary.json`. For the
+First review the 1,000-image QA set and its `run_summary.json`. For the
 initial trusted 100,000-image training set, use Frozen donors only. Set:
 
 ```text
@@ -435,7 +515,7 @@ samples_per_background >= ceil(100000 / number_of_Normal_backgrounds)
 ```
 
 For example, with exactly 115 Normal backgrounds, create
-`/data/Raw_data/configs/v110_100k.yaml`:
+`/home/sms/workspace/data/Raw_data/configs/v120_100k.yaml`:
 
 ```yaml
 version: 4
@@ -447,11 +527,11 @@ Then run:
 
 ```bash
 eafd-raw-synth \
-  --config /data/Raw_data/configs/v110_100k.yaml \
+  --config /home/sms/workspace/data/Raw_data/configs/v120_100k.yaml \
   generate \
-  --background-manifest /data/Raw_data/eafd_work_v110/Normal/background_manifest.json \
-  --asset-bank /data/Raw_data/eafd_work_v110/Frozen/asset_bank \
-  --output /data/Raw_data/synthetic_output/normal_frozen_v110_100000 \
+  --background-manifest /home/sms/workspace/data/Raw_data/eafd_work_v050/Normal/background_manifest.json \
+  --asset-bank /home/sms/workspace/data/Raw_data/eafd_work_v120/Frozen/asset_bank \
+  --output /home/sms/workspace/data/Raw_data/synthetic_output/normal_frozen_v120_100000 \
   --start-index 0 \
   --count 100000
 ```
@@ -459,7 +539,8 @@ eafd-raw-synth \
 The same immutable config, background manifest, bank, and seed must be used for
 all chunks if generation is split. Use disjoint `--start-index` ranges, ensure
 `start_index + count` never exceeds capacity, and give each chunk a separate
-empty output directory.
+empty output directory. Do not continue a v11 partial run with a v12 bank;
+start a separate dataset namespace instead.
 
 There is no automatic in-place resume or merge command. Before reusing a failed
 prefix, verify contiguous indices, unique relative paths, all output hashes,
@@ -472,22 +553,22 @@ and paths, or reuse a chunk's `run_summary.json` as an aggregate summary.
 
 ## Optional Ambiguous donors
 
-`Ambiguous` may be prepared into its own v11 bank and supplied by repeating
+`Ambiguous` may be prepared into its own v12 bank and supplied by repeating
 `--asset-bank`:
 
 ```bash
 eafd-raw-synth prepare-donors \
-  --raw-dir /data/Raw_data/Ambiguous \
-  --annotation-manifest /data/Raw_data/Ambiguous/EAFD_all_mask_manifest.json \
-  --work-dir /data/Raw_data/eafd_work_v110/Ambiguous
+  --raw-dir /home/sms/workspace/data/Raw_data/Ambiguous \
+  --annotation-manifest /home/sms/workspace/data/Raw_data/Ambiguous/EAFD_all_mask_manifest.json \
+  --work-dir /home/sms/workspace/data/Raw_data/eafd_work_v120/Ambiguous
 ```
 
 ```bash
 eafd-raw-synth generate \
-  --background-manifest /data/Raw_data/eafd_work_v110/Normal/background_manifest.json \
-  --asset-bank /data/Raw_data/eafd_work_v110/Frozen/asset_bank \
-  --asset-bank /data/Raw_data/eafd_work_v110/Ambiguous/asset_bank \
-  --output /data/Raw_data/synthetic_output/normal_mixed_v110_1000 \
+  --background-manifest /home/sms/workspace/data/Raw_data/eafd_work_v050/Normal/background_manifest.json \
+  --asset-bank /home/sms/workspace/data/Raw_data/eafd_work_v120/Frozen/asset_bank \
+  --asset-bank /home/sms/workspace/data/Raw_data/eafd_work_v120/Ambiguous/asset_bank \
+  --output /home/sms/workspace/data/Raw_data/synthetic_output/normal_mixed_v120_1000 \
   --start-index 0 \
   --count 1000
 ```
@@ -535,7 +616,7 @@ Current principal schema IDs are:
 ```text
 eafd.raw_manifest.v3
 eafd.background_manifest.v1
-eafd.factor_asset_bank.v11
+eafd.factor_asset_bank.v12
 eafd.synthetic_record.v11
 eafd.synthesis_run_summary.v11
 ```
@@ -545,3 +626,10 @@ factor-pattern counts, background coverage, donor-bank identities,
 atlas-placement alignment, native-C support clipping and clear-retry counts,
 appearance support, exact-union sealing, retries, and output hashes. Inspect it
 before promoting a generated dataset to training.
+
+The synthetic-record and run-summary schemas remain v11 for consumer
+compatibility; this does **not** mean a v11 donor bank is accepted. Each
+`donor_banks` entry records `bank_schema_version`, `appearance_encoding`, and
+the complete `surface_atlas_geometry` policy including `native_appearance`.
+The bank/asset fingerprints and NPZ/native-field digests bind the new payload
+to its source and appearance policy.

@@ -13,6 +13,7 @@ import numpy as np
 from scipy import ndimage
 
 from .assets import (
+    SURFACE_ATLAS_NATIVE_APPEARANCE_POLICY_ID,
     SURFACE_ATLAS_NATIVE_C_APPEARANCE_SUPPORT_TOLERANCE_PIXELS,
     SURFACE_ATLAS_NATIVE_C_GEOMETRY_POLICY_ID,
     SURFACE_ATLAS_NATIVE_C_MAXIMUM_SUPPORT_CLIP_FRACTION,
@@ -20,6 +21,7 @@ from .assets import (
     SURFACE_ATLAS_NATIVE_C_ROTATION_COVERAGE_THRESHOLD,
     _normalized_semantic_union_maximum_axis_aligned_boundary_run_fraction,
     _normalized_semantic_union_maximum_rotation_invariant_straight_boundary_fraction,
+    native_atlas_appearance_attestation,
 )
 from .constants import FACTORS
 from .evidence import evaluate_connected_microcrack
@@ -305,6 +307,7 @@ class AssetTensorStore:
         *,
         cache_items: int,
         asset_roots_by_id: dict[str, str | Path] | None = None,
+        native_appearance_cache_bytes: int = 256 * 1024 * 1024,
     ) -> None:
         self.root = Path(asset_root).resolve()
         records = tuple(assets)
@@ -396,6 +399,42 @@ class AssetTensorStore:
                     "INVALID_NON_ATLAS_NATIVE_C_CONTRACT: "
                     f"{record.asset_id}"
                 )
+            appearance_hash_fields = (
+                "native_relative_log_luminance_sha256",
+                "native_relative_log_chroma_sha256",
+                "native_appearance_support_sha256",
+                "native_appearance_sha256",
+            )
+            if any(
+                not isinstance(digest := getattr(record, field), str)
+                or len(digest) != 64
+                or any(character not in "0123456789abcdef" for character in digest)
+                for field in appearance_hash_fields
+            ):
+                raise InputContractError(
+                    f"INVALID_ASSET_NATIVE_APPEARANCE_SHA256: {record.asset_id}"
+                )
+            if record.asset_kind == "surface_atlas":
+                if (
+                    record.native_appearance_policy_id
+                    != SURFACE_ATLAS_NATIVE_APPEARANCE_POLICY_ID
+                    or tuple(record.native_appearance_shape_hw) != expected_native_shape
+                    or not 0 < record.native_appearance_support_pixel_count
+                    <= expected_native_shape[0] * expected_native_shape[1]
+                ):
+                    raise InputContractError(
+                        "INVALID_ASSET_NATIVE_APPEARANCE_CONTRACT: "
+                        f"{record.asset_id}; rebuild donors with prepare-donors"
+                    )
+            elif (
+                record.native_appearance_policy_id != "not_applicable"
+                or tuple(record.native_appearance_shape_hw) != (0, 0)
+                or record.native_appearance_support_pixel_count != 0
+                or any(getattr(record, field) != _EMPTY_SHA256 for field in appearance_hash_fields)
+            ):
+                raise InputContractError(
+                    f"INVALID_NON_ATLAS_NATIVE_APPEARANCE_CONTRACT: {record.asset_id}"
+                )
             self.paths[record.asset_id] = resolved
             # Surface-atlas F/G/D aliases intentionally point at the same NPZ.
             # The resolved path prevents spelling differences from producing
@@ -419,6 +458,15 @@ class AssetTensorStore:
         self.native_c_geometry_cache: dict[
             tuple[str, str], tuple[np.ndarray, tuple[int, int, int, int]]
         ] = {}
+        # Native appearance is substantially larger than a 512 px preview.
+        # Keep float16 CPU arrays, share aliases, and apply a byte budget as
+        # well as the existing physical-item LRU. A single oversized source
+        # is allowed so a valid image can still be processed without thrash.
+        self.native_appearance_cache_bytes = max(1, int(native_appearance_cache_bytes))
+        self.native_appearance_cache: dict[
+            tuple[str, str],
+            tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int, int, int]],
+        ] = {}
         self.validated_asset_ids: set[str] = set()
 
     def _load(
@@ -441,6 +489,7 @@ class AssetTensorStore:
         np.ndarray,
     ]:
         record = self.assets[asset_id]
+        native_appearance_raw = None
         if physical_value is None:
             asset_path = self.paths[asset_id]
             if not asset_path.is_file():
@@ -480,10 +529,25 @@ class AssetTensorStore:
                     surface_missing = surface_required.difference(payload.files)
                     if surface_missing:
                         raise InputContractError(
-                            "ASSET_SURFACE_ATLAS_V11_PAYLOAD_MISSING: "
+                            "ASSET_SURFACE_ATLAS_V12_PAYLOAD_MISSING: "
                             f"{record.path}/"
                             + ",".join(sorted(surface_missing))
                         )
+                    appearance_fields = (
+                        "native_relative_log_luminance",
+                        "native_relative_log_chroma",
+                        "native_appearance_support",
+                    )
+                    appearance_missing = set(appearance_fields).difference(payload.files)
+                    if appearance_missing:
+                        raise InputContractError(
+                            "ASSET_SURFACE_ATLAS_V12_PAYLOAD_MISSING: "
+                            f"{record.path}/" + ",".join(sorted(appearance_missing))
+                            + "; rebuild donors with prepare-donors"
+                        )
+                    native_appearance_raw = tuple(
+                        np.asarray(payload[field]) for field in appearance_fields
+                    )
                     specimen_domain_raw = np.asarray(payload["specimen_roi"])
                     content_box_raw = np.asarray(payload["content_box_xyxy"])
                     # C-empty atlases still carry an attested zero plane in
@@ -522,6 +586,15 @@ class AssetTensorStore:
             native_c_cached = self.native_c_geometry_cache.get(
                 self.physical_keys[asset_id]
             )
+            if record.asset_kind == "surface_atlas":
+                appearance_cached = self.native_appearance_cache.get(
+                    self.physical_keys[asset_id]
+                )
+                if appearance_cached is None:  # pragma: no cover - cache invariant
+                    raise InputContractError(
+                        f"ASSET_NATIVE_APPEARANCE_CACHE_MISSING: {record.asset_id}"
+                    )
+                native_appearance_raw = appearance_cached[:3]
             if (
                 record.asset_kind == "surface_atlas"
                 and "C" in record.semantic_factors
@@ -659,6 +732,19 @@ class AssetTensorStore:
                     f"{record.path}"
                 )
             native_c_content_box = parsed_content_box
+            if native_appearance_raw is None:  # pragma: no cover - required payload
+                raise InputContractError(
+                    f"ASSET_NATIVE_APPEARANCE_MISSING: {record.path}"
+                )
+            measured_appearance = native_atlas_appearance_attestation(
+                *native_appearance_raw
+            )
+            for field, measured in measured_appearance.items():
+                if getattr(record, field) != measured:
+                    raise InputContractError(
+                        "ASSET_NATIVE_APPEARANCE_ATTESTATION_MISMATCH: "
+                        f"{record.path}/{field}"
+                    )
             if "C" in record.semantic_factors:
                 if native_c_raw is None:  # pragma: no cover
                     raise InputContractError(
@@ -694,6 +780,10 @@ class AssetTensorStore:
                     raise InputContractError(
                         "ASSET_SURFACE_ATLAS_NATIVE_C_HASH_MISMATCH: "
                         f"{record.path}"
+                    )
+                if np.any(native_c_geometry.astype(bool) & ~native_appearance_raw[2].astype(bool)):
+                    raise InputContractError(
+                        f"ASSET_NATIVE_C_OUTSIDE_NATIVE_APPEARANCE_SUPPORT: {record.path}"
                     )
         if not (
             np.isfinite(luminance).all()
@@ -924,6 +1014,15 @@ class AssetTensorStore:
                 native_c_geometry,
                 native_c_content_box,
             )
+            native_appearance = tuple(
+                np.ascontiguousarray(array, dtype=dtype)
+                for array, dtype in zip(native_appearance_raw, (np.float16, np.float16, np.uint8))
+            )
+            for array in native_appearance:
+                array.setflags(write=False)
+            self.native_appearance_cache[self.physical_keys[asset_id]] = (
+                *native_appearance, native_c_content_box
+            )
         return (
             np.ascontiguousarray(luminance[None]),
             np.ascontiguousarray(chroma.transpose(2, 0, 1)),
@@ -963,10 +1062,41 @@ class AssetTensorStore:
         value = self._load(asset_id)
         self.validated_asset_ids.add(asset_id)
         self.cache[physical_key] = value
-        while len(self.cache) > self.cache_items:
+        while len(self.cache) > self.cache_items or (
+            len(self.cache) > 1
+            and sum(
+                sum(array.nbytes for array in item[:3])
+                for item in self.native_appearance_cache.values()
+            ) > self.native_appearance_cache_bytes
+        ):
             evicted_key, _ = self.cache.popitem(last=False)
             self.native_c_geometry_cache.pop(evicted_key, None)
+            self.native_appearance_cache.pop(evicted_key, None)
         return value
+
+    def native_appearance_batch(
+        self, asset_ids: list[str]
+    ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int, int, int]] | None]:
+        """Return verified immutable native relative appearance, never RGB.
+
+        A batch may exceed the persistent LRU budget while in use; returned
+        references remain valid across eviction. Local factor patches retain
+        their normalized renderer and return None. An atlas cannot silently
+        fall back to its low-resolution preview.
+        """
+        output = []
+        for asset_id in asset_ids:
+            self.get(asset_id)
+            if self.assets[asset_id].asset_kind != "surface_atlas":
+                output.append(None)
+                continue
+            value = self.native_appearance_cache.get(self.physical_keys[asset_id])
+            if value is None:  # pragma: no cover - guarded by _load
+                raise InputContractError(
+                    f"ASSET_NATIVE_APPEARANCE_CACHE_MISSING: {asset_id}"
+                )
+            output.append(value)
+        return output
 
     def native_c_geometry_batch(
         self,
@@ -1102,6 +1232,69 @@ class BatchCompositor:
         self.device = resolve_device(config) if device is None else device
         self._background_c_score_cache: dict[str, float] = {}
 
+    def _native_appearance_nominal_batch(
+        self,
+        asset_ids: list[str],
+        *,
+        roi_size: int,
+        normalized_source_size: int,
+    ) -> tuple[Any | None, Any | None, tuple[bool, ...]]:
+        """Resize native donor residuals directly to the C nominal frame.
+
+        The normalized content box supplies coordinates only: no native
+        appearance is ever rasterized onto the 512 px preview. CPU resizing
+        keeps variable-size source arrays out of the GPU cache. Downscales
+        are antialiased bilinear; the existing rotation, alpha, semantic and
+        recipient-ROI rules remain shared and unchanged.
+        """
+        getter = getattr(self.asset_store, "native_appearance_batch", None)
+        if not callable(getter):
+            # Small legacy test adapters have no native payload. Production
+            # AssetTensorStore always implements this API and validates v12.
+            return None, None, tuple(False for _ in asset_ids)
+        items = getter(asset_ids)
+        if len(items) != len(asset_ids):
+            raise InputContractError("ASSET_NATIVE_APPEARANCE_BATCH_LENGTH_MISMATCH")
+        records = getattr(self.asset_store, "assets", {})
+        authoritative = tuple(item is not None for item in items)
+        for asset_id, is_native in zip(asset_ids, authoritative):
+            record = records.get(asset_id)
+            if record is not None and (record.asset_kind == "surface_atlas") != is_native:
+                raise InputContractError(
+                    f"ASSET_NATIVE_APPEARANCE_BATCH_CONTRACT_MISMATCH: {asset_id}"
+                )
+        if not any(authoritative):
+            return None, None, authoritative
+        torch = self.torch
+        F = self.functional
+        nominal = torch.zeros((len(asset_ids), 4, roi_size, roi_size), dtype=torch.float32)
+        for index, item in enumerate(items):
+            if item is None:
+                continue
+            luminance, chroma, support, content_box = item
+            cx0, cy0, cx1, cy1 = content_box
+            tx0, tx1 = _nearest_resized_interval(
+                cx0, cx1, source_size=normalized_source_size, target_size=roi_size
+            )
+            ty0, ty1 = _nearest_resized_interval(
+                cy0, cy1, source_size=normalized_source_size, target_size=roi_size
+            )
+            # Copy the attested float16 fields into one transient float32
+            # tensor; do not mutate the shared read-only CPU cache.
+            source = torch.from_numpy(np.concatenate(
+                (np.asarray(luminance)[None], np.asarray(chroma).transpose(2, 0, 1)),
+                axis=0,
+            ).astype(np.float32))[None]
+            target_shape = (ty1 - ty0, tx1 - tx0)
+            downscale = target_shape[0] < source.shape[-2] or target_shape[1] < source.shape[-1]
+            resized = F.interpolate(
+                source, size=target_shape, mode="bilinear", align_corners=False,
+                antialias=downscale,
+            )
+            nominal[index, :, ty0:ty1, tx0:tx1] = resized[0]
+        nominal = nominal.to(device=self.device, non_blocking=True)
+        return nominal[:, :1], nominal[:, 1:], authoritative
+
     def _native_c_nominal_batch(
         self,
         asset_ids: list[str],
@@ -1111,9 +1304,9 @@ class BatchCompositor:
     ) -> tuple[Any | None, tuple[bool, ...], tuple[bool, ...]]:
         """Rasterize native atlas C masks once into the nominal ROI frame.
 
-        Continuous appearance and F/G/D semantics intentionally stay on the
-        normalized atlas path. Only C label geometry enters here, so no donor
-        photograph or photographic background can be introduced.
+        C label geometry is independent of continuous relative appearance.
+        Both native paths use the same content-box destination interval.
+        F/G/D semantics retain their established normalized atlas transform.
         """
 
         getter = getattr(self.asset_store, "native_c_geometry_batch", None)
@@ -1289,6 +1482,17 @@ class BatchCompositor:
         alpha = F.interpolate(
             alpha, size=(roi_size, roi_size), mode="bilinear", align_corners=False
         )
+        native_luminance, native_chroma, native_appearance_rows = (
+            self._native_appearance_nominal_batch(
+                asset_ids, roi_size=roi_size, normalized_source_size=source_size
+            )
+        )
+        if native_luminance is not None:
+            native_rows = torch.tensor(
+                native_appearance_rows, dtype=torch.bool, device=self.device
+            )[:, None, None, None]
+            luminance = torch.where(native_rows, native_luminance, luminance)
+            chroma = torch.where(native_rows, native_chroma, chroma)
         specimen_domain = specimen_domain.float()
         if source_domain_erosion_pixels > 0:
             erosion = source_domain_erosion_pixels
