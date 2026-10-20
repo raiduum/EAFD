@@ -5,11 +5,13 @@
 | 위치 | 내용 |
 |---|---|
 | [Synthesis](Synthesis/README.md) | 실제 production019 생성에 사용한 026판 합성 코드와 회귀 검사 |
-| [Model](Model/README.md) | native2048 CNN, 캐시 생성, 학습·추가 학습·마스크 출력·확률 코드 |
+| [Model](Model/README.md) | 현재 native2048 CNN, 학습·추가 학습·마스크 출력·현재 추론 |
+| [tools](tools/README.md) | 캐시 생성, 경로 준비, 현재 기능 검사 등 보조 코드 |
 | [현재 점수 기준](docs/scoring.md) | C 2,322픽셀 필터, 현재 가중합, Frozen 최저점 50% 기준 |
 | [실행 안내](docs/execution.md) | 환경 구성, 합성, 캐시·학습, 현재 추론 실행 |
 | [명세서·보고서](docs/specifications/) | 연구자가 편집한 명세서·최종본 및 모델 학습 보고서 DOCX |
 | [출처와 범위](docs/release_scope.md) | 코드 출처, 보존한 SHA-256, 포함/제외 항목, 기존 저장소 대체 범위 |
+| [과거 대비 변경점](docs/history.md) | 이전 코드 없이 문서로만 남긴 비교 요약 |
 
 ## 현재 모델
 

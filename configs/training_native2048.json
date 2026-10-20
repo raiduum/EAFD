@@ -1,21 +1,7 @@
 {
   "schema": "eafd.cnn22k.native2048_training_spec.v1",
-  "cache_root": "/home/ai02/workspace/EAFD/cnn_training_cache_22000_20261014_001/cache",
-  "cache_completion_ref": {
-    "path": "/home/ai02/workspace/EAFD/cnn_training_cache_22000_20261014_001/cache/cache_completed.json",
-    "sha256": "bc67d2bb6020fe5cf5f41f02c0f81a8c38e35f7388dec1a2232fd2aed2946294",
-    "bytes": 2447
-  },
-  "split_ref": {
-    "path": "/home/ai02/workspace/EAFD/cnn_training_22000_20261014_001/control/split_90_10_001.json",
-    "sha256": "ec8708b43ad953a31f6a3165503339b213259c57dc5b3a47a316775f2e061de5",
-    "bytes": 506449
-  },
+  "cache_root": "SET_BY_PREPARE_TRAINING",
   "code_refs": {
-    "cpu_runtime_027.py": {
-      "sha256": "5ae73d3179cd6833e40a3b68550efb2fbc99df3ed6ae33c2cac2ebe27ef0d0a1",
-      "bytes": 8902
-    },
     "data_030.py": {
       "sha256": "2c8d495f504612f2ad5fe86789a1f4a33a7a340da8c590db27f41fe20954898c",
       "bytes": 34336
@@ -24,57 +10,21 @@
       "sha256": "90a63dd3df98d685fd3668c3e0c5af41de569313c09acebae3f4c7eca353ef29",
       "bytes": 15073
     },
-    "evaluate_030.py": {
-      "sha256": "4472fb4bc0bf848e777751f065e570aeefc82a6b32653d1c5fbeddcf9238ac9e",
-      "bytes": 11380
-    },
     "exact_geometry_plan_034.py": {
       "sha256": "2e2ecda187541ba41a6771c6d892425e557509c2ca3f0daf1e8d80c6562c23c3",
       "bytes": 13238
-    },
-    "export_overlay_030.py": {
-      "sha256": "1ce9f710990e71ea33cdb4a055d910643619061f83b0d89283ee2e0220f045c2",
-      "bytes": 9320
     },
     "gray_roi_030.py": {
       "sha256": "9baf69a6ff16835b4229780c590f095058deb8939d5fa58af6028b405479a5fa",
       "bytes": 10784
     },
-    "grayscale_cnn_030.py": {
-      "sha256": "1bc993460d57afb38db46c02ede6e81938941d5be80864d7f4389aa54675ad49",
-      "bytes": 349
-    },
-    "own_cgroup_resource_030.py": {
-      "sha256": "b116e118a69a97bc781127284fe82838a7fb127ce31f190a6ec7731873ff60f0",
-      "bytes": 9809
-    },
     "pipeline_runtime_031.py": {
       "sha256": "f15e9bade3d7baef011deb30e1f06b2e7560f5ed62a7ae38bc42f0cb99e3fd43",
       "bytes": 19084
     },
-    "probability_scores_003.py": {
-      "sha256": "864509fa45dfa9642127c07bf82f01a04abd857ac9780fd423c1ae6179c17622",
-      "bytes": 24825
-    },
-    "readout_scores_031.py": {
-      "sha256": "73d30d6617a17e1483f99b62dbba8b9a9e818dc32f2cd844c3b970383be0aee5",
-      "bytes": 10607
-    },
-    "run_training_030.py": {
-      "sha256": "9919e839a99260cca3353faf8b8ef2c0216624733b0661836ec0bdb60fe7d2f0",
-      "bytes": 42099
-    },
     "run_training_22000.py": {
       "sha256": "8bbcbffe571471815d495706dc3d7d534ddda9d7ac8ca65ec6d0d0839177ed1e",
       "bytes": 31434
-    },
-    "runtime_024.py": {
-      "sha256": "0dd18afb6ee6ba4b115a1d58a4dd08933ec23f19c994322b2719ac4be1c2e489",
-      "bytes": 1219
-    },
-    "scores_probability_030.py": {
-      "sha256": "d786533a5f0a68c9f4319b57afb2b6b279a9fa4887bf850d7e0b1a6dba1a1967",
-      "bytes": 28322
     },
     "shape_plan_031.py": {
       "sha256": "1cb4f5114f3473ebfff6826f2e621ac6951c933d857b8a1966c30d3a0e30b18d",
@@ -93,7 +43,7 @@
       "bytes": 9664
     }
   },
-  "output_root": "/home/ai02/workspace/EAFD/cnn_native2048_20261015_001/training002",
+  "output_root": "SET_BY_PREPARE_TRAINING",
   "max_epochs": 10,
   "batch_size_per_gpu": 14,
   "validation_batch_size_per_gpu": 14,
@@ -158,7 +108,7 @@
   "initialization": "fresh_random",
   "split_scope": "unique_synthetic_image_id",
   "physical_original_donor_disjoint": false,
-  "package_root": "/home/ai02/workspace/EAFD/cnn_native2048_20261015_001/package",
+  "package_root": "SET_BY_PREPARE_TRAINING",
   "input_geometry": {
     "scale": 1.0,
     "shape_hw": [
@@ -168,11 +118,6 @@
     "gray_storage": "float32",
     "whole_roi": true,
     "tiles": 0
-  },
-  "baseline_spec_ref": {
-    "path": "/Users/sms/Downloads/Raw_data/review_reports/cnn_training_22000_20261014_001/control/training002_spec.json",
-    "sha256": "8a1fb02d8b51297a27bac211550691f19b45ef79315e8ea5f5dc3700e18b242f",
-    "bytes": 5072
   },
   "resource_selection": {
     "basis": "measured_two_GPU_native2048_B14_vs_B28_three_update_smokes",

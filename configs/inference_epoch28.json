@@ -3,61 +3,51 @@
   "batch_size": 8,
   "binding_ref": {
     "bytes": 8871,
-    "path": "/home/ai02/workspace/EAFD/cnn_native2048_continue_20261015_001/training001/training_binding.json",
+    "path": "SET_BY_PREPARE_INFERENCE",
     "sha256": "12d30d4806ec444c146f6c158799b5fb2d7e9ffa163c876b16a90daa8f1045fa"
   },
   "checkpoint_ref": {
     "bytes": 17455109,
-    "path": "/home/ai02/workspace/EAFD/cnn_native2048_continue_20261015_001/training001/checkpoints/epoch_0028.pt",
+    "path": "SET_BY_PREPARE_INFERENCE",
     "sha256": "c507fb48bbda364eed389865c45bf07e85a93f0d223995461b44d7b68c93ce39"
   },
   "code_refs": {
     "central_roi_001.py": {
       "bytes": 15667,
-      "path": "/home/ai02/workspace/EAFD/cnn_inference_current_20261016_001/package/central_roi_001.py",
       "sha256": "6c237d05c139406c36133c0a7ea40da9ebf930d7d09a9cade31e690839bf78d5"
     },
     "current_inference_policy_001.py": {
       "bytes": 17086,
-      "path": "/home/ai02/workspace/EAFD/cnn_inference_current_20261016_001/package/current_inference_policy_001.py",
       "sha256": "4a5b7842b57c8136402119da8295dcea27f6e2d62dd1d152df68386fdfc84786"
     },
     "frozen_raw_inference_helpers_001.py": {
       "bytes": 28135,
-      "path": "/home/ai02/workspace/EAFD/cnn_inference_current_20261016_001/package/frozen_raw_inference_helpers_001.py",
       "sha256": "8f4738306f7c10923e5e0cdd83ba822085c22121d0363ac7aa9acfaceccd36ad"
     },
     "infer_current_001.py": {
       "bytes": 24783,
-      "path": "/home/ai02/workspace/EAFD/cnn_inference_current_20261016_001/package/infer_current_001.py",
       "sha256": "d54441683f5886b91111909f9ee4509edcae75aefe7a1786d549aec7c78e3b17"
     },
     "mask_connected_scores_001.py": {
       "bytes": 13441,
-      "path": "/home/ai02/workspace/EAFD/cnn_inference_current_20261016_001/package/mask_connected_scores_001.py",
       "sha256": "aaa77e657e733e8b6889f4d4c32c6ebd35de25a48c33c3b40007bc2240ba5b9a"
     }
   },
   "cpu_workers": 4,
   "direct_CNN_score_heads": "diagnostic only; never used in public scores or probability",
   "main_threads": 16,
-  "manifest_ref": {
-    "bytes": 516875,
-    "path": "/home/ai02/workspace/EAFD/cnn_current_all_originals_20261016_001/control/source_manifest001.json",
-    "sha256": "52c3b222f92ad86190c1598abb9ddaddff1016a00e1a4c5b12b56e58b87ffc88"
-  },
   "model_training": false,
-  "output_root": "/home/ai02/workspace/EAFD/cnn_current_all_originals_20261016_001/results001",
+  "output_root": "SET_BY_PREPARE_INFERENCE",
   "policy_ref": {
     "bytes": 4649,
-    "path": "/home/ai02/workspace/EAFD/cnn_inference_current_20261016_001/policy/runtime_policy001.json",
+    "path": "SET_BY_PREPARE_INFERENCE",
     "sha256": "d2a3ab4f0359b08657cf332637c27008411038dc196ba450e04ce7e90afc1c9b"
   },
   "probability_fit": false,
   "public_score_source": "exact exported C2322-filtered native masks and final ROI",
   "schema": "eafd.current_inference_spec.v1",
   "shard_count": 2,
-  "shared_package_root": "/home/ai02/workspace/EAFD/cnn_native2048_continue_20261015_001/package",
+  "shared_package_root": "SET_BY_PREPARE_INFERENCE",
   "source_categories_used_for_decision": false,
   "unreadable_policy": "skip and record; no replacement image"
 }

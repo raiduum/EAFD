@@ -10,12 +10,11 @@
 
 | 경로 | 내용 |
 |---|---|
-| `cache/build_cache_22000.py` | 완성된 22,000장 RGB·마스크·점수를 읽어 native 캐시 생성 |
+| `../tools/cache/build_cache_22000.py` | 완성된 22,000장 RGB·마스크·점수를 읽어 native 캐시 생성 |
 | `training/data_22000.py` | uint8 캐시를 FP32 회색조·Boolean 마스크로 읽음. 확대 배율 1.0 |
 | `training/run_training_22000.py` | 처음부터 10에폭 학습 |
 | `training/run_continue_22000.py` | 정확한 10에폭 경계에서 추가 20에폭, 5회 연속 미개선 종료 |
 | `training/export_validation_22000.py` | 검증 마스크 저장 |
-| `probability/` | 당시 detached 점수 추출·학습 자료 기반 확률 fit·Frozen 기준점 적용 코드 |
 | `inference/package/` | 현재 원본 추론, 중앙 ROI, C 필터, 최종 마스크 점수 계산 |
 | `inference/policy/` | 바이트 단위로 고정된 현재 정책 |
 | `inference/reference/` | epoch 28 학습 binding JSON. 이력을 증명하는 참조로 원형 보존 |
@@ -24,9 +23,9 @@
 
 30에폭까지 완료한 실행에서 epoch 28이 선택되었습니다. 합성 검증 2,200장 기준 macro IoU 약 0.805986, Dice 약 0.890680이었으며, 현재 C 후처리 이후 점수나 현장 일반화 성능을 이 수치로 대신하지 않습니다.
 
-현재 공개 확률은 `inference/package/current_inference_policy_001.py`에서 **최종 마스크를 재계산한 점수**로 얻습니다. 학습된 직접 점수 head나 `probability/`의 과거 변환기를 현재 공개 출력에 대신 연결하지 마세요.
+현재 공개 확률은 `inference/package/current_inference_policy_001.py`에서 **최종 마스크를 재계산한 점수**로 얻습니다. 과거 직접 점수 head 기반 확률 변환기는 이 코드 묶음에 포함하지 않았습니다.
 
-`training/`에는 원래 패키지의 다른 보조·호환 모듈도 원형 보존했습니다. 이 저장소의 새 학습 진입점은 `run_training_22000.py`이며 과거 100,000장용 `run_training_030.py`가 아닙니다.
+`training/`에는 현재 학습·추가 학습·출력에 필요한 13개 모듈만 남겼습니다. 과거 100,000장 학습 runner와 사용하지 않는 호환 모듈 10개는 제외했습니다. `_030`, `_031` 등의 파일명은 현재도 호출하는 공통 함수의 이름이며, 별도의 과거 모델을 추가로 실행한다는 뜻이 아닙니다.
 
 현재 추론에 필요한 체크포인트는 별도 보관합니다:
 

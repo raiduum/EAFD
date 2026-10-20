@@ -196,7 +196,7 @@ def test_engine_fails_closed_on_proof_mismatch_before_decode(monkeypatch):
 
 
 def test_026_packed_proof_and_geometry_source_pins():
-    package = Path(__file__).parents[1] / "vendor014" / "eafd_synthesis"
+    package = Path(__file__).resolve().parents[3] / "Synthesis" / "vendor014" / "eafd_synthesis"
     report, _ = proof._pinned_json(package / "proof_D_no_fit026" / "report.json",
                                    proof.EXPECTED_REPORT_SHA256)
     binding, _ = proof._pinned_json(package / "proof_D_no_fit026" / "binding.json",
