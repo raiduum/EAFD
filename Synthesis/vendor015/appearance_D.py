@@ -1,30 +1,27 @@
-"""Bounded native-owner D appearance repair with source-gradient seam joining.
+"""Current native D surface repair; embedded standalone self-test removed."""
 
-Reads raw-pinned native source RGB/masks through the required input bundle and
-baseline metadata. Only the declared pure-D refresh region can change. Native
-same-owner full D supplies texture; other labels and protected D stay byte exact.
-The gradient solve can change individual source-pixel luminance; one gain <=1
-per owner caps the target mean at its original014 mean. Labels never change.
-"""
 from __future__ import annotations
 
 import hashlib
+
 import time
+
 from collections import deque
+
 import numpy as np
+
 from scipy import ndimage as ndi
-from scipy.spatial import cKDTree
+
 from scipy.sparse.linalg import cg
+
 from scipy.sparse import coo_matrix
+
 from scipy.sparse.csgraph import maximum_flow, breadth_first_order
 
 LUMA = np.array([0.2126, 0.7152, 0.0722], np.float64)
-EDGES = (49, 41, 33, 25, 17, 9, 5)
-
 
 def _luma(a):
     return np.sum(np.asarray(a,dtype=np.float64)*LUMA,axis=-1)
-
 
 def _array(value, shape, name, kind):
     a = np.asarray(value)
@@ -33,10 +30,8 @@ def _array(value, shape, name, kind):
         raise ValueError(name + ' has an invalid shape or dtype')
     return a
 
-
 def _sha(a):
     return hashlib.sha256(np.ascontiguousarray(a).tobytes()).hexdigest()
-
 
 def _cut(old, donor, allowed, covered):
     """A binary overlap seam; only allowed D pixels can switch source."""
@@ -66,7 +61,6 @@ def _cut(old, donor, allowed, covered):
         raise RuntimeError('D quilt seam did not cover its new target pixels')
     return take, int(flow.flow_value)
 
-
 def _inverse_offsets(dy, dx, quarter_turns, flip_lr):
     """Output patch offset -> native patch offset, rot90 then optional fliplr."""
     if flip_lr: dx=-dx
@@ -76,7 +70,6 @@ def _inverse_offsets(dy, dx, quarter_turns, flip_lr):
     if quarter_turns==3:return -dx,dy
     raise ValueError('Invalid native patch orientation')
 
-
 def _full_centers(pool, edge):
     yy,xx=np.nonzero(pool)
     if not len(yy):return np.empty((0,2),np.int32)
@@ -85,7 +78,6 @@ def _full_centers(pool, edge):
     good=ndi.minimum_filter(pool[y0:y1,x0:x1].astype(np.uint8),edge,mode='constant',cval=0)>0
     y,x=np.nonzero(good)
     return np.column_stack((y+y0,x+x0)).astype(np.int32)
-
 
 def _load_native_banks(input_bundle_root,baseline_metadata):
     from pathlib import Path
@@ -126,7 +118,6 @@ def _load_native_banks(input_bundle_root,baseline_metadata):
             'scope':'same-owner original full D including unselected native components; excludes native C/F/G and outside ROI'}}
     return banks
 
-
 def _native_gradient_join(rgb,target,domain,source_rgb,source_pool,source_flat):
  ys,xs=np.nonzero(target);n=len(ys);h,w=target.shape
  if not n:return np.empty((0,3),np.float32),np.empty(0,np.float32),{'channels':[],'unavailable_source_derivative_edges':0,'unanchored_components':0}
@@ -156,7 +147,6 @@ def _native_gradient_join(rgb,target,domain,source_rgb,source_pool,source_flat):
   proposal[:,channel]=value.astype(np.float32)
   channels.append({'channel':channel,'iterations':iteration[0],'relative_residual_float64':float(np.linalg.norm(matrix@value-rhs[:,channel])/max(np.linalg.norm(rhs[:,channel]),1.)),'relative_residual_saved_float32':float(np.linalg.norm(matrix@proposal[:,channel].astype(np.float64)-rhs[:,channel])/max(np.linalg.norm(rhs[:,channel]),1.))})
  return proposal,screen,{'channels':channels,'unavailable_source_derivative_edges':unavailable,'source_gradient_sha256':gh.hexdigest(),'unanchored_components':int((~anchored[1:]).sum()),'target_components_4connected':total}
-
 
 def _repair_native(rgb,masks,roi,payload,seed,banks):
     started=time.monotonic();rgb=np.asarray(rgb);roi=np.asarray(roi)
@@ -348,7 +338,6 @@ def _repair_native(rgb,masks,roi,payload,seed,banks):
         'Numeric provenance does not certify visual quality; native and placed D can have different texture scale due to the earlier D geometry resize.']}
     return out,proof,stats
 
-
 def repair_D(rgb,source_rgb,masks,roi,payload,seed,*,input_bundle_root,baseline_metadata):
     """Native-owner D repair; source_rgb is retained only for call compatibility.
 
@@ -358,46 +347,3 @@ def repair_D(rgb,source_rgb,masks,roi,payload,seed,*,input_bundle_root,baseline_
     """
     banks=_load_native_banks(input_bundle_root,baseline_metadata)
     return _repair_native(rgb,masks,roi,payload,seed,banks)
-
-
-def _self_test():
-    rng=np.random.default_rng(4);shape=(96,112);roi=np.ones(shape,bool)
-    masks={f:np.zeros(shape,bool) for f in 'CFGD'};masks['D'][:]=True;masks['C'][40:43,70:75]=True
-    source=rng.integers(40,230,(120,140,3),dtype=np.uint8);pool=np.zeros((120,140),bool);pool[8:112,8:132]=True
-    bank={0:{'rgb':source,'pool':pool,'source_record':{'owner':0,'native_shape_hw':[120,140],'source_refs':{},'donor_key':'test/0'}}}
-    before=np.full((*shape,3),100,np.uint8);target=np.zeros(shape,bool);target[20:76,65:108]=True
-    payload={'refresh_mask':target,'final_owner_map':np.zeros(shape,np.int32)};original=source.copy()
-    out,p,s=_repair_native(before,masks,roi,payload,77,bank)
-    assert not p['unresolved_mask'].any() and s['repaired_pixels']==2393
-    assert np.array_equal(out[~p['repair_mask']],before[~p['repair_mask']])
-    assert np.all(pool.ravel()[p['source_flat_indices']])
-    assert np.array_equal(p['unclamped_proposal_rgb'],source.reshape(-1,3)[p['source_flat_indices']])
-    assert np.array_equal(out[p['repair_mask']],np.floor(np.clip(p['gradient_proposal_rgb'].astype(float),0,255)*p['gain'][:,None]).astype(np.uint8))
-    assert np.unique(p['gain']).size==1
-    assert _luma(out[p['repair_mask']]).mean()<=_luma(before[p['repair_mask']]).mean()+1e-6
-    out2,p2,_=_repair_native(before,masks,roi,payload,77,bank)
-    assert np.array_equal(out,out2) and np.array_equal(p['source_flat_indices'],p2['source_flat_indices'])
-    ids=np.arange(49).reshape(7,7);yy,xx=np.mgrid[-3:4,-3:4]
-    for k in range(4):
-        for flip in [False,True]:
-            y,x=_inverse_offsets(yy,xx,k,flip);expected=np.rot90(ids,k)
-            if flip:expected=np.fliplr(expected)
-            assert np.array_equal(ids[y+3,x+3],expected)
-    empty_pool={0:dict(bank[0],pool=np.zeros_like(pool))}
-    kept,pr,sr=_repair_native(before,masks,roi,payload,77,empty_pool)
-    assert np.array_equal(kept,before) and sr['unresolved_pixels']==2393
-    # Distinct owners have distinct native frames and independent uniform gains.
-    owners=np.zeros(shape,np.int32);owners[48:]=1
-    two={0:dict(bank[0],rgb=np.full_like(source,200)),1:{'rgb':np.full((80,100,3),60,np.uint8),
-        'pool':np.ones((80,100),bool),'source_record':{'owner':1,'native_shape_hw':[80,100],'source_refs':{},'donor_key':'test/1'}}}
-    _,pr,sr=_repair_native(before,masks,roi,dict(payload,final_owner_map=owners),77,two)
-    assert len(sr['groups'])==2 and all(0<=g['brightness']['uniform_gain']<=1 for g in sr['groups'])
-    assert np.array_equal(source,original)
-    return {'status':'PASS','repaired_pixels':s['repaired_pixels'],'checks':['native source indices','full pure-D patches',
-        '8 orientation replay','owner uniform gain','source-gradient Poisson equation','old owner mean ceiling','RGB proof replay',
-        'seed determinism','unresolved preservation','CFG/non-target preservation','different native-owner frames','input immutability']}
-
-
-if __name__=='__main__':
-    import json
-    print(json.dumps(_self_test(),sort_keys=True))

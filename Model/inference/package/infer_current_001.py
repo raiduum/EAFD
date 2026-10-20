@@ -31,7 +31,7 @@ CHECKPOINT_SHA = 'c507fb48bbda364eed389865c45bf07e85a93f0d223995461b44d7b68c93ce
 BINDING_SHA = '12d30d4806ec444c146f6c158799b5fb2d7e9ffa163c876b16a90daa8f1045fa'
 FROZEN_MODEL_WEIGHTS = dict(zip(FACTORS, (5.3907350237794, 2.3103150101911716,
     2.3103150101911716, .7701050033970571)))
-HELPER_PIN = {'sha256': '8f4738306f7c10923e5e0cdd83ba822085c22121d0363ac7aa9acfaceccd36ad', 'bytes': 28135}
+HELPER_PIN = {'sha256': '3984d9084cec30b280e82c3e6b6dda53cff12e59377ff023e3f2de7412414259', 'bytes': 7991}
 ROI_PIN = {'sha256': '6c237d05c139406c36133c0a7ea40da9ebf930d7d09a9cade31e690839bf78d5', 'bytes': 15667}
 
 
@@ -74,9 +74,9 @@ def import_file(name, path, expected=None):
 
 def runtime_modules(code_refs=None):
     package = Path(__file__).resolve().parent
-    pin(package / 'frozen_raw_inference_helpers_001.py', HELPER_PIN)
+    pin(package / 'native_image_helpers.py', HELPER_PIN)
     pin(package / 'central_roi_001.py', ROI_PIN)
-    old = import_file('_current_frozen_raw_helpers001', package / 'frozen_raw_inference_helpers_001.py', HELPER_PIN)
+    old = import_file('_current_frozen_raw_helpers001', package / 'native_image_helpers.py', HELPER_PIN)
     roi = import_file('_current_central_roi001', package / 'central_roi_001.py', ROI_PIN)
     policy = import_file('_current_public_policy001', package / 'current_inference_policy_001.py',
         None if code_refs is None else code_refs['current_inference_policy_001.py'])
@@ -120,7 +120,7 @@ def load_contract(spec_path, expected=None, *, manifest_path=None, images=None, 
     spec, spec_ref = read_json(spec_path, expected)
     require(spec.get('schema') == SCHEMA, 'CURRENT_INFERENCE_SPEC_REQUIRED')
     package = Path(__file__).resolve().parent
-    required_code = ('infer_current_001.py', 'frozen_raw_inference_helpers_001.py',
+    required_code = ('infer_current_001.py', 'native_image_helpers.py',
         'central_roi_001.py', 'current_inference_policy_001.py', 'mask_connected_scores_001.py')
     for filename in required_code:
         require(filename in spec['code_refs'], 'FROZEN_CODE_REF_REQUIRED:' + filename)

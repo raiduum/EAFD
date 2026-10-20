@@ -1,7 +1,7 @@
 {
   "schema": "eafd.repository_source_release.v1",
   "date": "2026-10-20",
-  "repository_base": "ea6149f5ce3ae0c1a490662000aa9f4aec4aa6b0",
+  "repository_base": "3bdad736baea5c085ac336bad6a185d20b5910ca",
   "synthesis_source": "production_candidate026_main008; not held candidate027",
   "not_in_repository": [
     "original images",
@@ -43,22 +43,10 @@
       "bytes": 7239
     },
     {
-      "path": "Synthesis/gpu_sparse022.py",
-      "source": "review_reports/synthesis_2048_20261013_001/code_production_candidate_026_001/gpu_sparse022.py",
-      "sha256": "8059b37f9999ffe96bd27e50a5abd6db197f1c7a94c27293ba59e8b2f4841f2f",
-      "bytes": 16896
-    },
-    {
       "path": "Synthesis/gpu_surface021.py",
       "source": "review_reports/synthesis_2048_20261013_001/code_production_candidate_026_001/gpu_surface021.py",
       "sha256": "e7b354b9b174e62837410adc2257269c91b1962e3d78080f0b1e52cb506ad7be",
       "bytes": 5301
-    },
-    {
-      "path": "Synthesis/import_completed020.py",
-      "source": "review_reports/synthesis_2048_20261013_001/code_production_candidate_026_001/import_completed020.py",
-      "sha256": "c2930e0adda00bf115ffc687c70ffa1f382763a20bf6f5b9b733e50d4a21cbb3",
-      "bytes": 37527
     },
     {
       "path": "Synthesis/production_pipeline.py",
@@ -71,12 +59,6 @@
       "source": "review_reports/synthesis_2048_20261013_001/code_production_candidate_026_001/production_policy.py",
       "sha256": "f5d102197140347882cb86a7d30993117baed2bf72ad5a5d1c45742c7fdc5f2e",
       "bytes": 2060
-    },
-    {
-      "path": "Synthesis/run_production.py",
-      "source": "review_reports/synthesis_2048_20261013_001/code_production_candidate_026_001/run_production.py",
-      "sha256": "b7f7a81addca519413d6467d76d583a5e29ccceca22588935f2eddd23d1a87f3",
-      "bytes": 34905
     },
     {
       "path": "Synthesis/vendor014/eafd_synthesis/__init__.py",
@@ -95,12 +77,6 @@
       "source": "review_reports/synthesis_2048_20261013_001/code_production_candidate_026_001/vendor014/eafd_synthesis/cfgd100_policy.py",
       "sha256": "204c0db2f1267e08eb0e25e2cbb76838b81dcbfd9743600503e871ed70fd6375",
       "bytes": 1768
-    },
-    {
-      "path": "Synthesis/vendor014/eafd_synthesis/cli.py",
-      "source": "review_reports/synthesis_2048_20261013_001/code_production_candidate_026_001/vendor014/eafd_synthesis/cli.py",
-      "sha256": "b36c461012c3b952bdd3a2d4b6a09d7c693c886e6ccd088a149fcdab1d94226c",
-      "bytes": 24524
     },
     {
       "path": "Synthesis/vendor014/eafd_synthesis/coarse_fft023.py",
@@ -139,22 +115,10 @@
       "bytes": 38555
     },
     {
-      "path": "Synthesis/vendor014/eafd_synthesis/final_D_cli.py",
-      "source": "review_reports/synthesis_2048_20261013_001/code_production_candidate_026_001/vendor014/eafd_synthesis/final_D_cli.py",
-      "sha256": "b7b1f68e8394c666fd9c31a322ff96395540f99a69a17f63d7de47ab3ee5b841",
-      "bytes": 17017
-    },
-    {
       "path": "Synthesis/vendor014/eafd_synthesis/final_D_refresh.py",
       "source": "review_reports/synthesis_2048_20261013_001/code_production_candidate_026_001/vendor014/eafd_synthesis/final_D_refresh.py",
       "sha256": "29b3cadf4af53222fa9d155bcf1837f553dce866a2dc232eaf340f6230740d39",
       "bytes": 11039
-    },
-    {
-      "path": "Synthesis/vendor014/eafd_synthesis/final_D_score.py",
-      "source": "review_reports/synthesis_2048_20261013_001/code_production_candidate_026_001/vendor014/eafd_synthesis/final_D_score.py",
-      "sha256": "5dfd077004e6cfa389d121dd089a7f33679377f7f75648e9de37f5876066caff",
-      "bytes": 18319
     },
     {
       "path": "Synthesis/vendor014/eafd_synthesis/final_D_source.py",
@@ -199,12 +163,6 @@
       "bytes": 11315
     },
     {
-      "path": "Synthesis/vendor014/eafd_synthesis/seam_cli.py",
-      "source": "review_reports/synthesis_2048_20261013_001/code_production_candidate_026_001/vendor014/eafd_synthesis/seam_cli.py",
-      "sha256": "fa9d8b33dafe29430a92d4bf2d629aa07acd4b5964a80a86c41f184b195ffaea",
-      "bytes": 10773
-    },
-    {
       "path": "Synthesis/vendor014/eafd_synthesis/seam_damage.py",
       "source": "review_reports/synthesis_2048_20261013_001/code_production_candidate_026_001/vendor014/eafd_synthesis/seam_damage.py",
       "sha256": "74ea8d262b894fd664ef90bd3f133069d9562fb7d2f1f32c58ff6c414b3188d8",
@@ -233,12 +191,6 @@
       "source": "review_reports/synthesis_2048_20261013_001/code_production_candidate_026_001/vendor014/eafd_synthesis/validation.py",
       "sha256": "ec68d81fedc064e9500b7d322bc7774e2457e726a80d7c563762e38ea5eb247c",
       "bytes": 158782
-    },
-    {
-      "path": "Synthesis/vendor015/appearance_D.py",
-      "source": "review_reports/synthesis_2048_20261013_001/code_production_candidate_026_001/vendor015/appearance_D.py",
-      "sha256": "8f0bac422d732cf9d1c379d310a4d58c69825d8f5fde1058dbd8b813c7648169",
-      "bytes": 29955
     },
     {
       "path": "Synthesis/vendor015/appearance_D_normal_bridge.py",
@@ -277,22 +229,10 @@
       "bytes": 45689
     },
     {
-      "path": "Model/training/data_030.py",
-      "source": "review_reports/cnn_native2048_continue_20261015_001/package/data_030.py",
-      "sha256": "2c8d495f504612f2ad5fe86789a1f4a33a7a340da8c590db27f41fe20954898c",
-      "bytes": 34336
-    },
-    {
       "path": "Model/training/data_22000.py",
       "source": "review_reports/cnn_native2048_continue_20261015_001/package/data_22000.py",
       "sha256": "90a63dd3df98d685fd3668c3e0c5af41de569313c09acebae3f4c7eca353ef29",
       "bytes": 15073
-    },
-    {
-      "path": "Model/training/exact_geometry_plan_034.py",
-      "source": "review_reports/cnn_native2048_continue_20261015_001/package/exact_geometry_plan_034.py",
-      "sha256": "2e2ecda187541ba41a6771c6d892425e557509c2ca3f0daf1e8d80c6562c23c3",
-      "bytes": 13238
     },
     {
       "path": "Model/training/export_validation_22000.py",
@@ -323,12 +263,6 @@
       "source": "review_reports/cnn_native2048_continue_20261015_001/package/run_training_22000.py",
       "sha256": "8bbcbffe571471815d495706dc3d7d534ddda9d7ac8ca65ec6d0d0839177ed1e",
       "bytes": 31434
-    },
-    {
-      "path": "Model/training/shape_plan_031.py",
-      "source": "review_reports/cnn_native2048_continue_20261015_001/package/shape_plan_031.py",
-      "sha256": "1cb4f5114f3473ebfff6826f2e621ac6951c933d857b8a1966c30d3a0e30b18d",
-      "bytes": 9409
     },
     {
       "path": "Model/training/task_cnn_033.py",
@@ -365,18 +299,6 @@
       "source": "review_reports/cnn_current_all_originals_20261016_001/results_local001/_source/runtime_code/current_inference_policy_001.py",
       "sha256": "4a5b7842b57c8136402119da8295dcea27f6e2d62dd1d152df68386fdfc84786",
       "bytes": 17086
-    },
-    {
-      "path": "Model/inference/package/frozen_raw_inference_helpers_001.py",
-      "source": "review_reports/cnn_current_all_originals_20261016_001/results_local001/_source/runtime_code/frozen_raw_inference_helpers_001.py",
-      "sha256": "8f4738306f7c10923e5e0cdd83ba822085c22121d0363ac7aa9acfaceccd36ad",
-      "bytes": 28135
-    },
-    {
-      "path": "Model/inference/package/infer_current_001.py",
-      "source": "review_reports/cnn_current_all_originals_20261016_001/results_local001/_source/runtime_code/infer_current_001.py",
-      "sha256": "d54441683f5886b91111909f9ee4509edcae75aefe7a1786d549aec7c78e3b17",
-      "bytes": 24783
     },
     {
       "path": "Model/inference/package/mask_connected_scores_001.py",
@@ -431,8 +353,77 @@
   "adapted_configs": {
     "configs/synthesis_2048.json": "Same current production settings without machine-local import/cache paths",
     "configs/synthesis_policy.json": "Same operational C policy, source-row detail retained in documentation only",
-    "configs/training_native2048.json": "Current13-module training package, exact original split; runtime paths bound by helper",
+    "configs/training_native2048.json": "Current11-module training package and original split; exact current source digests",
     "configs/inference_epoch28.json": "Same approved epoch28 runtime references; paths bound by helper"
   },
-  "omitted_historical_code": "Unused old training/probability runners and historical comparison fixtures removed; comparison kept in docs/history.md"
+  "omitted_historical_code": "Unused old training/probability runners and historical comparison fixtures removed; comparison kept in docs/history.md",
+  "adapted_sources": [
+    {
+      "path": "Model/training/data_030.py",
+      "sha256": "4f8cad48392d393c0b697e5048ddd05839782eefdbd6a9d12dc9ed0b71a6ab43",
+      "bytes": 7309,
+      "reason": "Current API extraction or removal of legacy entry/migration paths; preserved computation checked against 3bdad736baea5c085ac336bad6a185d20b5910ca"
+    },
+    {
+      "path": "Model/inference/package/native_image_helpers.py",
+      "sha256": "3984d9084cec30b280e82c3e6b6dda53cff12e59377ff023e3f2de7412414259",
+      "bytes": 7991,
+      "reason": "Current API extraction or removal of legacy entry/migration paths; preserved computation checked against 3bdad736baea5c085ac336bad6a185d20b5910ca"
+    },
+    {
+      "path": "Synthesis/vendor014/eafd_synthesis/cli.py",
+      "sha256": "a4336ee45b2177e530b5c99d9c4a854df8601eaca096c19a345a0738b4aaf6ca",
+      "bytes": 6425,
+      "reason": "Current API extraction or removal of legacy entry/migration paths; preserved computation checked against 3bdad736baea5c085ac336bad6a185d20b5910ca"
+    },
+    {
+      "path": "Synthesis/vendor014/eafd_synthesis/seam_cli.py",
+      "sha256": "196e75bc7af0141d9983c19b8fe750352725aa3dae1f2dc3bcbc85f475b9a083",
+      "bytes": 8640,
+      "reason": "Current API extraction or removal of legacy entry/migration paths; preserved computation checked against 3bdad736baea5c085ac336bad6a185d20b5910ca"
+    },
+    {
+      "path": "Synthesis/vendor014/eafd_synthesis/final_D_cli.py",
+      "sha256": "e1c12664b86ad75deccf1bc162aa2ba7a37df0402b290d9f0e78aab153c9b38d",
+      "bytes": 12578,
+      "reason": "Current API extraction or removal of legacy entry/migration paths; preserved computation checked against 3bdad736baea5c085ac336bad6a185d20b5910ca"
+    },
+    {
+      "path": "Synthesis/gpu_sparse022.py",
+      "sha256": "16ab1e701500982408fba6ceda7a723fd2232a3bef52eb0c6ea00c7432f8fdbd",
+      "bytes": 9324,
+      "reason": "Current API extraction or removal of legacy entry/migration paths; preserved computation checked against 3bdad736baea5c085ac336bad6a185d20b5910ca"
+    },
+    {
+      "path": "Model/inference/package/infer_current_001.py",
+      "sha256": "2b0ec8701861e36014e7171540258f658b8b5bee51b3d79639eecbe70d46f3e3",
+      "bytes": 24746,
+      "reason": "Current API extraction or removal of legacy entry/migration paths; preserved computation checked against 3bdad736baea5c085ac336bad6a185d20b5910ca"
+    },
+    {
+      "path": "Synthesis/run_production.py",
+      "sha256": "d688f7f4cabb511903c42f730252dce7960f554994984e3aed52dd5a104d58e7",
+      "bytes": 31473,
+      "reason": "Current API extraction or removal of legacy entry/migration paths; preserved computation checked against 3bdad736baea5c085ac336bad6a185d20b5910ca"
+    },
+    {
+      "path": "Synthesis/runtime_config.py",
+      "sha256": "45e6be0f5b71ed5709837d98fd5f90758ef7cf394e0ef86c1414b08fbf8ff338",
+      "bytes": 2193,
+      "reason": "Current API extraction or removal of legacy entry/migration paths; preserved computation checked against 3bdad736baea5c085ac336bad6a185d20b5910ca"
+    },
+    {
+      "path": "Synthesis/vendor014/eafd_synthesis/final_D_score.py",
+      "sha256": "d0370eeb5463870b734e992e1ed47c5d3025f05fc2882927c173b4f8c3ed37a6",
+      "bytes": 16547,
+      "reason": "Retained current scoring/repair functions with identical AST; removed dormant standalone entry point"
+    },
+    {
+      "path": "Synthesis/vendor015/appearance_D.py",
+      "sha256": "53ef22000716c7be6dcc498af0e9f23bdbc013bfe09c3bb453f21cc6ed3443cf",
+      "bytes": 26447,
+      "reason": "Retained current scoring/repair functions with identical AST; removed dormant standalone entry point"
+    }
+  ],
+  "cleanup": "Removed unused100k loader, shape planners, previous inference runner/probability converter, standalone preview CLIs, sparse benchmark, cross-run importer. Same-run resume retained."
 }

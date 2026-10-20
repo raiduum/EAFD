@@ -3,16 +3,12 @@
   "cache_root": "SET_BY_PREPARE_TRAINING",
   "code_refs": {
     "data_030.py": {
-      "sha256": "2c8d495f504612f2ad5fe86789a1f4a33a7a340da8c590db27f41fe20954898c",
-      "bytes": 34336
+      "sha256": "4f8cad48392d393c0b697e5048ddd05839782eefdbd6a9d12dc9ed0b71a6ab43",
+      "bytes": 7309
     },
     "data_22000.py": {
       "sha256": "90a63dd3df98d685fd3668c3e0c5af41de569313c09acebae3f4c7eca353ef29",
       "bytes": 15073
-    },
-    "exact_geometry_plan_034.py": {
-      "sha256": "2e2ecda187541ba41a6771c6d892425e557509c2ca3f0daf1e8d80c6562c23c3",
-      "bytes": 13238
     },
     "gray_roi_030.py": {
       "sha256": "9baf69a6ff16835b4229780c590f095058deb8939d5fa58af6028b405479a5fa",
@@ -25,10 +21,6 @@
     "run_training_22000.py": {
       "sha256": "8bbcbffe571471815d495706dc3d7d534ddda9d7ac8ca65ec6d0d0839177ed1e",
       "bytes": 31434
-    },
-    "shape_plan_031.py": {
-      "sha256": "1cb4f5114f3473ebfff6826f2e621ac6951c933d857b8a1966c30d3a0e30b18d",
-      "bytes": 9409
     },
     "task_cnn_033.py": {
       "sha256": "b159fc58550bac8479b24c7af09e57cc68946f9193c0a54ce806797352429336",
