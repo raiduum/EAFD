@@ -1,0 +1,5 @@
+# Numerical versions checked by the frozen D placement proof.
+-r requirements-cuda.txt
+numpy==2.2.6
+scipy==1.15.3
+Pillow==11.3.0

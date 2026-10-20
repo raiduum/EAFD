@@ -1,0 +1,238 @@
+{
+  "batch_size_per_gpu": 14,
+  "cache_completion_ref": {
+    "bytes": 2447,
+    "path": "/home/ai02/workspace/EAFD/cnn_training_cache_22000_20261014_001/cache/cache_completed.json",
+    "sha256": "bc67d2bb6020fe5cf5f41f02c0f81a8c38e35f7388dec1a2232fd2aed2946294"
+  },
+  "cache_root": "/home/ai02/workspace/EAFD/cnn_training_cache_22000_20261014_001/cache",
+  "code_refs": {
+    "cpu_runtime_027.py": {
+      "bytes": 8902,
+      "sha256": "5ae73d3179cd6833e40a3b68550efb2fbc99df3ed6ae33c2cac2ebe27ef0d0a1"
+    },
+    "data_030.py": {
+      "bytes": 34336,
+      "sha256": "2c8d495f504612f2ad5fe86789a1f4a33a7a340da8c590db27f41fe20954898c"
+    },
+    "data_22000.py": {
+      "bytes": 15073,
+      "sha256": "90a63dd3df98d685fd3668c3e0c5af41de569313c09acebae3f4c7eca353ef29"
+    },
+    "evaluate_030.py": {
+      "bytes": 11380,
+      "sha256": "4472fb4bc0bf848e777751f065e570aeefc82a6b32653d1c5fbeddcf9238ac9e"
+    },
+    "exact_geometry_plan_034.py": {
+      "bytes": 13238,
+      "sha256": "2e2ecda187541ba41a6771c6d892425e557509c2ca3f0daf1e8d80c6562c23c3"
+    },
+    "export_overlay_030.py": {
+      "bytes": 9320,
+      "sha256": "1ce9f710990e71ea33cdb4a055d910643619061f83b0d89283ee2e0220f045c2"
+    },
+    "export_validation_22000.py": {
+      "bytes": 26560,
+      "sha256": "27a648601fbf507a3ecb19041909ca3f161735241f81516bcfd53f3325d270a7"
+    },
+    "gray_roi_030.py": {
+      "bytes": 10784,
+      "sha256": "9baf69a6ff16835b4229780c590f095058deb8939d5fa58af6028b405479a5fa"
+    },
+    "grayscale_cnn_030.py": {
+      "bytes": 349,
+      "sha256": "1bc993460d57afb38db46c02ede6e81938941d5be80864d7f4389aa54675ad49"
+    },
+    "own_cgroup_resource_030.py": {
+      "bytes": 9809,
+      "sha256": "b116e118a69a97bc781127284fe82838a7fb127ce31f190a6ec7731873ff60f0"
+    },
+    "pipeline_runtime_031.py": {
+      "bytes": 19084,
+      "sha256": "f15e9bade3d7baef011deb30e1f06b2e7560f5ed62a7ae38bc42f0cb99e3fd43"
+    },
+    "probability_scores_003.py": {
+      "bytes": 24825,
+      "sha256": "864509fa45dfa9642127c07bf82f01a04abd857ac9780fd423c1ae6179c17622"
+    },
+    "readout_scores_031.py": {
+      "bytes": 10607,
+      "sha256": "73d30d6617a17e1483f99b62dbba8b9a9e818dc32f2cd844c3b970383be0aee5"
+    },
+    "run_continue_22000.py": {
+      "bytes": 26636,
+      "sha256": "5612e9b0a26c6cc0ab4aed1fdcf82ad7e1942be19c07e114118378b005bc6df5"
+    },
+    "run_training_030.py": {
+      "bytes": 42099,
+      "sha256": "9919e839a99260cca3353faf8b8ef2c0216624733b0661836ec0bdb60fe7d2f0"
+    },
+    "run_training_22000.py": {
+      "bytes": 31434,
+      "sha256": "8bbcbffe571471815d495706dc3d7d534ddda9d7ac8ca65ec6d0d0839177ed1e"
+    },
+    "runtime_024.py": {
+      "bytes": 1219,
+      "sha256": "0dd18afb6ee6ba4b115a1d58a4dd08933ec23f19c994322b2719ac4be1c2e489"
+    },
+    "scores_probability_030.py": {
+      "bytes": 28322,
+      "sha256": "d786533a5f0a68c9f4319b57afb2b6b279a9fa4887bf850d7e0b1a6dba1a1967"
+    },
+    "shape_plan_031.py": {
+      "bytes": 9409,
+      "sha256": "1cb4f5114f3473ebfff6826f2e621ac6951c933d857b8a1966c30d3a0e30b18d"
+    },
+    "task_cnn_033.py": {
+      "bytes": 23670,
+      "sha256": "b159fc58550bac8479b24c7af09e57cc68946f9193c0a54ce806797352429336"
+    },
+    "train_engine_030.py": {
+      "bytes": 36391,
+      "sha256": "57cc97ccc6db69279799219c2babc2f838fc9daa33bfa7222130c0c01d236f46"
+    },
+    "validation_gallery_22000.py": {
+      "bytes": 18292,
+      "sha256": "74e5ad7cc48dcee9b09414873cf914d648d135e8123e76c1185bd423d7819fbf"
+    },
+    "whole_roi_float_023.py": {
+      "bytes": 9664,
+      "sha256": "b00e5671e6668d5b94af190248b9417f1186e87fb93869081e08c5c0781475d4"
+    }
+  },
+  "continuation_policy": {
+    "additional_epochs": 20,
+    "lr_policy": "preserve_parent_scheduler_floor_no_restart",
+    "max_epoch": 30,
+    "patience": 5,
+    "start_epoch": 11
+  },
+  "engine_config": {
+    "c_aux_hard_pixels": 4096,
+    "c_aux_weight": 0.25,
+    "channels_last": true,
+    "class_balanced": true,
+    "learning_rate": 0.0002,
+    "mask_weight": 1.0,
+    "max_grad_norm": 1.0,
+    "min_lr_ratio": 0.1,
+    "model_grouping": "padded32",
+    "precision": "bf16",
+    "score_weight": 1.0,
+    "smooth_l1_beta": 0.05,
+    "sum_weight": 1.0,
+    "timing_enabled": false,
+    "total_updates": 7080,
+    "warmup_updates": 126,
+    "weight_decay": 0.01
+  },
+  "factor_weights": {
+    "C": 5.3907350237794,
+    "D": 0.7701050033970571,
+    "F": 2.3103150101911716,
+    "G": 2.3103150101911716
+  },
+  "initialization": "strict_full_state_resume_parent_epoch10",
+  "input_geometry": {
+    "gray_storage": "float32",
+    "scale": 1.0,
+    "shape_hw": [
+      2048,
+      2048
+    ],
+    "tiles": 0,
+    "whole_roi": true
+  },
+  "main_threads": 16,
+  "max_epochs": 30,
+  "model_config": {
+    "activation_checkpointing": true,
+    "context_channels": [
+      32,
+      64,
+      128
+    ],
+    "context_depths": [
+      2,
+      3,
+      3
+    ],
+    "context_dilations": [
+      1,
+      2,
+      4
+    ],
+    "detail_channels": 12,
+    "detail_depth": 2,
+    "factor_depth": 1,
+    "factor_hidden": 16,
+    "gray_mean": 0.5,
+    "gray_std": 0.5,
+    "local_mean_kernel": 9,
+    "pyramid_channels": 24,
+    "randominit_only": true,
+    "raw_signal_hidden": 4,
+    "score_hidden": 128
+  },
+  "num_workers_per_rank": 8,
+  "output_root": "/home/ai02/workspace/EAFD/cnn_native2048_continue_20261015_001/training001",
+  "package_root": "/home/ai02/workspace/EAFD/cnn_native2048_continue_20261015_001/package",
+  "physical_original_donor_disjoint": false,
+  "previous_partial_run": {
+    "completed_epochs": 0,
+    "output_root": "/home/ai02/workspace/EAFD/cnn_native2048_20261015_001/training001",
+    "stop_reason": "temperature_above_70C",
+    "warmstart": false
+  },
+  "resource_selection": {
+    "basis": "measured_two_GPU_native2048_B14_vs_B28_three_update_smokes",
+    "duty_fraction": 1.0,
+    "no_automatic_restart": true,
+    "quality_selection_used_heldout_data": false,
+    "selected_batch_per_gpu": 14,
+    "selection_reason": "B14_same_throughput_with_half_activation_memory",
+    "smoke_result": "both_finite_changed_equal_two_rank_return0_and_exact_smoke_validation",
+    "temperature_policy": "OBSERVE_ONLY_NO_TEMPERATURE_STOP"
+  },
+  "schema": "eafd.cnn22k.native2048_continuation_spec.v1",
+  "seed": 20261014,
+  "source_binding_ref": {
+    "bytes": 7071,
+    "path": "/home/ai02/workspace/EAFD/cnn_native2048_20261015_001/training002/training_binding.json",
+    "sha256": "d93eda0f2254964af367961f19da70500a64e5426f5c6bafd195075f2773082a"
+  },
+  "source_checkpoint_ref": {
+    "bytes": 17372805,
+    "path": "/home/ai02/workspace/EAFD/cnn_native2048_20261015_001/training002/checkpoints/epoch_0010.pt",
+    "sha256": "e875092e6ed72f11903bdac339db3b6c11c983d85da9fd3470ee1a09dee0f6cf"
+  },
+  "source_completed_ref": {
+    "bytes": 50169,
+    "path": "/home/ai02/workspace/EAFD/cnn_native2048_20261015_001/training002/training_completed.json",
+    "sha256": "fe643f729e6a28debb191cea374f4267622737990af1556312f8a7e9918d9089"
+  },
+  "source_spec_ref": {
+    "bytes": 6647,
+    "path": "/home/ai02/workspace/EAFD/cnn_native2048_20261015_001/control/train002/spec.json",
+    "sha256": "f3561f044c0879b57304febf93c547b1298d460cc95b1566e02725ad4b78a4f7"
+  },
+  "split_ref": {
+    "bytes": 506449,
+    "path": "/home/ai02/workspace/EAFD/cnn_training_22000_20261014_001/control/split_90_10_001.json",
+    "sha256": "ec8708b43ad953a31f6a3165503339b213259c57dc5b3a47a316775f2e061de5"
+  },
+  "split_scope": "unique_synthetic_image_id",
+  "supervisor_filename": "supervise_native2048_002.py",
+  "supervisor_ref": {
+    "bytes": 16563,
+    "path": "/home/ai02/workspace/EAFD/cnn_native2048_20261015_001/control/supervise_native2048_002.py",
+    "sha256": "bd0d7f9051b4a5df5030e3287dfed2e61473316aaee25fee6241ca17a5e65f06"
+  },
+  "user_temperature_override": {
+    "instruction": "\uc774\uc820 70\ub3c4 \uc0c1\uad00 \uc548\ud574\ub3c4 \ub429\ub2c8\ub2e4.",
+    "previous_70C_stop_revoked": true,
+    "temperature_stop_limit_c": null
+  },
+  "validation_batch_size_per_gpu": 14,
+  "worker_threads": 8
+}

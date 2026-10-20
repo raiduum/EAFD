@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.env
+.env.*
+!.env.example
+.DS_Store
+runs/
+data/
+checkpoints/
+*.pt
+*.pth
+*.npy
+*.npz
+*.sqlite3

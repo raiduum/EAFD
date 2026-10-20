@@ -1,0 +1,4 @@
+# Hash-bound runtime sources must retain their original bytes on every platform.
+*.py -text
+*.json -text
+*.docx binary

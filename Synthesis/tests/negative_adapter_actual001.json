@@ -1,0 +1,26 @@
+{
+  "status": "PASS_BOUND_NEGATIVE_GENERATE_VALIDATE_RENDER_PUBLISH_CLEANUP",
+  "seconds": 6.531676375,
+  "sample": "negative_000000",
+  "scores": {
+    "factor_scores": {
+      "C": 0.0,
+      "F": 0.01562753797300505,
+      "G": 0.017700728579970324,
+      "D": 0.0
+    },
+    "weighted_sum": 0.07699879448099138,
+    "weighted_sum_normalized_by_fixed_maximum": 0.007141771404209009,
+    "label_policy": "negative_original_score_inheritance"
+  },
+  "factor_pixels": {
+    "C": 0,
+    "F": 25496,
+    "G": 184747,
+    "D": 0
+  },
+  "RGB_sha256": "e9958e740ad04925bc3929e6f9d46ff493192d149866557a05aed891b369c7c9",
+  "final_file_count": 6,
+  "cleanup_only_new_transient": true,
+  "C_zero": true
+}
