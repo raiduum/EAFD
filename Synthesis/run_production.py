@@ -1,9 +1,8 @@
-"""020 driver: preserve admitted019 artifacts and continue pinned attempts."""
+"""Current 22k production driver: generate, validate, and resume the same run."""
 from __future__ import annotations
 import argparse
 import concurrent.futures as futures
 import fcntl
-import hashlib
 import json
 import multiprocessing
 import math
@@ -25,9 +24,7 @@ from eafd_synthesis.score_preflight import EarlyCRequired, validate_rejection_ev
 from eafd_synthesis.terminal_score_bound024 import (
     TerminalScoreUpperBoundRejected, rejection_policy as terminal_bound_policy)
 from production_policy import validate_policy, optional_c, decision
-from import_completed020 import (import_completed, semantic_config,
-                                 STATUS as IMPORT_STATUS, same_pin as same_import_pin,
-                                 resolve as resolve_import_path, pin as import_pin)
+from runtime_config import validate_runtime_config, reject_legacy_import
 
 STATUS = 'PASS_EXACT_COUNTS_AND_INDEPENDENT_SAMPLE_AUDIT'
 MAX_WORKERS = 192
@@ -86,13 +83,13 @@ def early_C_policy(evidence, index, policy):
             'FGD_upper_bound_raw':evidence['FGD_upper_bound_raw']}
 
 
-def next_job_state(root, sid, image_class, index, policy, imported=None, max_attempts=64):
+def next_job_state(root, sid, image_class, index, policy, max_attempts=64):
     """Keep both attempt numbering and the last score-policy C transition."""
-    root = Path(root); prior = imported or {}
-    first = prior.get('next_attempt', 1)
+    root = Path(root)
+    first = 1
     if type(first) is not int or first < 1:
-        raise ValueError('Invalid imported next attempt: '+sid)
-    force = prior.get('force_C_for_next_attempt', optional_c(policy['seed'], index) if image_class else None)
+        raise ValueError('Invalid next attempt: '+sid)
+    force = optional_c(policy['seed'], index) if image_class else None
     maximum = first-1
     records = {}
     for kind in ('failures', 'rejections'):
@@ -141,7 +138,7 @@ def next_job_state(root, sid, image_class, index, policy, imported=None, max_att
             records.setdefault(number,{})['terminal_preflight_rejection']=partial
     for number, state in sorted(records.items()):
         if number < first:
-            raise ValueError('New attempt overlaps imported history: '+sid)
+            raise ValueError('Attempt index precedes current-run history: '+sid)
         if 'binding' in state:
             force = state['binding'].get('force_C')
         if 'preflight_rejection' in state or 'terminal_preflight_rejection' in state:
@@ -163,39 +160,9 @@ def next_job_state(root, sid, image_class, index, policy, imported=None, max_att
     if maximum+1 > max_attempts:
         raise ValueError('Existing attempt bound exhausted: '+sid)
     return {'next_attempt': maximum+1, 'force_C_for_next_attempt': force,
-            'last_source_attempt': prior.get('last_source_attempt'),
-            'prior_history_preserved': bool(prior) or bool(records)}
+            'prior_history_preserved': bool(records)}
 
 
-def load_import_state(root, config, *, fresh):
-    """Only a finished, pinned import can contribute to final completed counts."""
-    root = Path(root); spec = config.get('import_completed020')
-    if spec is None:
-        if (root/'import_completed020.json').exists() or (root/'source_imports').exists():
-            raise ValueError('Unconfigured imported data present')
-        return {}, None
-    rp = root/'import_completed020.json'; bp = root/'import_completed020_binding.json'
-    if not rp.is_file():
-        raise ValueError('Source import did not finish; workers may not start')
-    report = json.loads(rp.read_text())
-    if (report.get('status') != IMPORT_STATUS or report.get('source_root') != str(Path(spec['source_root']).resolve())
-            or report.get('target_root') != str(root.resolve())):
-        raise ValueError('Import report authority differs')
-    if fresh:
-        write_new(bp, {'schema':'eafd.import020.local_binding.v1', 'import_report_ref':file_ref(rp,root),
-                      'configured_source':spec,'prior_independent_audit_reused_not_rerun':True})
-    bound = json.loads(bp.read_text())
-    if bound.get('configured_source') != spec:
-        raise ValueError('Import source configuration differs on resume')
-    same_import_pin(file_ref(rp),bound['import_report_ref'],'Pinned import report')
-    for name in ('continuation_ref','source_snapshot_ref','source_binding_ref','source_stop_ref'):
-        ref=report[name]; path=resolve_import_path(root.resolve(),ref['path'])
-        same_import_pin(import_pin(path),ref,'Pinned '+name)
-    continuation=json.loads((root/report['continuation_ref']['path']).read_text())['by_id']
-    for row in report['samples']:
-        ref=row['target_completed_ref']
-        same_import_pin(import_pin(resolve_import_path(root.resolve(),ref['path'])),ref,'Imported completed receipt')
-    return continuation, report
 
 
 def run_job(job):
@@ -368,17 +335,10 @@ def recover_renamed_publications(root, bundle_root, policy, audit_sample, worker
 def finalize_receipts(root, counts, rows, unique_count, elapsed):
     """Idempotently close a verified run; never replace a conflicting closure."""
     root = Path(root)
+    reject_legacy_import(root, {})
     manifest = {'schema':'eafd.production019.manifest.v1','status':STATUS,
                 'counts':counts,'requested_counts':counts,'samples':rows,
                 'run_binding_ref':file_ref(root/'run_binding.json',root)}
-    if (root/'import_completed020.json').is_file():
-        imported = json.loads((root/'import_completed020.json').read_text())
-        manifest['execution_lineage'] = {
-            'import_report_ref':file_ref(root/'import_completed020.json',root),
-            'imported_counts':imported['counts'],
-            'newly_generated_counts':{k:counts[k]-imported['counts'][k] for k in counts},
-            'imported_samples_keep_original_producer_metadata':True,
-            'import_reused_raw_bound_prior_admission_audit_without_rerunning':True}
     mp = root/'manifest.json'
     if mp.exists():
         if canonical_sha(json.loads(mp.read_text())) != canonical_sha(manifest):
@@ -414,7 +374,8 @@ def main():
     if min(a.positive,a.negative)<0:raise ValueError('Counts cannot be negative')
     if a.mode=='profile' and not 0<a.positive+a.negative<=64: raise ValueError('Profile must be bounded to64')
     config=json.loads(a.config.read_text()); policy=json.loads(a.policy.read_text())
-    semantic_config(config)  # Reject unknown execution-control exclusions.
+    validate_runtime_config(config)
+    reject_legacy_import(root, config)
     validate_policy(policy,a.positive)
     config['positive_count']=a.positive;config['negative_count']=a.negative
     if config['seed']!=policy['seed'] or config['size']!=2048: raise ValueError('Seed/size mismatch')
@@ -447,13 +408,6 @@ def main():
         if cache_receipt is not None:write_new(root/'catalog_cache_verification.json',cache_receipt)
         write_new(root/'catalog.json',catalog)
     catalog=json.loads((root/'catalog.json').read_text())
-    import_spec=config.get('import_completed020')
-    if import_spec is not None:
-        if a.mode!='production':raise ValueError('Completed-import migration is restricted to the exact22,000 production run')
-        if not a.resume:
-            import_completed(import_spec['source_root'],root,bundle,policy,import_spec['stop_receipt_path'],
-                             config=config,counts=binding['requested_counts'],acquire_target_lock=False)
-    imported_continuation,import_report=load_import_state(root,config,fresh=not a.resume)
     # Coordinator publishes only after the global duplicate check.
     import production_pipeline as pipeline
     pipeline.worker_init(str(bundle),str(root),catalog,config)
@@ -493,7 +447,7 @@ def main():
                 if entry['RGB_pixel_sha256'] in seen: raise ValueError('Duplicate completed RGB')
                 seen.add(entry['RGB_pixel_sha256']);done[sid]=entry
             else:
-                state=next_job_state(root,sid,cls,index,policy,imported_continuation.get(sid),a.max_attempts)
+                state=next_job_state(root,sid,cls,index,policy,max_attempts=a.max_attempts)
                 worker_continuation[sid]=state
                 jobs.append((cls,index,state['next_attempt']))
     started=time.monotonic(); initial_done=len(done); failed=[]
@@ -504,7 +458,6 @@ def main():
             'completed_counts':counts,'requested_counts':binding['requested_counts'],
             'failed_count':len(failed),'workers':a.workers,'elapsed_seconds':elapsed,
             'completed_this_invocation':delta,'images_per_second':delta/elapsed if elapsed else None,
-            'imported_counts':import_report['counts'] if import_report else {'positive':0,'negative':0},
             'disk_free_bytes':shutil.disk_usage(root).free})
     progress('RUNNING')
     # Bounded submission leaves at most two jobs per worker resident in coordinator.

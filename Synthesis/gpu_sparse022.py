@@ -1,40 +1,22 @@
-"""Opt-in CSR matvec with no global SciPy patch or solver replacement.
+"""Current exact sparse CUDA/CPU solver; benchmark and profiling commands removed."""
 
-Each CUDA thread visits one CSR row in stored order, with separately rounded
-binary64 multiply and add. SciPy CG, its dot products, stopping condition and
-iteration updates all stay on the CPU. The immutable CSR is uploaded once;
-each matvec transfers one input and one output vector. No cuSPARSE reduction,
-float32 solve, tolerance change, preconditioning or sparse reordering is used.
-
-Reference row loop: scipy/sparse/sparsetools/csr.h::csr_matvec (BSD-3-Clause),
-https://github.com/scipy/scipy/blob/v1.16.2/scipy/sparse/sparsetools/csr.h
-Compiler/CPU floating point behavior can differ: CUDA parity must be measured
-on the actual runtime. This unintegrated prototype makes no universal exactness
-or speed claim. A parity error raises; it never becomes an approximate success.
-"""
 from __future__ import annotations
 
-import argparse
-import hashlib
-import json
-from pathlib import Path
 import time
 
 import numpy as np
-import scipy
+
 from scipy import sparse
+
 from scipy.sparse.linalg import LinearOperator, cg
 
 CPU_CG = cg
 
-
 class ExactnessError(RuntimeError):
     pass
 
-
 def _bytes_equal(a, b):
     return a.shape == b.shape and a.dtype == b.dtype and a.tobytes() == b.tobytes()
-
 
 def csr_snapshot(matrix):
     """Validate and copy the supplied CSR without canonicalizing its row order."""
@@ -64,24 +46,6 @@ def csr_snapshot(matrix):
     for value in (out.data, out.indices, out.indptr):
         value.flags.writeable = False
     return out
-
-
-def sequential_reference(matrix, vector):
-    """Slow separate-rounding CPU oracle used only by small contract tests."""
-    a = csr_snapshot(matrix)
-    x = np.asarray(vector)
-    if x.dtype != np.float64 or x.shape != (a.shape[1],):
-        raise ValueError('Reference requires one float64 vector')
-    result = np.zeros(a.shape[0], np.float64)
-    with np.errstate(over='ignore', under='ignore', invalid='ignore'):
-        for i in range(a.shape[0]):
-            value = np.float64(0.)
-            for j in range(a.indptr[i], a.indptr[i + 1]):
-                product = np.float64(a.data[j] * x[a.indices[j]])
-                value = np.float64(value + product)
-            result[i] = np.float64(np.float64(0.) + value)
-    return result
-
 
 class CudaCSRMatvec(LinearOperator):
     """Explicit CPU-facing operator, scoped to one matrix and CUDA device.
@@ -159,7 +123,6 @@ class CudaCSRMatvec(LinearOperator):
                 'accumulation': 'stored_CSR_order_separate_binary64_RN_multiply_add',
                 'CPU_CG_unchanged': True, 'global_SciPy_patch': False}
 
-
 class OptionalExactCG:
     """One CSR upload shared by a stage's RGB solves; CPU audit stays CPU.
 
@@ -230,126 +193,6 @@ class OptionalExactCG:
                 retry_kwargs['x0'] = original_x0
             return CPU_CG(self.matrix, original_rhs, **retry_kwargs)
 
-
 def cg_solver(matrix):
     """Prepare only the narrowly approved large-CSR, installed-Gaussian path."""
     return OptionalExactCG(matrix)
-
-
-def grid_fixture(edge=494):
-    """Synthetic 5-point SPD matrix near the observed243,538-row domain size."""
-    if edge < 2:
-        raise ValueError('edge must be at least2')
-    n = edge * edge
-    horizontal = np.full(n - 1, -1., np.float64)
-    horizontal[np.arange(1, n) % edge == 0] = 0.
-    a = sparse.diags((-np.ones(n-edge), horizontal,
-                      np.full(n, 4. + float(np.float32(.001))), horizontal,
-                      -np.ones(n-edge)), (-edge, -1, 0, 1, edge), format='csr')
-    a.eliminate_zeros()
-    return a
-
-
-def _cg_run(operator, rhs, initial):
-    trajectory = hashlib.sha256()
-    iterations = [0]
-    def callback(x):
-        # Same CPU callback cost on both sides. Measures every iterate equality.
-        trajectory.update(np.ascontiguousarray(x).tobytes())
-        iterations[0] += 1
-    started = time.monotonic()
-    output, info = cg(operator, rhs, x0=initial.copy(), rtol=1e-6, atol=1e-6,
-                      maxiter=3000, callback=callback)
-    return output, {'seconds': time.monotonic() - started, 'info': int(info),
-                    'iterations': iterations[0], 'trajectory_sha256': trajectory.hexdigest(),
-                    'solution_sha256': hashlib.sha256(output.tobytes()).hexdigest()}
-
-
-def benchmark(*, edge=494, device=0, repeats=50, solve=False, matrix_path=None):
-    """Bounded explicit benchmark. CUDA unavailable is an error, never a PASS."""
-    if repeats < 1:
-        raise ValueError('repeats must be positive')
-    a = csr_snapshot(sparse.load_npz(matrix_path) if matrix_path else grid_fixture(edge))
-    rng = np.random.default_rng(22001)
-    vectors = [rng.normal(size=a.shape[0]).astype(np.float64) for _ in range(4)]
-    solves = None
-    if solve:
-        rhs, initial = vectors[0], vectors[1]
-        cpu, cpu_cold = _cg_run(a, rhs, initial)
-        cold_started = time.monotonic()
-        op = CudaCSRMatvec(a, device=device)
-        gpu, gpu_cold = _cg_run(op, rhs, initial)
-        gpu_cold['including_context_upload_compile_seconds'] = time.monotonic() - cold_started
-        cpu_warm_value, cpu_warm = _cg_run(a, rhs, initial)
-        gpu_warm_value, gpu_warm = _cg_run(op, rhs, initial)
-        exact = all(_bytes_equal(cpu, value) for value in (gpu, cpu_warm_value, gpu_warm_value))
-        exact = exact and all(value['info'] == 0 and value['iterations'] == cpu_cold['iterations']
-                              and value['trajectory_sha256'] == cpu_cold['trajectory_sha256']
-                              for value in (cpu_cold, gpu_cold, cpu_warm, gpu_warm))
-        solves = {'CPU_first': cpu_cold, 'GPU_cold_matvec_CPU_CG': gpu_cold,
-                  'CPU_warm': cpu_warm, 'GPU_warm_matvec_CPU_CG': gpu_warm,
-                  'all_iterates_byte_exact': exact,
-                  'timing_includes_same_CPU_per_iteration_SHA_callback': True}
-    else:
-        op = CudaCSRMatvec(a, device=device)
-    first = time.monotonic()
-    warm = op @ vectors[0]
-    warm_seconds = time.monotonic() - first
-    if not _bytes_equal(warm, a @ vectors[0]):
-        raise ExactnessError('Warmup matvec failed byte parity')
-    for x in vectors:
-        if not _bytes_equal(op @ x, a @ x):
-            raise ExactnessError('Benchmark vector failed byte parity')
-    elapsed = {}
-    # Two reversed blocks reduce, but do not eliminate, ambient-load/order bias.
-    for block, order in enumerate((('cpu', 'gpu'), ('gpu', 'cpu'))):
-        for backend in order:
-            operator = a if backend == 'cpu' else op
-            started = time.monotonic()
-            for i in range(repeats):
-                operator @ vectors[i % len(vectors)]
-            elapsed[f'{backend}_{block}'] = time.monotonic() - started
-    result = {'status': 'PASS_MATVEC_BYTE_PARITY', 'fixture':
-              'saved_CSR_matrix_random_RHS' if matrix_path else 'synthetic_5point_grid_not_actual_image',
-              'numpy_version': np.__version__, 'scipy_version': scipy.__version__,
-              'cupy_version': op.cp.__version__, 'first_timed_matvec_seconds': warm_seconds,
-              'repeats_per_block': repeats, 'matvec_timings': elapsed,
-              'operator': op.evidence(), 'production_integration': False,
-              'limitations': ['Timing includes both vector transfers and host copies.',
-                              'Concurrent workload can change wall time.',
-                              'Synthetic/random RHS parity is not final image parity.']}
-    result['matvec_CPU_over_GPU'] = ((elapsed['cpu_0'] + elapsed['cpu_1']) /
-                                    (elapsed['gpu_0'] + elapsed['gpu_1']))
-    if solves is not None:
-        result['CG'] = solves
-        result['status'] = 'PASS_CG_ALL_ITERATES_BYTE_PARITY' if solves['all_iterates_byte_exact'] else 'FAIL_CG_PARITY'
-    return result
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--edge', type=int, default=494)
-    parser.add_argument('--device', type=int, default=0)
-    parser.add_argument('--repeats', type=int, default=50)
-    parser.add_argument('--solve', action='store_true')
-    parser.add_argument('--matrix', type=Path)
-    args = parser.parse_args()
-    # Reserve exclusively before any costly benchmark; do not overwrite evidence.
-    with args.output.open('x') as stream:
-        try:
-            result = benchmark(edge=args.edge, device=args.device, repeats=args.repeats,
-                               solve=args.solve, matrix_path=args.matrix)
-        except Exception as error:
-            json.dump({'status': 'FAIL', 'error_type': type(error).__name__,
-                       'error': str(error), 'production_integration': False}, stream, indent=2)
-            stream.write('\n')
-            raise
-        json.dump(result, stream, indent=2, allow_nan=False)
-        stream.write('\n')
-    if result['status'].startswith('FAIL'):
-        raise SystemExit(1)
-
-
-if __name__ == '__main__':
-    main()

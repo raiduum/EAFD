@@ -1,36 +1,37 @@
-"""Bounded, append-only seam refinement of an already verified saved dataset.
+"""Current synthesis seam repair; no standalone historical repair CLI."""
 
-Generation/source-binding claims belong to the immutable parent pre_repair RGB.
-The terminal RGB is separately reproduced from the declared repair proof.
-"""
-import argparse
 import copy
+
 import hashlib
+
 import json
-import os
+
 from pathlib import Path
+
 import shutil
+
 import time
 
 import numpy as np
+
 from PIL import Image
+
 from scipy import ndimage as ndi
 
 from .engine import overlay_image
-from .seam_normal import repair_sample
-from .seam_damage import ownership_and_targets, repair_group, solve
 
+from .seam_normal import repair_sample
+
+from .seam_damage import ownership_and_targets, repair_group, solve
 
 def pin(path):
     raw = Path(path).read_bytes()
     return {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
 
-
 def write_json(path, value):
     with Path(path).open("x", encoding="utf8") as f:
         json.dump(value, f, ensure_ascii=False, indent=2, allow_nan=False)
         f.write("\n")
-
 
 def verify_ref(root, ref):
     p = (root / ref["path"]).resolve()
@@ -40,7 +41,6 @@ def verify_ref(root, ref):
     if (got["sha256"], got["bytes"]) != (ref["sha256"], ref["bytes"]):
         raise ValueError("Parent raw pin mismatch: " + str(p))
     return p
-
 
 def repair_one(parent, out, item, roi):
     start = time.monotonic()
@@ -177,40 +177,3 @@ def repair_one(parent, out, item, roi):
               "unresolved_D_pixels": int((requested_D & ~repaired_D).sum())}
     print(json.dumps(result, ensure_ascii=False), flush=True)
     return result
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input", required=True, type=Path)
-    parser.add_argument("--output", required=True, type=Path)
-    args = parser.parse_args()
-    parent, out = args.input.resolve(), args.output.resolve()
-    manifest = json.loads((parent / "manifest.json").read_text())
-    if manifest["status"] != "PASS_REQUESTED_COUNTS_AND_SAVED_PIXEL_LABEL_VERIFICATION":
-        raise ValueError("Parent generation did not pass saved artifact verification")
-    if not 1 <= len(manifest["samples"]) <= 4:
-        raise ValueError("This command is restricted to the approved four-image preview")
-    before = {str(p): pin(p) for p in parent.rglob("*") if p.is_file()}
-    out.mkdir(exist_ok=False)
-    (out / "samples").mkdir()
-    shutil.copy2(parent / "ROI.png", out / "ROI.png")
-    roi = np.array(Image.open(out / "ROI.png").convert("L")) > 0
-    rows = [repair_one(parent, out, row, roi) for row in manifest["samples"]]
-    for path, ref in before.items():
-        if pin(path) != ref:
-            raise ValueError("Parent artifact changed during seam repair")
-    write_json(out / "manifest.json", {
-        "schema": "eafd.seam_repaired_preview.v1",
-        "status": "PASS_BOUNDED_SEAM_REPAIR_REPLAY_PARENT_UNCHANGED",
-        "parent_manifest_ref": pin(parent / "manifest.json"),
-        "source_generation_scope": "previous verified actual011 four images",
-        "samples": rows, "parent_files_unchanged": len(before),
-        "production_22000_started": False,
-        "code_refs": [pin(p) for p in sorted(Path(__file__).parent.glob("*.py"))],
-        "limitations": ["Preview only; visual realism requires inspection.",
-                        "Unrepairable same-owner D regions remain explicit, never filled with normal RGB.",
-                        "All original source-binding RGB statements apply to pre_repair.png."]})
-
-
-if __name__ == "__main__":
-    main()

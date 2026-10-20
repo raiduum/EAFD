@@ -35,7 +35,7 @@ python Synthesis/run_production.py \
 
 `--workers`는 서버에 맞게 1~192에서 정합니다. GPU·메모리·디스크에 맞는 값인지 먼저 점검하세요. 생산 실행은 300GB 이상 여유 공간을 요구합니다. 원본 코드의 정확한 수·디스크·마스크·점수 검사는 유지했습니다.
 
-`configs/synthesis_2048.json`은 기존 완료본 가져오기와 서버 로컬 D 캐시 경로만 제거한 새 실행용 설정입니다. CUDA 가속은 활성화되어 있습니다. CPU 실험에서는 별도 설정 사본의 `performance020.exact_cuda`를 false로 바꿀 수 있습니다. 기존 완료본과 섞어 재개하려면 그 실행의 binding과 실제 원본 설정을 사용해야 합니다.
+`configs/synthesis_2048.json`은 기존 완료본 가져오기와 서버 로컬 D 캐시 경로만 제거한 새 실행용 설정입니다. CUDA 가속은 활성화되어 있습니다. CPU 실험에서는 별도 설정 사본의 `performance020.exact_cuda`를 false로 바꿀 수 있습니다. `--resume`는 같은 실행의 중단 지점 복구만 지원합니다. 과거 다른 실행의 완료본을 가져오는 옵션은 제거했으며 해당 설정·산출물은 명시적으로 거부합니다.
 
 서버에서 SSH 연결과 독립적으로 실행하려면, user systemd와 linger가 준비된 Linux 환경에서 저장소 절대 경로와 가상환경 Python을 명시합니다:
 
@@ -75,7 +75,7 @@ torchrun --standalone --nproc_per_node=2 \
 
 분할은 보존된 양성·음성별 90/10, 배치는 GPU당 14장, 처음부터 10에폭입니다. 연결 유지가 필요하면 위 torchrun 전체를 systemd user 서비스로 실행합니다. 준비 도구는 코드·분할 해시를 검사하고 새 JSON만 저장하며 학습을 실행하지 않습니다.
 
-추가 학습과 검증 PNG 출력 코드도 포함했습니다. 새 실행에서 추가 학습하려면 그 실행의 checkpoint·binding·completion·cache·split·현재 13개 code refs를 실제 파일 기준으로 연결해야 합니다. 과거 패키지 23개를 전제한 서버 전용 설정 사본은 제외했습니다. 현재 epoch 28 추론에 필요한 원래 학습 binding은 승인 체크포인트 검증을 위해 그대로 보존하며, 추가 학습이나 확률 재-fit 없이 사용할 수 있습니다.
+추가 학습과 검증 PNG 출력 코드도 포함했습니다. 새 실행에서 추가 학습하려면 그 실행의 checkpoint·binding·completion·cache·split·현재 11개 code refs를 실제 파일 기준으로 연결해야 합니다. 과거 패키지 23개를 전제한 서버 전용 설정 사본은 제외했습니다. 현재 epoch 28 추론에 필요한 원래 학습 binding은 승인 체크포인트 검증을 위해 그대로 보존하며, 추가 학습이나 확률 재-fit 없이 사용할 수 있습니다.
 
 ## 4. 현재 epoch 28 원본 추론
 

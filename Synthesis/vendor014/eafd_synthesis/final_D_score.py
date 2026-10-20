@@ -1,29 +1,26 @@
-#!/usr/bin/env python3
-"""Re-score a bounded013 final D extension from verified012/011 confidence.
+"""Current final-D mask scoring; standalone historical score CLI removed."""
 
-This is a library/explicit preview CLI, not a generator or dataset publisher.
-Existing candidate files are read only. RGB-only refresh has no score effect.
-Import with the unchanged eafd_synthesis scoring package on PYTHONPATH.
-"""
 from __future__ import annotations
 
-import argparse
 import copy
+
 import hashlib
+
 import json
+
 import math
+
 from pathlib import Path
 
 import numpy as np
+
 from PIL import Image
 
 FACTORS = "CFGD"
 
-
 def _require(condition, message):
     if not condition:
         raise ValueError(message)
-
 
 def _pin(path):
     p = Path(path)
@@ -31,19 +28,16 @@ def _pin(path):
     return {"path": str(p.resolve()), "bytes": len(raw),
             "sha256": hashlib.sha256(raw).hexdigest()}
 
-
 def _check_pin(path, ref):
     actual = _pin(path)
     _require(isinstance(ref, dict) and all(actual[k] == ref.get(k) for k in ("sha256", "bytes")),
              "Raw pin mismatch: " + str(path))
     return actual
 
-
 def _array_pin(array):
     a = np.ascontiguousarray(array)
     return {"shape": list(a.shape), "dtype": a.dtype.str,
             "bytes": a.nbytes, "sha256": hashlib.sha256(a.tobytes()).hexdigest()}
-
 
 def _same_tree(actual, expected, name):
     if isinstance(expected, dict):
@@ -60,12 +54,10 @@ def _same_tree(actual, expected, name):
     else:
         _require(actual == expected, name + " differs")
 
-
 def _bool(mask, shape, name):
     _require(isinstance(mask, np.ndarray) and mask.dtype == bool and mask.ndim == 2
              and (shape is None or mask.shape == shape), name + " must be Boolean HW")
     return mask
-
 
 def _negative_score_binding(scores, row):
     """Portable negatives keep factor and combined authority in separate fields."""
@@ -73,7 +65,6 @@ def _negative_score_binding(scores, row):
     for key in ("weighted_sum", "weighted_sum_normalized_by_fixed_maximum"):
         _same_tree(scores[key], row["combined_score"][key], "Negative source " + key)
     _require(scores.get("label_policy") == "negative_original_score_inheritance", "Negative inheritance policy changed")
-
 
 def _source_region_partition(confidence, old_D):
     labels = np.full(old_D.shape, -1, np.int32)
@@ -86,7 +77,6 @@ def _source_region_partition(confidence, old_D):
         labels[mask] = index
     _require(np.array_equal(labels >= 0, old_D), "Original D lacks complete confidence authority")
     return labels
-
 
 def append_final_D_confidence(old_masks, roi, final_masks, confidence_maps,
                               new_D_mask, source_flat_indices, *, base_D_by_parent,
@@ -174,7 +164,6 @@ def append_final_D_confidence(old_masks, roi, final_masks, confidence_maps,
              "native_source_mask_pixels_added": 0, "CFGD_sources_reweighted_or_refitted": False,
              "geometry_provenance": copy.deepcopy(geometry_provenance)}
     return result, proof
-
 
 def recompute_final_D_score(bundle, parent_sample_dir, roi, final_masks, new_D_mask,
                             source_flat_indices, *, extension_id="final_D_boundary_013",
@@ -269,30 +258,3 @@ def recompute_final_D_score(bundle, parent_sample_dir, roi, final_masks, new_D_m
                  weighted_sum_delta=scored["scores"]["weighted_sum"]-metadata["scores"]["weighted_sum"],
                  code_ref=_pin(Path(__file__)))
     return {"scores": scored["scores"], "final_score_evidence": scored["evidence"], "score_update_proof": proof}
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bundle", type=Path, required=True)
-    parser.add_argument("--parent-sample", type=Path, required=True)
-    parser.add_argument("--final-masks", type=Path, required=True, help="CFGD binary RGBA PNG")
-    parser.add_argument("--extension-npz", type=Path, required=True, help="new_D_mask boolHW and source_flat_indices int32N")
-    parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
-    _require(not args.output.exists(), "Output is exclusive; choose a new path")
-    from eafd_synthesis.catalog import Bundle
-    bundle = Bundle(args.bundle)
-    roi = np.asarray(Image.open(args.parent_sample.parent.parent / "ROI.png").convert("L")) > 0
-    rgba = np.asarray(Image.open(args.final_masks).convert("RGBA"))
-    _require(set(np.unique(rgba)) <= {0, 255}, "Final masks must be binary")
-    masks = {f: rgba[..., i] > 0 for i, f in enumerate(FACTORS)}
-    with np.load(args.extension_npz, allow_pickle=False) as z:
-        added, source = z["new_D_mask"].copy(), z["source_flat_indices"].copy()
-    result = recompute_final_D_score(bundle, args.parent_sample, roi, masks, added, source)
-    with args.output.open("x", encoding="utf8") as handle:
-        json.dump(result, handle, indent=2, allow_nan=False); handle.write("\n")
-    print(json.dumps({"status": "PASS", "output": str(args.output), "scores": result["scores"]}))
-
-
-if __name__ == "__main__":
-    main()
