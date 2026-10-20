@@ -10,9 +10,9 @@ ROOT = Path(__file__).resolve().parents[1]
 def main():
     commands = [
         ([sys.executable, "tools/verify_release.py"], None),
-        ([sys.executable, "-m", "pytest", "Synthesis/tests", "-q"], "Synthesis"),
-        ([sys.executable, "-m", "pytest", "Model/cache/tests", "-q"], "Model/cache"),
-        ([sys.executable, "-m", "pytest", "tests", "-q"], None),
+        ([sys.executable, "-m", "pytest", "tools/tests/synthesis", "-q"], "Synthesis"),
+        ([sys.executable, "-m", "pytest", "tools/cache/tests", "-q"], "tools/cache"),
+        ([sys.executable, "-m", "pytest", "tools/tests/runtime", "-q"], None),
         ([sys.executable, "Model/inference/package/infer_current_001.py", "--self-check"], None),
     ]
     for command, pythonpath in commands:

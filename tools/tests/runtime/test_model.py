@@ -4,7 +4,7 @@ import sys
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Model/training"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "Model/training"))
 from task_cnn_033 import TaskCNN033
 
 

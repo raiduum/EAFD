@@ -24,7 +24,7 @@ def bound_ref(path, expected):
 
 
 def prepare(checkpoint, output, *, batch_size=8, cpu_workers=4, main_threads=16):
-    spec = json.loads((ROOT / "configs/reference/inference_spec.original.json").read_bytes())
+    spec = json.loads((ROOT / "configs/inference_epoch28.json").read_bytes())
     spec["checkpoint_ref"] = bound_ref(checkpoint, spec["checkpoint_ref"])
     binding_path = ROOT / "Model/inference/reference/training_binding.json"
     spec["binding_ref"] = bound_ref(binding_path, spec["binding_ref"])

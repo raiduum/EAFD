@@ -49,14 +49,14 @@ systemd-run --user --unit=eafd-synthesis-new --collect \
   --workers 32 --positive 20000 --negative 2000 --mode production
 ```
 
-자동 재시작은 설정하지 않습니다. `Synthesis/supervise_production.py`는 당시 서버 한정 감독 코드이므로 위의 일반 명령 대신 다른 서버에서 그대로 실행하지 마세요.
+자동 재시작은 설정하지 않습니다. 과거 서버 전용 감독 코드는 제외했으며, 현재 서버 경로를 위 명령에 직접 연결합니다.
 
 ## 3. 캐시와 학습
 
-`Model/cache/build_cache_22000.py`는 생성 완료 manifest·completion·실제 종료 기록을 SHA-256과 크기로 대조한 다음 캐시를 만듭니다. 다음 명령으로 필요한 인자를 확인하고, 실제 완료 기록의 경로·해시·크기를 전달합니다:
+`tools/cache/build_cache_22000.py`는 생성 완료 manifest·completion·실제 종료 기록을 SHA-256과 크기로 대조한 다음 캐시를 만듭니다. 다음 명령으로 필요한 인자를 확인하고, 실제 완료 기록의 경로·해시·크기를 전달합니다:
 
 ```bash
-python Model/cache/build_cache_22000.py --help
+python tools/cache/build_cache_22000.py --help
 ```
 
 필수 항목은 `--source`, `--output`, `--actual-return`과 `--manifest-sha256/--manifest-bytes`, `--completion-sha256/--completion-bytes`, `--actual-return-sha256/--actual-return-bytes`입니다. 읽기 불가·미완성 자료를 완성 캐시처럼 처리하지 않습니다. 생성 캐시는 2048 해상도이며, 모델용 회색조 변환에서도 확대 배율은 1.0입니다.
@@ -75,7 +75,7 @@ torchrun --standalone --nproc_per_node=2 \
 
 분할은 보존된 양성·음성별 90/10, 배치는 GPU당 14장, 처음부터 10에폭입니다. 연결 유지가 필요하면 위 torchrun 전체를 systemd user 서비스로 실행합니다. 준비 도구는 코드·분할 해시를 검사하고 새 JSON만 저장하며 학습을 실행하지 않습니다.
 
-추가 학습·검증 PNG·과거 확률 fit 코드도 포함했습니다. `configs/reference/continuation_spec.original.json`은 **경로가 남아 있는 역사적 참조**입니다. 재사용하려면 새 실행의 checkpoint·binding·completion·cache·split·code refs를 실제 파일 기준으로 연결해야 합니다. 현재 epoch 28 추론에는 추가 학습이나 재-fit이 필요하지 않습니다.
+추가 학습과 검증 PNG 출력 코드도 포함했습니다. 새 실행에서 추가 학습하려면 그 실행의 checkpoint·binding·completion·cache·split·현재 13개 code refs를 실제 파일 기준으로 연결해야 합니다. 과거 패키지 23개를 전제한 서버 전용 설정 사본은 제외했습니다. 현재 epoch 28 추론에 필요한 원래 학습 binding은 승인 체크포인트 검증을 위해 그대로 보존하며, 추가 학습이나 확률 재-fit 없이 사용할 수 있습니다.
 
 ## 4. 현재 epoch 28 원본 추론
 
