@@ -1,6 +1,6 @@
 # 이번 코드 묶음의 검사 결과
 
-2026-10-20, 로컬 macOS·Python 3.12에서 확인했습니다.
+2026-10-20, 로컬 macOS·Python 3.12와 GitHub Ubuntu·Python 3.12에서 아래 검사를 확인했습니다. GitHub CPU 검사에는 CUDA 패키지를 설치하지 않고 PyTorch 2.8.0+cpu를 사용합니다.
 
 | 검사 | 결과 |
 |---|---|
