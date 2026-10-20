@@ -1,0 +1,137 @@
+{
+  "schema": "eafd.current_native_inference_policy.v1",
+  "created_utc": "2026-10-16T12:40:44.068508+00:00",
+  "native_resolution_hw": [
+    2048,
+    2048
+  ],
+  "factor_order": [
+    "C",
+    "F",
+    "G",
+    "D"
+  ],
+  "membership_bits": {
+    "C": 1,
+    "F": 2,
+    "G": 4,
+    "D": 8
+  },
+  "category_independent": true,
+  "category_or_filename_used_in_score_or_decision": false,
+  "C_filter_enabled": true,
+  "c_filter": {
+    "enabled": true,
+    "connectivity": 8,
+    "minimum_component_area_pixels": 2322,
+    "inclusive_minimum": true,
+    "extent_or_skeleton_exception": false,
+    "component_scope": "whole_original_raw_C_connected_component",
+    "outside_ROI_pixels_counted": false
+  },
+  "revised_weights": {
+    "C": 3.6,
+    "F": 0.2772378012229406,
+    "G": 2.3103150101911716,
+    "D": 1.5402100067941142
+  },
+  "fixed_weight_maximum": 7.727762818208227,
+  "revised_anchor": {
+    "raw": 0.20712872909028318,
+    "normalized": 0.026803194399580243,
+    "fixed_maximum": 7.727762818208227,
+    "minimum_source_ids": [
+      "-5_0_4"
+    ],
+    "source_originals": 327,
+    "source_manual_scores_filtered": false,
+    "meaning": "Minimum original Frozen annotated factor vector with new user-selected CFGD weights"
+  },
+  "native_threshold": {
+    "logit_threshold": 0.0,
+    "probability_threshold": 0.5,
+    "comparison": ">=",
+    "logits_thresholded_without_sigmoid_rounding": true,
+    "ROI_gated_before_filter": true
+  },
+  "probability_conversion": {
+    "type": "fixed_normalized_cubic_difference_at_manual_Frozen_anchor_then_sigmoid",
+    "coefficients_intercept_first": [
+      8.32677058679563,
+      2.386480515976744,
+      1.5913724438442574,
+      1.0230272353225984
+    ],
+    "feature_mean": [
+      0.4146747172985869,
+      0.19102078692136765,
+      0.08955870587271132
+    ],
+    "feature_scale": [
+      0.13807847679745372,
+      0.07809145128567291,
+      0.0445957232982888
+    ],
+    "constant_feature_columns": [],
+    "anchor_probability": 0.5,
+    "fitted_or_recalibrated": false,
+    "validated_physical_probability": false,
+    "direct_CNN_score_heads_used": false
+  },
+  "scoring_asset": {
+    "relative_path": "package/mask_connected_scores_001.py",
+    "sha256": "aaa77e657e733e8b6889f4d4c32c6ebd35de25a48c33c3b40007bc2240ba5b9a",
+    "bytes": 13441
+  },
+  "model_binding": {
+    "selected_epoch": 28,
+    "checkpoint_sha256": "c507fb48bbda364eed389865c45bf07e85a93f0d223995461b44d7b68c93ce39",
+    "checkpoint_bytes": 17455109,
+    "training_binding_sha256": "12d30d4806ec444c146f6c158799b5fb2d7e9ffa163c876b16a90daa8f1045fa",
+    "training_binding_bytes": 8871,
+    "checked_by_runner_not_policy_adapter": true
+  },
+  "score_semantics": {
+    "source": "final_visible_prediction_masks_and_final_ROI",
+    "C": "pinned geometry plus component count bonus with unit operational component weights; absent C is exactly0",
+    "F": "A+A*(1-A)*(1-1/N), with disconnected regions counted separately; absent F is0",
+    "G": "final_visible_mask_area/final_ROI_area",
+    "D": "final_visible_mask_area/final_ROI_area",
+    "manual_reference_masks_filtered": false,
+    "neural_sigmoid_used_as_confidence_multiplier": false
+  },
+  "source_provenance": {
+    "approved_C2322_policy": {
+      "source_artifact": "cnn_C2322_filter_20261016_001/control/policy001.json",
+      "sha256": "2ad31df3106b39733d6d19f3060ffc33db6332b836814baa2d1d75d7acf24c3f",
+      "bytes": 3934
+    },
+    "approved_C2322_results": {
+      "source_artifact": "cnn_C2322_filter_20261016_001/results_local001/postprocess_completed.json",
+      "sha256": "6cc38b04e1f932fb72799d93ed53298eccb6419daca078dd9ef74cd1765aae2d",
+      "bytes": 849922
+    },
+    "threshold_selection": {
+      "source_artifact": "cnn_C2322_filter_20261016_001/control/threshold_selection001.json",
+      "sha256": "b5819905e947973ccc964b42a39f7362b761aa39bb621ecaed560764f201f2c3",
+      "bytes": 22707
+    },
+    "manual_anchor_evidence": {
+      "source_artifact": "cnn_CFGD_reweight_20261016_001/qa/independent_expected001.json",
+      "sha256": "b0b543d008332c5a2fcbb311a5f2fefd8cb760b32a833fdcd748ff61402cd3f6",
+      "bytes": 2540427
+    },
+    "fixed_probability_source": {
+      "source_artifact": "cnn_native2048_continue_20261015_001/review_probability_anchor_best028_001/_source_probability/probability_model.json",
+      "sha256": "414ea7e558cc87d181fdb76e322bf707a9b28d15220b4576ee54a00ab97a6167",
+      "bytes": 25153
+    }
+  },
+  "runtime_dependencies": [
+    "numpy",
+    "scipy",
+    "scikit-image"
+  ],
+  "source_provenance_paths_are_records_not_runtime_dependencies": true,
+  "training_or_CNN_execution_performed_by_adapter": false
+}

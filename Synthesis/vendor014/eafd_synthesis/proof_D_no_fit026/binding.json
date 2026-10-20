@@ -1,0 +1,412 @@
+{
+  "schema": "eafd.D_empty_circle_feasibility026.binding.v1",
+  "refs": {
+    "run_binding": {
+      "path": "/home/ai02/workspace/EAFD/synthesis_2048_20261013_001/production019/production_main007/run_binding.json",
+      "sha256": "3a9a602b71ddc8e0fd984188ec41abd0c6d168f8e66366ec41fd628766f06e37",
+      "bytes": 121889
+    },
+    "catalog": {
+      "path": "/home/ai02/workspace/EAFD/synthesis_2048_20261013_001/production019/production_main007/catalog.json",
+      "sha256": "e75508be31f53f2f67a94b7a9ec7fee07284b23ab24f10f949bf729904e3192a",
+      "bytes": 1212469
+    },
+    "source_manifest": {
+      "path": "/home/ai02/workspace/EAFD/Synthesis_Data/manifest.json",
+      "sha256": "59f8c7b91c9b39b65fb92e3cb7a0519bef0cadef24d847a7a284a7cd0dc765ac",
+      "bytes": 1596574
+    },
+    "helper": {
+      "path": "/home/ai02/workspace/EAFD/synthesis_2048_20261013_001/qa/D_authority026_001/precompute_D_feasibility026.py",
+      "sha256": "887a6e12974677f8e444d9981f596670f6af221c9551fec33546f3c7ad443633",
+      "bytes": 18536
+    },
+    "placement": {
+      "path": "/home/ai02/workspace/EAFD/synthesis_2048_20261013_001/qa/D_authority026_001/code026/vendor014/eafd_synthesis/placement.py",
+      "sha256": "d5ca547cbb3f65f07e39705776fee2becaaa5b766c52febba2006f38a38ce0ac",
+      "bytes": 81591
+    },
+    "adapter": {
+      "path": "/home/ai02/workspace/EAFD/synthesis_2048_20261013_001/qa/D_authority026_001/code026/d_fine_cache024.py",
+      "sha256": "c4c15aed3922fb1f5134f5fd03cfede763ec5fe56d4c921e68d443e7d375d38b",
+      "bytes": 13342
+    },
+    "reference_report023": {
+      "path": "/home/ai02/workspace/EAFD/synthesis_2048_20261013_001/qa/D_authority026_001/reference025/vendor014/eafd_synthesis/proof_D_no_fit023/report.json",
+      "sha256": "760f00b4d5223f02e4ca82445034d44a4f0e3ad658907f790dc7e18a43923ff8",
+      "bytes": 467559
+    },
+    "catalog_code": {
+      "path": "/home/ai02/workspace/EAFD/synthesis_2048_20261013_001/qa/D_authority026_001/code026/vendor014/eafd_synthesis/catalog.py",
+      "sha256": "16baac5a5ca17091a0672090f56ae7af34c2a440bde9f8f903b0e177a1ecc57a",
+      "bytes": 17546
+    },
+    "reference_report025": {
+      "path": "/home/ai02/workspace/EAFD/synthesis_2048_20261013_001/qa/D_authority026_001/reference025/vendor014/eafd_synthesis/proof_D_no_fit025/report.json",
+      "sha256": "7051044b7e970d07817b89c5d341fd696539687014fed427e8c7039f76821848",
+      "bytes": 467965
+    }
+  },
+  "source_run_root": "/home/ai02/workspace/EAFD/synthesis_2048_20261013_001/production019/production_main007",
+  "code_root": "/home/ai02/workspace/EAFD/synthesis_2048_20261013_001/qa/D_authority026_001/code026",
+  "bundle": "/home/ai02/workspace/EAFD/Synthesis_Data",
+  "placement_policy": {
+    "max_attempts": 128,
+    "context_feather_px": 16,
+    "edge_band_px": 32,
+    "allow_factor_overlap": false,
+    "d_fine_fit_enabled": true,
+    "coarse_cfg_fallback023": true
+  },
+  "placement_policy_sha256": "d016967761dbded55c3cd3a707321ea32aea90f192f8b1917f25002260854ffc",
+  "library_versions": {
+    "numpy": "2.2.6",
+    "scipy": "1.15.3",
+    "Pillow": "11.3.0"
+  },
+  "python": "3.12.3 (main, Aug 31 2026, 10:18:26) [GCC 13.3.0]",
+  "workers": 8,
+  "reference_seeds": [
+    0,
+    177,
+    20261013019
+  ],
+  "CPU_only": true,
+  "selected_donors": [
+    [
+      "Frozen/-5_0_1",
+      "-5_0_1"
+    ],
+    [
+      "Frozen/-5_0_2",
+      "-5_0_2"
+    ],
+    [
+      "Frozen/-5_0_5",
+      "-5_0_5"
+    ],
+    [
+      "Frozen/-5_0_7",
+      "-5_0_7"
+    ],
+    [
+      "Frozen/-5_0_9",
+      "-5_0_9"
+    ],
+    [
+      "Frozen/-5_0_12",
+      "-5_0_12"
+    ],
+    [
+      "Frozen/-5_0_18",
+      "-5_0_18"
+    ],
+    [
+      "Frozen/-5_0_19",
+      "-5_0_19"
+    ],
+    [
+      "Frozen/-5_0_20",
+      "-5_0_20"
+    ],
+    [
+      "Frozen/-5_0_24",
+      "-5_0_24"
+    ],
+    [
+      "Frozen/-5_0_25",
+      "-5_0_25"
+    ],
+    [
+      "Frozen/-5_0_27",
+      "-5_0_27"
+    ],
+    [
+      "Frozen/-5_0_28",
+      "-5_0_28"
+    ],
+    [
+      "Frozen/-5_1_1",
+      "-5_1_1"
+    ],
+    [
+      "Frozen/-5_1_2",
+      "-5_1_2"
+    ],
+    [
+      "Frozen/-5_1_4",
+      "-5_1_4"
+    ],
+    [
+      "Frozen/-5_1_5",
+      "-5_1_5"
+    ],
+    [
+      "Frozen/-5_1_6",
+      "-5_1_6"
+    ],
+    [
+      "Frozen/-5_1_7",
+      "-5_1_7"
+    ],
+    [
+      "Frozen/-5_1_8",
+      "-5_1_8"
+    ],
+    [
+      "Frozen/-5_1_9",
+      "-5_1_9"
+    ],
+    [
+      "Frozen/-5_1_10",
+      "-5_1_10"
+    ],
+    [
+      "Frozen/-5_1_11",
+      "-5_1_11"
+    ],
+    [
+      "Frozen/-5_1_14",
+      "-5_1_14"
+    ],
+    [
+      "Frozen/-5_1_15",
+      "-5_1_15"
+    ],
+    [
+      "Frozen/-5_1_21",
+      "-5_1_21"
+    ],
+    [
+      "Frozen/-5_1_23",
+      "-5_1_23"
+    ],
+    [
+      "Frozen/-5_1_24",
+      "-5_1_24"
+    ],
+    [
+      "Frozen/-5_1_25",
+      "-5_1_25"
+    ],
+    [
+      "Frozen/-5_1_27",
+      "-5_1_27"
+    ],
+    [
+      "Frozen/-5_1_28",
+      "-5_1_28"
+    ],
+    [
+      "Frozen/-5_2_1",
+      "-5_2_1"
+    ],
+    [
+      "Frozen/-5_2_3",
+      "-5_2_3"
+    ],
+    [
+      "Frozen/-5_2_4",
+      "-5_2_4"
+    ],
+    [
+      "Frozen/-5_2_5",
+      "-5_2_5"
+    ],
+    [
+      "Frozen/-5_2_6",
+      "-5_2_6"
+    ],
+    [
+      "Frozen/-5_2_7",
+      "-5_2_7"
+    ],
+    [
+      "Frozen/-5_2_8",
+      "-5_2_8"
+    ],
+    [
+      "Frozen/-5_2_9",
+      "-5_2_9"
+    ],
+    [
+      "Frozen/-5_2_11",
+      "-5_2_11"
+    ],
+    [
+      "Frozen/-5_2_12",
+      "-5_2_12"
+    ],
+    [
+      "Frozen/-5_2_13",
+      "-5_2_13"
+    ],
+    [
+      "Frozen/-5_2_14",
+      "-5_2_14"
+    ],
+    [
+      "Frozen/-5_2_15",
+      "-5_2_15"
+    ],
+    [
+      "Frozen/-5_2_16",
+      "-5_2_16"
+    ],
+    [
+      "Frozen/-5_2_18",
+      "-5_2_18"
+    ],
+    [
+      "Frozen/-5_2_19",
+      "-5_2_19"
+    ],
+    [
+      "Frozen/-5_2_23",
+      "-5_2_23"
+    ],
+    [
+      "Frozen/-5_2_25",
+      "-5_2_25"
+    ],
+    [
+      "Frozen/-5_2_27",
+      "-5_2_27"
+    ],
+    [
+      "Frozen/-5_2_28",
+      "-5_2_28"
+    ],
+    [
+      "Frozen/-5_3_1",
+      "-5_3_1"
+    ],
+    [
+      "Frozen/-5_3_2",
+      "-5_3_2"
+    ],
+    [
+      "Frozen/-5_3_4",
+      "-5_3_4"
+    ],
+    [
+      "Frozen/-5_3_5",
+      "-5_3_5"
+    ],
+    [
+      "Frozen/-5_3_6",
+      "-5_3_6"
+    ],
+    [
+      "Frozen/-5_3_7",
+      "-5_3_7"
+    ],
+    [
+      "Frozen/-5_3_9",
+      "-5_3_9"
+    ],
+    [
+      "Frozen/-5_3_10",
+      "-5_3_10"
+    ],
+    [
+      "Frozen/-5_3_12",
+      "-5_3_12"
+    ],
+    [
+      "Frozen/-5_3_13",
+      "-5_3_13"
+    ],
+    [
+      "Frozen/-5_3_14",
+      "-5_3_14"
+    ],
+    [
+      "Frozen/-5_3_15",
+      "-5_3_15"
+    ],
+    [
+      "Frozen/-5_3_16",
+      "-5_3_16"
+    ],
+    [
+      "Frozen/-5_3_17",
+      "-5_3_17"
+    ],
+    [
+      "Frozen/-5_3_18",
+      "-5_3_18"
+    ],
+    [
+      "Frozen/-5_3_19",
+      "-5_3_19"
+    ],
+    [
+      "Frozen/-5_3_20",
+      "-5_3_20"
+    ],
+    [
+      "Frozen/-5_3_21",
+      "-5_3_21"
+    ],
+    [
+      "Frozen/-5_3_23",
+      "-5_3_23"
+    ],
+    [
+      "Frozen/-5_3_26",
+      "-5_3_26"
+    ],
+    [
+      "Frozen/-5_3_28",
+      "-5_3_28"
+    ],
+    [
+      "Frozen/-10_0_19",
+      "-10_0_19"
+    ],
+    [
+      "Frozen/-10_1_8",
+      "-10_1_8"
+    ],
+    [
+      "Frozen/-10_1_10",
+      "-10_1_10"
+    ],
+    [
+      "Frozen/-10_1_19",
+      "-10_1_19"
+    ],
+    [
+      "Frozen/-10_2_22",
+      "-10_2_22"
+    ],
+    [
+      "Frozen/-20_0_1",
+      "-20_0_1"
+    ],
+    [
+      "Frozen/-20_0_10",
+      "-20_0_10"
+    ],
+    [
+      "Frozen/-20_2_15",
+      "-20_2_15"
+    ],
+    [
+      "Frozen/-20_3_15",
+      "-20_3_15"
+    ],
+    [
+      "Frozen/-20_3_26",
+      "-20_3_26"
+    ],
+    [
+      "Frozen/-20_3_28",
+      "-20_3_28"
+    ]
+  ],
+  "pilot_only": false,
+  "generated_samples": 0,
+  "scope": "Bounded current candidate policy only. No global geometric impossibility claim; no source edits."
+}
